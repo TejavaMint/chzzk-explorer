@@ -415,6 +415,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_latency_enabled": False,
     "auto_latency_threshold": 10,
     "auto_disable_follow_notification": False,
+    "hide_chat_ranking": False,
 }
 
 
@@ -460,6 +461,7 @@ def _normalize_settings(raw: Any) -> dict[str, Any]:
         except (TypeError, ValueError):
             pass
     out["auto_disable_follow_notification"] = bool(raw.get("auto_disable_follow_notification", False))
+    out["hide_chat_ranking"] = bool(raw.get("hide_chat_ranking", False))
     return out
 
 

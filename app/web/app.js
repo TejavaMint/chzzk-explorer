@@ -64,8 +64,9 @@
       auto_latency_enabled: false,
       auto_latency_threshold: 10,
       auto_disable_follow_notification: false,
+      hide_chat_ranking: false,
     },
-    appVersion: "v1.01",
+    appVersion: "v1.02",
     updateInfo: null,
     pollGen: 0,
     settingsSeq: 0,
@@ -2562,6 +2563,45 @@
     }
   };
 
+  window.__onLiveSlotNavigated = (slotIdx, channelId, channelName = "", liveTitle = "") => {
+    const idx = Number.parseInt(slotIdx, 10);
+    const cid = String(channelId || "").trim();
+    if (Number.isNaN(idx) || idx < 0 || idx >= MAX_LIVE_SLOTS || !cid) return;
+    const slot = state.liveSlots[idx];
+    if (!slot) return;
+    const changed = slot.channelId !== cid;
+    let resolvedName = String(channelName || "").trim();
+    let resolvedTitle = String(liveTitle || "").trim();
+    if (!resolvedName || !resolvedTitle) {
+      const cached =
+        (state.baseFilteredItems || []).find((x) => x.channelId === cid) ||
+        (state.allFilteredItems || []).find((x) => x.channelId === cid);
+      if (cached) {
+        if (!resolvedName) resolvedName = String(cached.channelName || "");
+        if (!resolvedTitle) resolvedTitle = String(cached.liveTitle || "");
+      }
+    }
+    slot.active = true;
+    slot.channelId = cid;
+    if (resolvedName) {
+      slot.channelName = resolvedName;
+    } else if (changed) {
+      slot.channelName = "";
+    }
+    if (resolvedTitle) {
+      slot.liveTitle = resolvedTitle;
+    } else if (changed) {
+      slot.liveTitle = "";
+    }
+    slot.latencyStats = null;
+    if (changed) {
+      slot.followState = "not_following";
+      slot.notifyState = false;
+      fetchLiveSlotFollowStatus(idx, cid);
+    }
+    renderLiveSlotUi(idx);
+  };
+
   window.__onFollowedListSynced = (channelIds) => {
     if (!state.user || !state.user.loggedIn || !Array.isArray(channelIds)) return;
     setFollowedChannelIds(channelIds);
@@ -3194,10 +3234,15 @@
     const autoDisableNotifyToggle = $("autoDisableNotifyToggle");
     if (autoDisableNotifyToggle) autoDisableNotifyToggle.checked = autoDisableNotify;
 
+    const hideChatRanking = Boolean(state.settings.hide_chat_ranking);
+    state.settings.hide_chat_ranking = hideChatRanking;
+    const hideChatRankingToggle = $("hideChatRankingToggle");
+    if (hideChatRankingToggle) hideChatRankingToggle.checked = hideChatRanking;
+
     const autoCheckCb = $("autoCheckUpdateCheckbox");
     if (autoCheckCb) autoCheckCb.checked = Boolean(state.settings.auto_check_update);
     const versionBadge = $("appVersionBadge");
-    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.01";
+    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.02";
     syncLiveSlotCountUi();
   }
 
@@ -3205,7 +3250,7 @@
     const statusEl = $("updateCheckStatus");
     if (!statusEl || !info) return;
     statusEl.innerHTML = "";
-    const version = state.appVersion || "v1.01";
+    const version = state.appVersion || "v1.02";
     if (info.checking) {
       statusEl.textContent = `업데이트 확인 중... (현재 ${version})`;
       statusEl.classList.remove("hidden");
@@ -3238,7 +3283,7 @@
   }
 
   async function runUpdateCheck({ silent = false } = {}) {
-    const version = state.appVersion || "v1.01";
+    const version = state.appVersion || "v1.02";
     const btn = $("checkUpdateBtn");
     if (btn) btn.disabled = true;
     renderUpdateStatusEl({ checking: true });
@@ -4318,6 +4363,12 @@
       syncSettingsUi();
       saveSettingsPatch({ auto_disable_follow_notification: checked });
     });
+    $("hideChatRankingToggle")?.addEventListener("change", (ev) => {
+      const checked = Boolean(ev.target.checked);
+      state.settings.hide_chat_ranking = checked;
+      syncSettingsUi();
+      saveSettingsPatch({ hide_chat_ranking: checked });
+    });
     $("autoLatencyThresholdInput")?.addEventListener("input", (ev) => {
       const val = Number.parseInt(ev.target.value, 10);
       const safe = Number.isFinite(val) ? Math.max(5, Math.min(20, val)) : 10;
@@ -4405,7 +4456,7 @@
 
     const initial = await apiCall("get_initial_state");
     state.smokeMode = Boolean(initial.smokeMode);
-    state.appVersion = initial.appVersion || "v1.01";
+    state.appVersion = initial.appVersion || "v1.02";
     state.tagSetsMeta = initial.tagSets || {};
     state.lastKnownYmd = formatYmd(new Date());
     state.filters = { ...state.filters, ...(initial.filters || {}) };
@@ -5093,6 +5144,47 @@
       renderLiveSlotUi(0);
       syncCardFollowButtons(cid2);
 
+      // Verify chat ranking toggle ON/OFF & automatic setup on in-slot live link navigation
+      const hideRankingToggleEl = $("hideChatRankingToggle");
+      if (hideRankingToggleEl) {
+        hideRankingToggleEl.checked = true;
+        hideRankingToggleEl.dispatchEvent(new Event("change"));
+      }
+      await new Promise((r) => setTimeout(r, 350));
+      const pRankOn = await apiCall("inspect_live_slot_player", 0);
+      const chatRankingLiveChecks = {
+        hiddenAttrOn: pRankOn?.hideChatRankingAttr === "1",
+        stylePresentOn: Boolean(pRankOn?.hideChatRankingStylePresent),
+        rankingHiddenOrAbsentOn: Number(pRankOn?.chatRankingHeight ?? -1) <= 0,
+        hiddenAttrClearedAfterOff: false,
+      };
+
+      const stBeforeLinkNav = await apiCall("get_live_pane_state");
+      const beforeLinkAutoCount = Number(stBeforeLinkNav?.slots?.[0]?.autoSetupCount || 0);
+      const navRpcRes = await apiCall("smoke_navigate_live_slot_link", 0, `https://chzzk.naver.com/live/${cid1}`);
+      const pAfterLinkNav = await waitForSlotAutoPlayer(0, beforeLinkAutoCount + 1);
+      const stAfterLinkNav = await apiCall("get_live_pane_state");
+      const liveLinkNavChecks = {
+        navRpcOk: Boolean(navRpcRes?.ok),
+        channelUpdatedToCid1: stAfterLinkNav?.slots?.[0]?.channelId === cid1,
+        jsHeaderUpdatedToCid1: state.liveSlots[0]?.channelId === cid1,
+        autoSetupIncremented: Number(stAfterLinkNav?.slots?.[0]?.autoSetupCount || 0) > beforeLinkAutoCount,
+        completed: pAfterLinkNav?.auto?.stoppedReason === "completed",
+        unmuted: pAfterLinkNav?.video?.muted === false && pAfterLinkNav?.video?.paused === false,
+        wide: pAfterLinkNav?.wideAria === "좁은 화면",
+        headerHidden: pAfterLinkNav?.headerVis === false,
+        cleanbotOff: pAfterLinkNav?.cleanbot === "false",
+        rankingStillHidden: pAfterLinkNav?.hideChatRankingAttr === "1" && Number(pAfterLinkNav?.chatRankingHeight ?? -1) <= 0,
+      };
+
+      if (hideRankingToggleEl) {
+        hideRankingToggleEl.checked = false;
+        hideRankingToggleEl.dispatchEvent(new Event("change"));
+      }
+      await new Promise((r) => setTimeout(r, 350));
+      const pRankOff = await apiCall("inspect_live_slot_player", 0);
+      chatRankingLiveChecks.hiddenAttrClearedAfterOff = String(pRankOff?.hideChatRankingAttr || "") === "";
+
       $("liveSlotClose0").click();
       await new Promise((r) => setTimeout(r, 200));
       const stateAfterCloseSlot0 = await apiCall("get_live_pane_state");
@@ -5155,6 +5247,8 @@
           liveDetectSyncSlotFollowing,
           liveDetectSyncCardHeartFollowing,
         },
+        chatRankingLiveChecks,
+        liveLinkNavChecks,
         latencyUiChecks: {
           latencyLeftOfCatchup,
           latencyNoBoxStyle,
@@ -5862,10 +5956,24 @@
     const liveSlotCountAfterThreeClick = state.settings.live_slot_count;
     document.querySelector("#liveSlotCountGroup .seg-btn[data-value='2']").click();
 
-    // Latency correction settings checks
+    // Chat ranking & Latency correction settings checks
     const slotCountCard = $("liveSlotCountGroup")?.closest(".setting-group");
+    const chatRankingGroup = $("settingsChatRankingGroup");
     const latencyGroup = $("settingsLatencyGroup");
-    const latencyAfterSlotCount = Boolean(slotCountCard && latencyGroup && slotCountCard.nextElementSibling === latencyGroup);
+    const chatRankingAfterSlotCount = Boolean(slotCountCard && chatRankingGroup && slotCountCard.nextElementSibling === chatRankingGroup);
+    const latencyAfterChatRanking = Boolean(chatRankingGroup && latencyGroup && chatRankingGroup.nextElementSibling === latencyGroup);
+    const hideChatRankingEl = $("hideChatRankingToggle");
+    const hideChatRankingDefaultOff = Boolean(hideChatRankingEl && !hideChatRankingEl.checked);
+    if (hideChatRankingEl) {
+      hideChatRankingEl.checked = true;
+      hideChatRankingEl.dispatchEvent(new Event("change"));
+    }
+    const hideChatRankingAfterOn = Boolean(state.settings.hide_chat_ranking === true && hideChatRankingEl?.checked);
+    if (hideChatRankingEl) {
+      hideChatRankingEl.checked = false;
+      hideChatRankingEl.dispatchEvent(new Event("change"));
+    }
+    const hideChatRankingRestored = Boolean(state.settings.hide_chat_ranking === false && !hideChatRankingEl?.checked);
     const defaultLatencyMode = state.settings.latency_correction_mode;
     const smoothSpeedHiddenAtDefault = $("latencySmoothSpeedRow")?.classList.contains("hidden");
     document.querySelector("#latencyCorrectionModeGroup .seg-btn[data-value='smooth']")?.click();
@@ -5974,7 +6082,7 @@
       loginModalSubRemoved: !document.querySelector("#loginModal .modal-sub"),
       updateStatusHiddenBefore,
       updateStatusVisibleAfter,
-      updateStatusHasVersion: updateStatusText.includes("v1.01"),
+      updateStatusHasVersion: updateStatusText.includes("v1.02"),
       autoUpdateDefault,
       autoUpdateAfterToggle,
       linkOpenModeLabels,
@@ -5987,7 +6095,11 @@
       liveSlotCountLabels,
       defaultLiveSlotCount,
       liveSlotCountAfterThreeClick,
-      latencyAfterSlotCount,
+      chatRankingAfterSlotCount,
+      hideChatRankingDefaultOff,
+      hideChatRankingAfterOn,
+      hideChatRankingRestored,
+      latencyAfterChatRanking,
       defaultLatencyMode,
       smoothSpeedHiddenAtDefault,
       smoothSpeedVisibleWhenSmooth,

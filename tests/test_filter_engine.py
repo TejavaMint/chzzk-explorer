@@ -31,7 +31,18 @@ from app.filter_engine import (
     _parse_open_timestamp as filter_parse_open_timestamp,
     apply_filters_and_sort,
 )
-from app.live_pane_manager import LIVE_AUTO_SETUP_JS, LIVE_INIT_DOCUMENT_JS, LIVE_LATENCY_MONITOR_JS, LivePaneManager, compute_physical_bounds, validate_slot_index
+from app.live_pane_manager import (
+    LIVE_AUTO_SETUP_JS,
+    LIVE_CHAT_RANKING_CSS,
+    LIVE_INIT_DOCUMENT_JS,
+    LIVE_LATENCY_MONITOR_JS,
+    LivePaneManager,
+    build_auto_setup_js,
+    build_hide_chat_ranking_js,
+    compute_physical_bounds,
+    extract_live_channel_id,
+    validate_slot_index,
+)
 from app.login_manager import extract_naver_cookies
 from app.main import (
     APP_VERSION,
@@ -673,7 +684,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
             self.assertEqual([x["liveId"] for x in fetched], [1, 2, 3, 4])
 
     def test_settings_persistence_and_browser_launch_helpers(self) -> None:
-        self.assertEqual(APP_VERSION, "v1.01")
+        self.assertEqual(APP_VERSION, "v1.02")
         free_port = _find_free_local_port()
         self.assertTrue(1 <= free_port <= 65535)
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -694,6 +705,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "auto_latency_enabled": False,
                     "auto_latency_threshold": 10,
                     "auto_disable_follow_notification": False,
+                    "hide_chat_ranking": False,
                 },
             )
 
@@ -711,6 +723,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "auto_latency_enabled": True,
                     "auto_latency_threshold": 15,
                     "auto_disable_follow_notification": True,
+                    "hide_chat_ranking": True,
                 }
             )
             self.assertEqual(
@@ -728,6 +741,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "auto_latency_enabled": True,
                     "auto_latency_threshold": 15,
                     "auto_disable_follow_notification": True,
+                    "hide_chat_ranking": True,
                 },
             )
 
@@ -757,6 +771,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "auto_latency_enabled": True,
                     "auto_latency_threshold": 5,
                     "auto_disable_follow_notification": True,
+                    "hide_chat_ranking": True,
                 },
             )
 
@@ -779,6 +794,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "auto_latency_enabled": True,
                     "auto_latency_threshold": 5,
                     "auto_disable_follow_notification": True,
+                    "hide_chat_ranking": True,
                 },
             )
 
@@ -1765,6 +1781,94 @@ class NormalizeAndStorageTests(unittest.TestCase):
         self.assertEqual(deferred_catchup["mode"], "smooth")
         self.assertEqual(deferred_catchup["smoothSpeed"], 1.35)
 
+        # 6. Chat ranking CSS/JS helpers, URL extraction, universal live link auto-setup, and new-window slot routing
+        self.assertEqual(extract_live_channel_id("https://chzzk.naver.com/live/ch_abc_12"), "ch_abc_12")
+        self.assertEqual(extract_live_channel_id("https://chzzk.naver.com/live/ch_abc_12?from=rec#top"), "ch_abc_12")
+        self.assertIsNone(extract_live_channel_id("https://chzzk.naver.com/live/ch_abc_12/chat"))
+        self.assertIsNone(extract_live_channel_id("https://chzzk.naver.com/ch_abc_12"))
+        self.assertIsNone(extract_live_channel_id("https://chzzk.naver.com/video/12345"))
+        self.assertIsNone(extract_live_channel_id("https://naver.com/"))
+
+        self.assertIn("_ranking_button_", LIVE_CHAT_RANKING_CSS)
+        self.assertIn("data-chzzk-hide-chat-ranking", LIVE_CHAT_RANKING_CSS)
+        self.assertIn("__chzzkSetHideChatRanking(true)", build_hide_chat_ranking_js(True))
+        self.assertIn("__chzzkSetHideChatRanking(false)", build_hide_chat_ranking_js(False))
+        self.assertIn("window.__chzzkAutoLiveMinRunMs = 2500;", build_auto_setup_js(2500))
+
+        class _FakeCore:
+            def __init__(self) -> None:
+                self.scripts: list[str] = []
+                self.navigated: list[str] = []
+
+            def ExecuteScriptAsync(self, script: str) -> None:
+                self.scripts.append(script)
+
+            def Navigate(self, url: str) -> None:
+                self.navigated.append(url)
+
+        ext_opened: list[str] = []
+        ext_done = threading.Event()
+        nav_events: list[tuple[int, str]] = []
+        nav_done = threading.Event()
+
+        def _on_ext(u: str) -> None:
+            ext_opened.append(u)
+            ext_done.set()
+
+        def _on_nav(slot_idx: int, cid: str) -> None:
+            nav_events.append((slot_idx, cid))
+            nav_done.set()
+
+        mgr4 = LivePaneManager(
+            on_open_external_url=_on_ext,
+            on_slot_navigated=_on_nav,
+            hide_chat_ranking=True,
+        )
+        self.assertTrue(mgr4.get_state()["hideChatRanking"])
+        self.assertFalse(mgr4.set_hide_chat_ranking(False))
+        self.assertTrue(mgr4.set_hide_chat_ranking(True))
+        with mgr4._lock:
+            mgr4._live_mode = True
+            mgr4._slots[0]["active"] = True
+            mgr4._slots[0]["channel_id"] = "ch_first"
+            mgr4._slots[0]["auto_setup_pending"] = False
+            mgr4._slots[0]["last_nav_url"] = "https://chzzk.naver.com/live/ch_first"
+
+        core = _FakeCore()
+        # Full document reload on same live page still re-runs auto setup (even with auto_setup_pending=False)
+        self.assertTrue(mgr4._handle_slot_live_url(core, 0, "https://chzzk.naver.com/live/ch_first", is_spa=False))
+        self.assertEqual(mgr4.get_state()["slots"][0]["autoSetupCount"], 1)
+        self.assertEqual(len(core.scripts), 4)
+        self.assertIn("__chzzkSetHideChatRanking(true)", core.scripts[0])
+        self.assertIn("window.__chzzkAutoLiveMinRunMs = 0;", core.scripts[3])
+        self.assertEqual(nav_events, [])
+
+        # Same live URL query/hash update in SPA does not restart auto-setup
+        self.assertFalse(mgr4._handle_slot_live_url(core, 0, "https://chzzk.naver.com/live/ch_first?tab=chat", is_spa=True))
+        self.assertEqual(mgr4.get_state()["slots"][0]["autoSetupCount"], 1)
+
+        # Navigating to non-live channel page updates last_nav_url and returns False; then /live/ch_next triggers SPA setup + nav callback
+        self.assertFalse(mgr4._handle_slot_live_url(core, 0, "https://chzzk.naver.com/ch_next", is_spa=True))
+        nav_done.clear()
+        self.assertTrue(mgr4._handle_slot_live_url(core, 0, "https://chzzk.naver.com/live/ch_next", is_spa=True))
+        self.assertTrue(nav_done.wait(timeout=2.0))
+        self.assertEqual(nav_events[-1], (0, "ch_next"))
+        self.assertEqual(mgr4.get_state()["slots"][0]["channelId"], "ch_next")
+        self.assertEqual(mgr4.get_state()["slots"][0]["autoSetupCount"], 2)
+        self.assertIn("window.__chzzkAutoLiveMinRunMs = 2500;", core.scripts[-1])
+
+        # NewWindowRequested keeps CHZZK live URLs inside slot and routes external links outward
+        nav_done.clear()
+        self.assertEqual(mgr4._handle_new_window_request(core, 0, "https://chzzk.naver.com/live/ch_blank?foo=1"), "slot")
+        self.assertTrue(nav_done.wait(timeout=2.0))
+        self.assertEqual(core.navigated, ["https://chzzk.naver.com/live/ch_blank"])
+        self.assertEqual(nav_events[-1], (0, "ch_blank"))
+        self.assertTrue(mgr4.get_state()["slots"][0]["autoSetupPending"])
+
+        self.assertEqual(mgr4._handle_new_window_request(core, 0, "https://example.com/notice"), "external")
+        self.assertTrue(ext_done.wait(timeout=2.0))
+        self.assertEqual(ext_opened, ["https://example.com/notice"])
+
     def test_channel_notification_api_and_auto_disable_on_follow(self) -> None:
         class _Resp:
             def __init__(self, code: int, payload: dict) -> None:
@@ -1956,13 +2060,13 @@ class NormalizeAndStorageTests(unittest.TestCase):
             api = Api(storage=storage, smoke_mode=False)
 
             newer_payload = {
-                "tag_name": "v1.02",
-                "name": "CHZZK Explorer v1.02",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.02",
+                "tag_name": "v1.03",
+                "name": "CHZZK Explorer v1.03",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.03",
                 "assets": [
                     {
                         "name": "ChzzkExplorer.exe",
-                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.02/ChzzkExplorer.exe",
+                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.03/ChzzkExplorer.exe",
                     }
                 ],
             }
@@ -1970,12 +2074,12 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 upd = api.check_for_updates()
             self.assertTrue(upd["ok"])
             self.assertTrue(upd["hasUpdate"])
-            self.assertEqual(upd["latestVersion"], "v1.02")
+            self.assertEqual(upd["latestVersion"], "v1.03")
             self.assertTrue(upd["downloadUrl"].endswith("/ChzzkExplorer.exe"))
 
             same_payload = {
-                "tag_name": "v1.01",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.01",
+                "tag_name": "v1.02",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.02",
                 "assets": [],
             }
             with patch("app.main.requests.get", return_value=_MockResp(200, same_payload)):
@@ -1995,11 +2099,11 @@ class NormalizeAndStorageTests(unittest.TestCase):
 
             opened_urls: list[str] = []
             api._open_external_url = lambda u, mode=None: opened_urls.append(u) or {"ok": True, "url": u}  # type: ignore[method-assign]
-            api.open_release_page(f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.02")
+            api.open_release_page(f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.03")
             api.open_release_page("https://evil.example.com/phish")
             self.assertEqual(
                 opened_urls,
-                [f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.02", GITHUB_RELEASES_PAGE_URL],
+                [f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.03", GITHUB_RELEASES_PAGE_URL],
             )
 
 

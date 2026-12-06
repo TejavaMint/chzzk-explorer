@@ -40,7 +40,7 @@ from app.storage import (
 )
 
 
-APP_VERSION = "v1.01"
+APP_VERSION = "v1.02"
 GITHUB_REPO = "TejavaMint/chzzk-explorer"
 GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -356,9 +356,11 @@ class Api:
             on_follow_status=self._on_live_slot_follow_detected,
             on_followed_list=self._on_live_followed_list_detected,
             on_latency_stats=self._on_live_slot_latency_stats,
+            on_slot_navigated=self._on_live_slot_navigated,
             latency_config=self._storage.get_settings(),
             theme=self._storage.get_settings().get("theme", "dark"),
             slot_count=int(self._storage.get_settings().get("live_slot_count") or 2),
+            hide_chat_ranking=bool(self._storage.get_settings().get("hide_chat_ranking", False)),
         )
 
         self._cache_lock = threading.Lock()
@@ -866,6 +868,7 @@ class Api:
         self._live_panes.set_theme(str(saved.get("theme") or "dark"))
         self._live_panes.set_slot_count(int(saved.get("live_slot_count") or 2))
         self._live_panes.set_latency_config(saved)
+        self._live_panes.set_hide_chat_ranking(bool(saved.get("hide_chat_ranking", False)))
         return {"settings": saved}
 
     def set_live_mode(
@@ -933,6 +936,11 @@ class Api:
     def inspect_live_slot_player(self, slot_idx: int) -> dict[str, Any]:
         return self._live_panes.inspect_slot_player(slot_idx)
 
+    def smoke_navigate_live_slot_link(self, slot_idx: int, url: str) -> dict[str, Any]:
+        if not self._smoke_mode:
+            return {"ok": False}
+        return self._live_panes.navigate_slot_script(slot_idx, url)
+
     def _on_live_slot_follow_detected(
         self,
         slot_idx: int,
@@ -981,6 +989,29 @@ class Api:
                 js = (
                     "window.__onLiveSlotLatency && "
                     f"window.__onLiveSlotLatency({int(slot_idx)}, {json.dumps(channel_id)}, {json.dumps(stats)})"
+                )
+                self._window.evaluate_js(js)
+            except Exception:
+                pass
+
+    def _on_live_slot_navigated(self, slot_idx: int, channel_id: str) -> None:
+        ch_name = ""
+        live_title = ""
+        with self._cache_lock:
+            for entry in self._cache.values():
+                for item in entry.get("streams") or []:
+                    if str(item.get("channelId") or "") == channel_id:
+                        ch_name = str(item.get("channelName") or "")
+                        live_title = str(item.get("liveTitle") or "")
+                        break
+                if ch_name or live_title:
+                    break
+        if self._window is not None:
+            try:
+                js = (
+                    "window.__onLiveSlotNavigated && "
+                    f"window.__onLiveSlotNavigated({int(slot_idx)}, {json.dumps(channel_id)}, "
+                    f"{json.dumps(ch_name)}, {json.dumps(live_title)})"
                 )
                 self._window.evaluate_js(js)
             except Exception:
@@ -1465,7 +1496,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("blueAccentApplied") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("themeRestoredDark") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("accentRestoredGreen") is True
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.01"
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.02"
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("loginModalSubRemoved") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusHiddenBefore") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusVisibleAfter") is True
@@ -1485,7 +1516,11 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             == ["1개", "2개", "3개"]
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("defaultLiveSlotCount") == 2
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("liveSlotCountAfterThreeClick") == 3
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("latencyAfterSlotCount") is True
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("chatRankingAfterSlotCount") is True
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("hideChatRankingDefaultOff") is True
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("hideChatRankingAfterOn") is True
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("hideChatRankingRestored") is True
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("latencyAfterChatRanking") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("defaultLatencyMode") == "instant"
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("smoothSpeedHiddenAtDefault") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("smoothSpeedVisibleWhenSmooth") is True
@@ -1616,6 +1651,8 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
         ctx_menu = (live_res or {}).get("contextMenuChecks") or {}
         f_sync = (live_res or {}).get("liveFollowDetectSyncChecks") or {}
         l_ui = (live_res or {}).get("latencyUiChecks") or {}
+        rank_ui = (live_res or {}).get("chatRankingLiveChecks") or {}
+        link_nav = (live_res or {}).get("liveLinkNavChecks") or {}
         real_lat = (p_replace or {}).get("latency") or {}
         live_mode_ok = (
             isinstance(live_res, dict)
@@ -1687,6 +1724,20 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and unauth_notif_res.get("loggedIn") is False
             and (live_res.get("liveFollowDetectSyncChecks") or {}).get("liveDetectSyncSlotFollowing") is True
             and (live_res.get("liveFollowDetectSyncChecks") or {}).get("liveDetectSyncCardHeartFollowing") is True
+            and rank_ui.get("hiddenAttrOn") is True
+            and rank_ui.get("stylePresentOn") is True
+            and rank_ui.get("rankingHiddenOrAbsentOn") is True
+            and rank_ui.get("hiddenAttrClearedAfterOff") is True
+            and link_nav.get("navRpcOk") is True
+            and link_nav.get("channelUpdatedToCid1") is True
+            and link_nav.get("jsHeaderUpdatedToCid1") is True
+            and link_nav.get("autoSetupIncremented") is True
+            and link_nav.get("completed") is True
+            and link_nav.get("unmuted") is True
+            and link_nav.get("wide") is True
+            and link_nav.get("headerHidden") is True
+            and link_nav.get("cleanbotOff") is True
+            and link_nav.get("rankingStillHidden") is True
             and live_res.get("cardButtonsLayoutOk") is True
             and live_res.get("cardHeartAccentBorder") is True
             and (live_res.get("drag1") or {}).get("ghostVisibleDuringDrag") is True

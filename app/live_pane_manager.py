@@ -10,15 +10,157 @@ from typing import Any, Callable
 
 
 CHANNEL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+LIVE_URL_RE = re.compile(r"^https?://chzzk\.naver\.com/live/([A-Za-z0-9_-]{4,64})(?:[/?#].*)?$", re.IGNORECASE)
+LIVE_CHAT_POPOUT_RE = re.compile(r"^https?://chzzk\.naver\.com/live/[A-Za-z0-9_-]{4,64}/chat(?:[/?#].*)?$", re.IGNORECASE)
 MAX_LIVE_SLOTS = 3
 
-LIVE_INIT_DOCUMENT_JS = r"""
-try {
-  if (location.hostname === 'chzzk.naver.com' || location.hostname.endsWith('.chzzk.naver.com')) {
-    localStorage.setItem('cleanbot', 'false');
+
+def extract_live_channel_id(url: str) -> str | None:
+    """Return channelId when url points to a CHZZK live page (excluding /chat popouts), else None."""
+    candidate = str(url or "").strip()
+    if not candidate or LIVE_CHAT_POPOUT_RE.match(candidate):
+        return None
+    m = LIVE_URL_RE.match(candidate)
+    if not m:
+        return None
+    cid = m.group(1)
+    return cid if CHANNEL_ID_RE.match(cid) else None
+
+
+LIVE_CHAT_RANKING_CSS = r"""
+html[data-chzzk-hide-chat-ranking="1"] aside > div:has(> button[class*="_ranking_button_"]),
+html[data-chzzk-hide-chat-ranking="1"] aside > div:has(> strong[class*="_ranking_"]),
+html[data-chzzk-hide-chat-ranking="1"] aside > div:has(> div > button[aria-label*="랭킹"]),
+html[data-chzzk-hide-chat-ranking="1"] aside > div[class*="live_chatting_ranking"],
+html[data-chzzk-hide-chat-ranking="1"] div:has(> button[class*="_ranking_button_"]),
+html[data-chzzk-hide-chat-ranking="1"] div:has(> strong[class*="_ranking_"]) {
+  display: none !important;
+}
+""".strip()
+
+_RANKING_CSS_JSON = json.dumps(LIVE_CHAT_RANKING_CSS)
+
+LIVE_INIT_DOCUMENT_JS = (
+    """
+(() => {
+  const rankCss = __RANK_CSS__;
+  const isChzzk = location.hostname === 'chzzk.naver.com' || location.hostname.endsWith('.chzzk.naver.com');
+  try {
+    if (isChzzk) {
+      localStorage.setItem('cleanbot', 'false');
+    }
+  } catch {}
+
+  window.__chzzkEnsureChatRankingStyle = () => {
+    try {
+      let styleEl = document.getElementById('chzzk-explorer-chat-ranking-style');
+      if (!styleEl) {
+        styleEl = document.createElement('style');
+        styleEl.id = 'chzzk-explorer-chat-ranking-style';
+        styleEl.textContent = rankCss;
+      } else if (styleEl.textContent !== rankCss) {
+        styleEl.textContent = rankCss;
+      }
+      const target = document.head || document.documentElement;
+      if (target && styleEl.parentNode !== target) {
+        target.appendChild(styleEl);
+      }
+    } catch {}
+  };
+
+  window.__chzzkSetHideChatRanking = (enabled) => {
+    window.__chzzkEnsureChatRankingStyle();
+    try {
+      const root = document.documentElement;
+      if (root) {
+        if (enabled) {
+          root.dataset.chzzkHideChatRanking = '1';
+        } else {
+          delete root.dataset.chzzkHideChatRanking;
+        }
+      }
+    } catch {}
+    try {
+      if (isChzzk) {
+        localStorage.setItem('__chzzk_explorer_hide_chat_ranking', enabled ? '1' : '0');
+      }
+    } catch {}
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => {
+      if (typeof window.__chzzkEnsureChatRankingStyle === 'function') {
+        window.__chzzkEnsureChatRankingStyle();
+      }
+    }, { once: true });
   }
-} catch {}
-"""
+
+  try {
+    if (isChzzk && localStorage.getItem('__chzzk_explorer_hide_chat_ranking') === '1') {
+      window.__chzzkSetHideChatRanking(true);
+    }
+  } catch {}
+})();
+""".replace("__RANK_CSS__", _RANKING_CSS_JSON)
+)
+
+
+def build_hide_chat_ranking_js(enabled: bool) -> str:
+    """Build self-contained JS to install/toggle the CHZZK chat ranking hiding rule immediately."""
+    flag = "true" if bool(enabled) else "false"
+    return (
+        """
+(() => {
+  const rankCss = __RANK_CSS__;
+  const isChzzk = location.hostname === 'chzzk.naver.com' || location.hostname.endsWith('.chzzk.naver.com');
+  if (typeof window.__chzzkEnsureChatRankingStyle !== 'function') {
+    window.__chzzkEnsureChatRankingStyle = () => {
+      try {
+        let styleEl = document.getElementById('chzzk-explorer-chat-ranking-style');
+        if (!styleEl) {
+          styleEl = document.createElement('style');
+          styleEl.id = 'chzzk-explorer-chat-ranking-style';
+          styleEl.textContent = rankCss;
+        } else if (styleEl.textContent !== rankCss) {
+          styleEl.textContent = rankCss;
+        }
+        const target = document.head || document.documentElement;
+        if (target && styleEl.parentNode !== target) {
+          target.appendChild(styleEl);
+        }
+      } catch {}
+    };
+  }
+  if (typeof window.__chzzkSetHideChatRanking !== 'function') {
+    window.__chzzkSetHideChatRanking = (flag) => {
+      window.__chzzkEnsureChatRankingStyle();
+      try {
+        const root = document.documentElement;
+        if (root) {
+          if (flag) {
+            root.dataset.chzzkHideChatRanking = '1';
+          } else {
+            delete root.dataset.chzzkHideChatRanking;
+          }
+        }
+      } catch {}
+      try {
+        if (isChzzk) {
+          localStorage.setItem('__chzzk_explorer_hide_chat_ranking', flag ? '1' : '0');
+        }
+      } catch {}
+    };
+  }
+  window.__chzzkSetHideChatRanking(__FLAG__);
+})();
+""".replace("__RANK_CSS__", _RANKING_CSS_JSON).replace("__FLAG__", flag)
+    )
+
+
+def build_auto_setup_js(min_run_ms: int = 0) -> str:
+    """Build LIVE_AUTO_SETUP_JS configured with an optional minimum run delay for SPA transitions."""
+    ms = max(0, int(min_run_ms))
+    return f"window.__chzzkAutoLiveMinRunMs = {ms};\n{LIVE_AUTO_SETUP_JS}"
 
 LIVE_AUTO_SETUP_JS = r"""
 (() => {
@@ -53,6 +195,7 @@ LIVE_AUTO_SETUP_JS = r"""
 
   const onUserInput = (ev) => {
     if (ev && ev.isTrusted) {
+      if (Date.now() - startedAt < 250) return;
       userInteracted = true;
       stop('user_interacted');
     }
@@ -140,6 +283,7 @@ LIVE_AUTO_SETUP_JS = r"""
       }
     }
 
+    const minRunMs = Number(window.__chzzkAutoLiveMinRunMs || 0);
     if (
       !normalPromptVisible &&
       isWide &&
@@ -150,7 +294,7 @@ LIVE_AUTO_SETUP_JS = r"""
       !btnSaysUnmute
     ) {
       if (!stableSince) stableSince = now;
-      if (now - stableSince >= 1500) {
+      if (now - startedAt >= minRunMs && now - stableSince >= 1500) {
         stop('completed');
       }
     } else {
@@ -179,11 +323,19 @@ _INSPECT_PLAYER_JS = r"""
   const vb = document.querySelector('button.pzp-pc-volume-button, button.pzp-volume-button');
   const wide = document.querySelector('button.pzp-pc-viewmode-button, button.pzp-viewmode-button');
   const header = document.querySelector('header');
+  const rBtn = document.querySelector(
+    'aside > div > button[class*="_ranking_button_"], aside > div > strong[class*="_ranking_"], div > button[class*="_ranking_button_"], div > strong[class*="_ranking_"]'
+  );
+  const rBox = rBtn ? rBtn.parentElement : null;
   return JSON.stringify({
+    url: String(window.location.href || ''),
     auto: window.__chzzkAutoLiveState || null,
     follow: window.__chzzkDetectedFollow || null,
     latency: window.__chzzkLatencyState || null,
     cleanbot: (() => { try { return localStorage.getItem('cleanbot'); } catch { return null; } })(),
+    hideChatRankingAttr: String(document.documentElement?.dataset?.chzzkHideChatRanking || ''),
+    hideChatRankingStylePresent: Boolean(document.getElementById('chzzk-explorer-chat-ranking-style')),
+    chatRankingHeight: rBox ? Math.round(rBox.getBoundingClientRect().height) : -1,
     video: v ? {
       muted: Boolean(v.muted),
       volume: v.volume,
@@ -947,16 +1099,20 @@ class LivePaneManager:
         on_follow_status: Callable[[int, str, bool, bool | None], Any] | None = None,
         on_followed_list: Callable[[list[str]], Any] | None = None,
         on_latency_stats: Callable[[int, str, dict[str, Any]], Any] | None = None,
+        on_slot_navigated: Callable[[int, str], Any] | None = None,
         latency_config: dict[str, Any] | None = None,
         theme: str = "dark",
         slot_count: int = 2,
+        hide_chat_ranking: bool = False,
     ) -> None:
         self._lock = threading.Lock()
         self._on_open_external_url = on_open_external_url
         self._on_follow_status = on_follow_status
         self._on_followed_list = on_followed_list
         self._on_latency_stats = on_latency_stats
+        self._on_slot_navigated = on_slot_navigated
         self._latency_config = _normalize_latency_config(latency_config)
+        self._hide_chat_ranking = bool(hide_chat_ranking)
         self._theme = "light" if str(theme or "").lower() == "light" else "dark"
         self._window: Any = None
         self._form_hooked = False
@@ -1223,7 +1379,7 @@ class LivePaneManager:
                     if raw_msg:
                         self._handle_slot_web_message(slot_idx, str(raw_msg))
 
-                def _on_new_window(_s: Any, nw_args: Any) -> None:
+                def _on_new_window(nw_sender: Any, nw_args: Any) -> None:
                     try:
                         nw_args.set_Handled(True)
                     except Exception:
@@ -1235,18 +1391,27 @@ class LivePaneManager:
                         uri = str(nw_args.get_Uri())
                     except Exception:
                         uri = str(getattr(nw_args, "Uri", ""))
-                    if uri and self._on_open_external_url is not None:
-                        threading.Thread(
-                            target=self._on_open_external_url,
-                            args=(uri,),
-                            daemon=True,
-                        ).start()
+                    self._handle_new_window_request(nw_sender, slot_idx, uri)
 
                 def _on_fullscreen_changed(fs_sender: Any, _fs_args: Any) -> None:
                     is_fs = bool(getattr(fs_sender, "ContainsFullScreenElement", False))
                     with self._lock:
                         self._fullscreen_slot = slot_idx if is_fs else None
                     self._apply_layout_ui(form)
+
+                def _on_dom_content_loaded(dom_sender: Any, _dom_args: Any) -> None:
+                    try:
+                        src = str(dom_sender.Source or "")
+                    except Exception:
+                        src = ""
+                    if not src.startswith("https://chzzk.naver.com/"):
+                        return
+                    with self._lock:
+                        hide_ranking = self._hide_chat_ranking
+                    try:
+                        dom_sender.ExecuteScriptAsync(build_hide_chat_ranking_js(hide_ranking))
+                    except Exception:
+                        pass
 
                 def _on_nav_completed(nav_sender: Any, nav_args: Any) -> None:
                     if not getattr(nav_args, "IsSuccess", True):
@@ -1257,41 +1422,35 @@ class LivePaneManager:
                         src = ""
                     if not src:
                         return
-                    run_auto = False
-                    run_follow_detect = False
-                    latency_cfg_json = ""
-                    with self._lock:
-                        slot = self._slots[slot_idx]
-                        slot["last_nav_url"] = src
-                        if self._live_mode and slot["active"] and src.startswith("https://chzzk.naver.com/live/"):
-                            run_follow_detect = True
-                            latency_cfg_json = json.dumps(self._latency_config)
-                            if slot["auto_setup_pending"]:
-                                slot["auto_setup_pending"] = False
-                                slot["auto_setup_count"] += 1
-                                run_auto = True
-                    if run_follow_detect:
-                        try:
-                            nav_sender.ExecuteScriptAsync(LIVE_FOLLOW_DETECT_JS)
-                        except Exception:
-                            pass
-                        try:
-                            nav_sender.ExecuteScriptAsync(
-                                f"window.__chzzkLatencyConfig = {latency_cfg_json};\n{LIVE_LATENCY_MONITOR_JS}"
-                            )
-                        except Exception:
-                            pass
-                    if run_auto:
-                        try:
-                            nav_sender.ExecuteScriptAsync(LIVE_AUTO_SETUP_JS)
-                        except Exception:
-                            pass
+                    self._handle_slot_live_url(nav_sender, slot_idx, src, is_spa=False)
+
+                def _on_source_changed(src_sender: Any, src_args: Any) -> None:
+                    if getattr(src_args, "IsNewDocument", True):
+                        return
+                    try:
+                        src = str(src_sender.Source or "")
+                    except Exception:
+                        src = ""
+                    if not src:
+                        return
+                    self._handle_slot_live_url(src_sender, slot_idx, src, is_spa=True)
 
                 core_obj.NewWindowRequested += _on_new_window
                 core_obj.ContainsFullScreenElementChanged += _on_fullscreen_changed
+                core_obj.DOMContentLoaded += _on_dom_content_loaded
                 core_obj.NavigationCompleted += _on_nav_completed
+                core_obj.SourceChanged += _on_source_changed
                 core_obj.WebMessageReceived += _on_web_message
-                self._event_refs.extend([_on_new_window, _on_fullscreen_changed, _on_nav_completed, _on_web_message])
+                self._event_refs.extend(
+                    [
+                        _on_new_window,
+                        _on_fullscreen_changed,
+                        _on_dom_content_loaded,
+                        _on_nav_completed,
+                        _on_source_changed,
+                        _on_web_message,
+                    ]
+                )
             except Exception:
                 return
 
@@ -1611,6 +1770,153 @@ class LivePaneManager:
         ev.wait(timeout)
         return holder.get("data", {})
 
+    def _handle_slot_live_url(
+        self,
+        core_obj: Any,
+        slot_idx: int,
+        src: str,
+        *,
+        is_spa: bool = False,
+    ) -> bool:
+        """Apply live player/chat/follow/latency scripts when a slot enters or reloads any CHZZK live URL."""
+        idx = validate_slot_index(slot_idx)
+        cid = extract_live_channel_id(src)
+        with self._lock:
+            slot = self._slots[idx]
+            prev_nav_url = str(slot.get("last_nav_url") or "")
+            prev_cid = str(slot.get("channel_id") or "")
+            slot["last_nav_url"] = src
+            if not (self._live_mode and slot["active"] and cid):
+                return False
+            if is_spa:
+                prev_live_cid = extract_live_channel_id(prev_nav_url)
+                if prev_live_cid == cid and not slot["auto_setup_pending"]:
+                    return False
+
+            canonical_url = f"https://chzzk.naver.com/live/{cid}"
+            channel_changed = cid != prev_cid
+            slot["channel_id"] = cid
+            slot["url"] = canonical_url
+            slot["auto_setup_pending"] = False
+            slot["auto_setup_count"] += 1
+            if channel_changed:
+                slot["channel_name"] = ""
+                slot["live_title"] = ""
+                slot["detected_follow"] = None
+                slot["detected_notification"] = None
+                slot["latency_stats"] = None
+            latency_cfg_json = json.dumps(self._latency_config)
+            hide_ranking = self._hide_chat_ranking
+            nav_cb = self._on_slot_navigated if channel_changed else None
+
+        if nav_cb is not None:
+            threading.Thread(target=nav_cb, args=(idx, cid), daemon=True).start()
+
+        if core_obj is not None:
+            for script in (
+                build_hide_chat_ranking_js(hide_ranking),
+                LIVE_FOLLOW_DETECT_JS,
+                f"window.__chzzkLatencyConfig = {latency_cfg_json};\n{LIVE_LATENCY_MONITOR_JS}",
+                build_auto_setup_js(2500 if is_spa else 0),
+            ):
+                try:
+                    core_obj.ExecuteScriptAsync(script)
+                except Exception:
+                    pass
+        return True
+
+    def _handle_new_window_request(self, core_obj: Any, slot_idx: int, uri: str) -> str:
+        """Keep CHZZK live links inside the live slot so settings still apply; route other URLs externally."""
+        idx = validate_slot_index(slot_idx)
+        target_uri = str(uri or "").strip()
+        cid = extract_live_channel_id(target_uri)
+        if cid:
+            nav_cb: Callable[[int, str], Any] | None = None
+            canonical_url = f"https://chzzk.naver.com/live/{cid}"
+            in_slot = False
+            with self._lock:
+                slot = self._slots[idx]
+                if self._live_mode and slot["active"]:
+                    in_slot = True
+                    slot["channel_id"] = cid
+                    slot["channel_name"] = ""
+                    slot["live_title"] = ""
+                    slot["url"] = canonical_url
+                    slot["auto_setup_pending"] = True
+                    slot["detected_follow"] = None
+                    slot["detected_notification"] = None
+                    slot["latency_stats"] = None
+                    nav_cb = self._on_slot_navigated
+            if in_slot:
+                if core_obj is not None:
+                    try:
+                        core_obj.Navigate(canonical_url)
+                    except Exception:
+                        pass
+                if nav_cb is not None:
+                    threading.Thread(target=nav_cb, args=(idx, cid), daemon=True).start()
+                return "slot"
+
+        if target_uri and self._on_open_external_url is not None:
+            threading.Thread(
+                target=self._on_open_external_url,
+                args=(target_uri,),
+                daemon=True,
+            ).start()
+            return "external"
+        return "ignored"
+
+    def set_hide_chat_ranking(self, enabled: bool) -> bool:
+        """Toggle CHZZK weekly donation/power chat ranking visibility across all live slots."""
+        flag = bool(enabled)
+        with self._lock:
+            self._hide_chat_ranking = flag
+            webviews = [
+                s["webview"]
+                for s in self._slots
+                if s["webview"] is not None and s["ready"]
+            ]
+
+        if webviews:
+            js = build_hide_chat_ranking_js(flag)
+
+            def _apply_ranking() -> None:
+                for cw in webviews:
+                    try:
+                        if not getattr(cw, "IsDisposed", True) and getattr(cw, "CoreWebView2", None) is not None:
+                            cw.CoreWebView2.ExecuteScriptAsync(js)
+                    except Exception:
+                        pass
+
+            self._invoke_ui(_apply_ranking)
+        return flag
+
+    def navigate_slot_script(self, slot_idx: int, url: str) -> dict[str, Any]:
+        """Navigate an active slot via window.location.assign to exercise real in-slot live link navigation."""
+        idx = validate_slot_index(slot_idx)
+        target = str(url or "").strip()
+        if not target.startswith("https://chzzk.naver.com/"):
+            return {"ok": False, "error": "유효하지 않은 CHZZK URL입니다."}
+        with self._lock:
+            slot = self._slots[idx]
+            active = bool(slot["active"])
+            cw = slot["webview"]
+            ready = bool(slot["ready"])
+        if not active or cw is None or not ready:
+            return {"ok": False, "error": "활성화된 방송 창이 없습니다."}
+
+        js = f"window.location.assign({json.dumps(target)});"
+
+        def _nav_ui() -> None:
+            try:
+                if not getattr(cw, "IsDisposed", True) and getattr(cw, "CoreWebView2", None) is not None:
+                    cw.CoreWebView2.ExecuteScriptAsync(js)
+            except Exception:
+                pass
+
+        self._invoke_ui(_nav_ui)
+        return {"ok": True, "slot": idx, "url": target}
+
     def set_latency_config(self, config: dict[str, Any] | None) -> dict[str, Any]:
         """Update latency monitoring/auto-correction config and push to active WebView2 slots."""
         norm = _normalize_latency_config(config)
@@ -1829,5 +2135,6 @@ class LivePaneManager:
                 "slotCount": self._slot_count,
                 "dragActive": self._drag_active,
                 "fullscreenSlot": self._fullscreen_slot,
+                "hideChatRanking": self._hide_chat_ranking,
                 "slots": slots_out,
             }
