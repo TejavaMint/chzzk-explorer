@@ -418,6 +418,42 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "hide_chat_ranking": False,
 }
 
+DEFAULT_LIVE_SESSION: dict[str, Any] = {
+    "enabled": False,
+    "slots": [None, None, None],
+}
+
+_CHANNEL_ID_SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+
+
+def _normalize_live_session(raw: Any) -> dict[str, Any]:
+    out = copy.deepcopy(DEFAULT_LIVE_SESSION)
+    if not isinstance(raw, dict):
+        return out
+    enabled = bool(raw.get("enabled", False))
+    out["enabled"] = enabled
+    if not enabled:
+        return out
+    raw_slots = raw.get("slots")
+    if isinstance(raw_slots, list):
+        norm_slots: list[dict[str, str] | None] = []
+        for idx in range(3):
+            entry = raw_slots[idx] if idx < len(raw_slots) else None
+            if isinstance(entry, dict):
+                cid = str(entry.get("channelId") or "").strip()
+                if _CHANNEL_ID_SESSION_RE.match(cid):
+                    norm_slots.append(
+                        {
+                            "channelId": cid,
+                            "channelName": str(entry.get("channelName") or ""),
+                            "liveTitle": str(entry.get("liveTitle") or ""),
+                        }
+                    )
+                    continue
+            norm_slots.append(None)
+        out["slots"] = norm_slots
+    return out
+
 
 def _normalize_settings(raw: Any) -> dict[str, Any]:
     out = copy.deepcopy(DEFAULT_SETTINGS)
@@ -475,6 +511,7 @@ class AppStorage:
         self._data: dict[str, Any] = {
             "filters": copy.deepcopy(DEFAULT_FILTERS),
             "settings": copy.deepcopy(DEFAULT_SETTINGS),
+            "live_session": copy.deepcopy(DEFAULT_LIVE_SESSION),
             "blocked_channels": {},
             "auth_encrypted": "",
         }
@@ -495,6 +532,7 @@ class AppStorage:
 
             self._data["filters"] = _normalize_filters(raw.get("filters"))
             self._data["settings"] = _normalize_settings(raw.get("settings"))
+            self._data["live_session"] = _normalize_live_session(raw.get("live_session"))
 
             blocked_raw = raw.get("blocked_channels")
             blocked_clean: dict[str, dict[str, str]] = {}
@@ -584,6 +622,18 @@ class AppStorage:
             normalized = _normalize_settings(merged)
             if normalized != self._data["settings"]:
                 self._data["settings"] = normalized
+                self.save()
+            return copy.deepcopy(normalized)
+
+    def get_live_session(self) -> dict[str, Any]:
+        with self._lock:
+            return copy.deepcopy(self._data["live_session"])
+
+    def set_live_session(self, session: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            normalized = _normalize_live_session(session)
+            if normalized != self._data["live_session"]:
+                self._data["live_session"] = normalized
                 self.save()
             return copy.deepcopy(normalized)
 

@@ -66,7 +66,7 @@
       auto_disable_follow_notification: false,
       hide_chat_ranking: false,
     },
-    appVersion: "v1.03",
+    appVersion: "v1.04",
     updateInfo: null,
     pollGen: 0,
     settingsSeq: 0,
@@ -1478,16 +1478,37 @@
 
     card.draggable = false;
     card.addEventListener("pointerdown", (ev) => {
-      if (state.liveMode === "off" || ev.button !== 0 || ev.target.closest("button")) return;
-      state.liveDrag = {
+      if (state.liveMode === "off" || ev.target.closest("button")) return;
+      const pointerType = ev.pointerType || "mouse";
+      if (pointerType === "touch" && ev.isPrimary === false) return;
+      if (pointerType !== "touch" && ev.button !== 0) return;
+      const drag = {
         pointerId: ev.pointerId,
+        pointerType,
         startX: ev.clientX,
         startY: ev.clientY,
+        lastX: ev.clientX,
+        lastY: ev.clientY,
         item,
         cardEl: card,
         active: false,
         hoverSlot: null,
+        longPressTimer: null,
       };
+      if (pointerType === "touch") {
+        drag.longPressTimer = setTimeout(() => {
+          if (state.liveDrag === drag && !drag.active) {
+            activateLiveDrag(drag, drag.lastX, drag.lastY);
+          }
+        }, 220);
+      }
+      state.liveDrag = drag;
+    });
+    card.addEventListener("contextmenu", (ev) => {
+      if (state.liveDrag && state.liveDrag.pointerType === "touch") {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
     });
 
     card.addEventListener("click", () => {
@@ -2257,6 +2278,18 @@
     return resolveAutoLiveLayout(width, height);
   }
 
+  function syncLiveModeButtonsUi() {
+    const isActive = state.liveMode !== "off";
+    const count = getLiveSlotCount();
+    [1, 2, 3].forEach((n) => {
+      const btn = $(`liveModeSlotBtn${n}`);
+      if (!btn) return;
+      const pressed = isActive && count === n;
+      btn.classList.toggle("active", pressed);
+      btn.setAttribute("aria-pressed", pressed ? "true" : "false");
+    });
+  }
+
   function syncLiveSlotCountUi() {
     const count = getLiveSlotCount();
     const stage = $("liveStage");
@@ -2272,6 +2305,7 @@
       }
       renderLiveSlotUi(idx);
     }
+    syncLiveModeButtonsUi();
   }
 
   function getLiveLayoutPayload() {
@@ -2368,9 +2402,9 @@
     if (slotEl) slotEl.classList.toggle("active", active);
     if (titleEl) {
       if (active) {
-        const titlePart = info.liveTitle ? ` — ${info.liveTitle}` : "";
-        titleEl.textContent = `${info.channelName || info.channelId}${titlePart}`;
-        titleEl.title = titleEl.textContent;
+        const displayName = info.channelName || info.channelId;
+        titleEl.textContent = displayName;
+        titleEl.title = displayName;
       } else {
         titleEl.textContent = "비어 있음";
         titleEl.title = "";
@@ -2801,12 +2835,44 @@
     ghost.appendChild(meta);
   }
 
-  function positionLiveDragGhost(clientX, clientY) {
+  function positionLiveDragGhost(clientX, clientY, isTouch = false) {
     const ghost = $("liveDragGhost");
     if (!ghost) return;
-    const x = Math.min(Math.max(8, clientX + 14), Math.max(8, window.innerWidth - 270));
-    const y = Math.min(Math.max(8, clientY + 14), Math.max(8, window.innerHeight - 60));
+    const x = Math.min(Math.max(8, clientX + (isTouch ? -60 : 14)), Math.max(8, window.innerWidth - 270));
+    const y = isTouch
+      ? Math.min(Math.max(8, clientY - 52), Math.max(8, window.innerHeight - 60))
+      : Math.min(Math.max(8, clientY + 14), Math.max(8, window.innerHeight - 60));
     ghost.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+  }
+
+  function updateDragHoverSlot(drag, clientX, clientY) {
+    const hover = hitTestLiveSlot(clientX, clientY);
+    if (drag.hoverSlot !== hover) {
+      drag.hoverSlot = hover;
+      for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
+        $(`liveSlot${idx}`)?.classList.toggle("drop-hover", hover === idx);
+      }
+    }
+  }
+
+  function activateLiveDrag(drag, clientX, clientY) {
+    if (!drag || drag.active) return;
+    if (drag.longPressTimer) {
+      clearTimeout(drag.longPressTimer);
+      drag.longPressTimer = null;
+    }
+    drag.active = true;
+    drag.cardEl?.classList.add("touch-drag-active");
+    try {
+      drag.cardEl?.setPointerCapture(drag.pointerId);
+    } catch {}
+    renderLiveDragGhost(drag.item);
+    $("liveDragGhost")?.classList.remove("hidden");
+    document.body.classList.add("live-dragging");
+    $("liveStage")?.classList.add("live-dragging");
+    apiCall("set_live_drag_active", true).catch(() => {});
+    positionLiveDragGhost(clientX, clientY, drag.pointerType === "touch");
+    updateDragHoverSlot(drag, clientX, clientY);
   }
 
   function hitTestLiveSlot(clientX, clientY) {
@@ -2833,16 +2899,22 @@
   function clearDragVisuals() {
     document.body.classList.remove("live-dragging");
     $("liveStage")?.classList.remove("live-dragging");
+    document.querySelectorAll(".stream-card.touch-drag-active").forEach((el) => {
+      el.classList.remove("touch-drag-active");
+    });
     for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
       $(`liveSlot${idx}`)?.classList.remove("drop-hover");
     }
     $("liveDragGhost")?.classList.add("hidden");
   }
 
-  async function setLiveModeLayout(targetMode) {
+  async function setLiveModeLayout(targetMode, options = {}) {
     const next = targetMode === "horizontal" || targetMode === "vertical" ? targetMode : "off";
     if (next === state.liveMode) return;
     const prevMode = state.liveMode;
+    if (state.liveDrag?.longPressTimer) {
+      clearTimeout(state.liveDrag.longPressTimer);
+    }
     state.liveMode = next;
     state.liveDrag = null;
     clearDragVisuals();
@@ -2859,11 +2931,7 @@
     }
     $("liveStage")?.classList.toggle("hidden", !isActive);
 
-    const toggleBtn = $("liveModeToggleBtn");
-    if (toggleBtn) {
-      toggleBtn.classList.toggle("active", isActive);
-      toggleBtn.setAttribute("aria-pressed", isActive ? "true" : "false");
-    }
+    syncLiveModeButtonsUi();
 
     const slotCount = getLiveSlotCount();
     if (!isActive) {
@@ -2882,12 +2950,13 @@
     }
 
     syncLiveSlotCountUi();
+    const preserveSavedSlots = Boolean(options.preserveSavedSlots);
     const p = new Promise((resolve) => {
       requestAnimationFrame(() => {
         requestAnimationFrame(resolve);
       });
     }).then(() =>
-      apiCall("set_live_mode", true, getLiveLayoutPayload(), next, slotCount).catch((err) => {
+      apiCall("set_live_mode", true, getLiveLayoutPayload(), next, slotCount, preserveSavedSlots).catch((err) => {
         showToast(`라이브 모드 전환 실패: ${err.message || err}`);
       })
     );
@@ -2906,6 +2975,23 @@
       return setLiveModeLayout(forceValue ? resolveDesiredLiveLayout() : "off");
     }
     return setLiveModeLayout(state.liveMode === "off" ? resolveDesiredLiveLayout() : "off");
+  }
+
+  async function handleLiveModeSlotButtonClick(targetCount) {
+    const parsed = Number.parseInt(targetCount, 10);
+    const count = parsed === 1 || parsed === 2 || parsed === 3 ? parsed : 2;
+    if (state.liveMode !== "off" && getLiveSlotCount() === count) {
+      await setLiveModeLayout("off");
+      return;
+    }
+    if (state.liveMode !== "off") {
+      applyLiveSlotCount(count);
+      return;
+    }
+    state.settings.live_slot_count = count;
+    syncLiveSlotCountUi();
+    saveSettingsPatch({ live_slot_count: count });
+    await setLiveModeLayout(resolveDesiredLiveLayout());
   }
 
   async function loadStreamIntoLiveSlot(slotIdx, item) {
@@ -3137,39 +3223,6 @@
     return nextCount;
   }
 
-  function closeLiveSlotContextMenu() {
-    const menu = $("liveSlotContextMenu");
-    if (menu) menu.classList.add("hidden");
-  }
-
-  function openLiveSlotContextMenu() {
-    const menu = $("liveSlotContextMenu");
-    const anchor = $("liveModeToggleBtn");
-    if (!menu) return;
-    const currentCount = getLiveSlotCount();
-    menu.querySelectorAll(".context-menu-item").forEach((item) => {
-      const val = Number.parseInt(item.dataset.slotCount, 10);
-      const isActive = val === currentCount;
-      item.classList.toggle("active", isActive);
-      item.setAttribute("aria-checked", isActive ? "true" : "false");
-    });
-    menu.classList.remove("hidden");
-    const menuRect = menu.getBoundingClientRect();
-    const maxLeft = Math.max(8, (window.innerWidth || 1200) - menuRect.width - 8);
-    const maxTop = Math.max(8, (window.innerHeight || 800) - menuRect.height - 8);
-    let left = 248;
-    let top = maxTop;
-    if (anchor) {
-      const btnRect = anchor.getBoundingClientRect();
-      if (btnRect.width > 0) {
-        left = Math.max(8, Math.min(btnRect.right + 8, maxLeft));
-        top = Math.max(8, Math.min(btnRect.bottom - menuRect.height, maxTop));
-      }
-    }
-    menu.style.left = `${Math.round(left)}px`;
-    menu.style.top = `${Math.round(top)}px`;
-  }
-
   function syncSettingsUi() {
     applyThemeAndAccent();
     const mode = state.settings.link_open_mode === "new_window" ? "new_window" : "existing";
@@ -3209,9 +3262,6 @@
     document.querySelectorAll("#liveLayoutModeGroup .seg-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.value === layoutMode);
     });
-    document.querySelectorAll("#liveSlotCountGroup .seg-btn").forEach((btn) => {
-      btn.classList.toggle("active", Number.parseInt(btn.dataset.value, 10) === slotCount);
-    });
     document.querySelectorAll("#latencyCorrectionModeGroup .seg-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.value === latencyMode);
     });
@@ -3242,7 +3292,7 @@
     const autoCheckCb = $("autoCheckUpdateCheckbox");
     if (autoCheckCb) autoCheckCb.checked = Boolean(state.settings.auto_check_update);
     const versionBadge = $("appVersionBadge");
-    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.03";
+    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.04";
     syncLiveSlotCountUi();
   }
 
@@ -3250,7 +3300,7 @@
     const statusEl = $("updateCheckStatus");
     if (!statusEl || !info) return;
     statusEl.innerHTML = "";
-    const version = state.appVersion || "v1.03";
+    const version = state.appVersion || "v1.04";
     if (info.checking) {
       statusEl.textContent = `업데이트 확인 중... (현재 ${version})`;
       statusEl.classList.remove("hidden");
@@ -3497,32 +3547,11 @@
       state.liveResizeObserver = ro;
     }
 
-    $("liveModeToggleBtn")?.addEventListener("click", () => {
-      closeLiveSlotContextMenu();
-      toggleLiveMode();
-    });
-    $("liveModeToggleBtn")?.addEventListener("contextmenu", (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      openLiveSlotContextMenu();
-    });
-    document.querySelectorAll("#liveSlotContextMenu .context-menu-item").forEach((item) => {
-      item.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        const nextCount = applyLiveSlotCount(item.dataset.slotCount);
-        closeLiveSlotContextMenu();
-        showToast(`라이브 화면 개수가 ${nextCount}개로 변경되었습니다.`);
+    [1, 2, 3].forEach((n) => {
+      $(`liveModeSlotBtn${n}`)?.addEventListener("click", () => {
+        handleLiveModeSlotButtonClick(n);
       });
     });
-    document.addEventListener("pointerdown", (ev) => {
-      const menu = $("liveSlotContextMenu");
-      if (!menu || menu.classList.contains("hidden")) return;
-      if (menu.contains(ev.target) || ev.target === $("liveModeToggleBtn") || $("liveModeToggleBtn")?.contains(ev.target)) {
-        return;
-      }
-      closeLiveSlotContextMenu();
-    });
-    window.addEventListener("blur", closeLiveSlotContextMenu);
 
     [0, 1, 2].forEach((idx) => {
       $(`liveSlotCatchup${idx}`)?.addEventListener("click", () => {
@@ -3567,31 +3596,56 @@
     window.addEventListener("pointermove", (ev) => {
       const drag = state.liveDrag;
       if (!drag || ev.pointerId !== drag.pointerId) return;
+      drag.lastX = ev.clientX;
+      drag.lastY = ev.clientY;
       if (!drag.active) {
-        if (Math.hypot(ev.clientX - drag.startX, ev.clientY - drag.startY) < 8) return;
-        drag.active = true;
-        try {
-          drag.cardEl.setPointerCapture(ev.pointerId);
-        } catch {}
-        renderLiveDragGhost(drag.item);
-        $("liveDragGhost")?.classList.remove("hidden");
-        document.body.classList.add("live-dragging");
-        $("liveStage")?.classList.add("live-dragging");
-        apiCall("set_live_drag_active", true).catch(() => {});
-      }
-      positionLiveDragGhost(ev.clientX, ev.clientY);
-      const hover = hitTestLiveSlot(ev.clientX, ev.clientY);
-      if (drag.hoverSlot !== hover) {
-        drag.hoverSlot = hover;
-        for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
-          $(`liveSlot${idx}`)?.classList.toggle("drop-hover", hover === idx);
+        const dx = ev.clientX - drag.startX;
+        const dy = ev.clientY - drag.startY;
+        const dist = Math.hypot(dx, dy);
+        if (drag.pointerType === "touch") {
+          if (dist < 10) return;
+          if (drag.longPressTimer) {
+            clearTimeout(drag.longPressTimer);
+            drag.longPressTimer = null;
+          }
+          if (state.liveMode === "horizontal" && dx > 0 && Math.abs(dx) >= Math.abs(dy) * 1.15) {
+            activateLiveDrag(drag, ev.clientX, ev.clientY);
+          } else {
+            state.liveDrag = null;
+            return;
+          }
+        } else {
+          if (dist < 8) return;
+          activateLiveDrag(drag, ev.clientX, ev.clientY);
         }
       }
+      if (drag.active) {
+        if (drag.pointerType === "touch" && ev.cancelable) {
+          ev.preventDefault();
+        }
+        positionLiveDragGhost(ev.clientX, ev.clientY, drag.pointerType === "touch");
+        updateDragHoverSlot(drag, ev.clientX, ev.clientY);
+      }
     });
+
+    window.addEventListener(
+      "touchmove",
+      (ev) => {
+        if (state.liveDrag?.active && ev.cancelable) {
+          ev.preventDefault();
+        }
+      },
+      { passive: false }
+    );
 
     const finishLiveDrag = async (ev, cancelled) => {
       const drag = state.liveDrag;
       if (!drag || (ev && ev.pointerId !== undefined && ev.pointerId !== drag.pointerId)) return;
+      if (drag.longPressTimer) {
+        clearTimeout(drag.longPressTimer);
+        drag.longPressTimer = null;
+      }
+      drag.cardEl?.classList.remove("touch-drag-active");
       state.liveDrag = null;
       if (!drag.active) return;
 
@@ -4327,11 +4381,6 @@
         }
       });
     });
-    document.querySelectorAll("#liveSlotCountGroup .seg-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        applyLiveSlotCount(btn.dataset.value);
-      });
-    });
     document.querySelectorAll("#latencyCorrectionModeGroup .seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         const nextMode = btn.dataset.value === "smooth" ? "smooth" : "instant";
@@ -4426,11 +4475,6 @@
         }
         return;
       }
-      if (ev.key === "Escape" && $("liveSlotContextMenu") && !$("liveSlotContextMenu").classList.contains("hidden")) {
-        ev.preventDefault();
-        closeLiveSlotContextMenu();
-        return;
-      }
       if (ev.key === "Escape" && !$("confirmModal").classList.contains("hidden")) {
         ev.preventDefault();
         closeConfirmModal();
@@ -4459,7 +4503,7 @@
 
     const initial = await apiCall("get_initial_state");
     state.smokeMode = Boolean(initial.smokeMode);
-    state.appVersion = initial.appVersion || "v1.03";
+    state.appVersion = initial.appVersion || "v1.04";
     state.tagSetsMeta = initial.tagSets || {};
     state.lastKnownYmd = formatYmd(new Date());
     state.filters = { ...state.filters, ...(initial.filters || {}) };
@@ -4491,6 +4535,23 @@
     updateBlockedBadge();
     renderAuthArea();
     rescheduleAutoRefresh();
+
+    if (initial.liveSession && initial.liveSession.enabled) {
+      const savedSlots = Array.isArray(initial.liveSession.slots) ? initial.liveSession.slots : [];
+      await setLiveModeLayout(resolveDesiredLiveLayout(), { preserveSavedSlots: true });
+      const activeCount = Math.min(getLiveSlotCount(), savedSlots.length);
+      for (let idx = 0; idx < activeCount; idx += 1) {
+        const entry = savedSlots[idx];
+        if (entry && entry.channelId) {
+          await loadStreamIntoLiveSlot(idx, {
+            channelId: entry.channelId,
+            channelName: entry.channelName || entry.channelId,
+            liveTitle: entry.liveTitle || "",
+            liveUrl: `https://chzzk.naver.com/live/${entry.channelId}`,
+          });
+        }
+      }
+    }
 
     if (!state.smokeMode && !state.dateWatcherTimer) {
       state.dateWatcherTimer = setInterval(() => applyDateRollover(), 30000);
@@ -4743,22 +4804,41 @@
       const sidebar = $("filterSidebar");
       const toggleSidebarBtn = $("toggleSidebarBtn");
       const settingsBtn = $("settingsModalBtn");
-      const liveBtn = $("liveModeToggleBtn");
+      const liveBtn1 = $("liveModeSlotBtn1");
+      const liveBtn2 = $("liveModeSlotBtn2");
+      const liveBtn3 = $("liveModeSlotBtn3");
 
       if (sidebar.classList.contains("collapsed")) {
         toggleSidebarBtn.click();
       }
       const gearExpanded = settingsBtn.getBoundingClientRect();
-      const liveExpanded = liveBtn.getBoundingClientRect();
-      const expandedButtonRightOfSettings =
-        liveExpanded.width > 0 && gearExpanded.width > 0 && liveExpanded.left >= gearExpanded.right - 2;
-      const liveBtnLabel = (liveBtn.querySelector(".sidebar-live-mode-label")?.textContent || "").trim();
+      const b1Exp = liveBtn1.getBoundingClientRect();
+      const b2Exp = liveBtn2.getBoundingClientRect();
+      const b3Exp = liveBtn3.getBoundingClientRect();
+      const expWidths = [gearExpanded.width, b1Exp.width, b2Exp.width, b3Exp.width];
+      const expandedButtonsFourWaySplit = Boolean(
+        Math.min(...expWidths) > 20 &&
+        Math.max(...expWidths) - Math.min(...expWidths) <= 4 &&
+        b1Exp.left >= gearExpanded.right - 2 &&
+        b2Exp.left >= b1Exp.right - 2 &&
+        b3Exp.left >= b2Exp.right - 2
+      );
+      const liveBtnTexts = [liveBtn1, liveBtn2, liveBtn3].map((b) => (b?.textContent || "").replace(/\s+/g, "").trim());
 
       toggleSidebarBtn.click();
       const gearCollapsed = settingsBtn.getBoundingClientRect();
-      const liveCollapsed = liveBtn.getBoundingClientRect();
-      const collapsedButtonAboveSettings =
-        liveCollapsed.width > 0 && gearCollapsed.width > 0 && liveCollapsed.bottom <= gearCollapsed.top + 4;
+      const b1Col = liveBtn1.getBoundingClientRect();
+      const b2Col = liveBtn2.getBoundingClientRect();
+      const b3Col = liveBtn3.getBoundingClientRect();
+      const collapsedButtonsStacked123Settings = Boolean(
+        b1Col.width > 0 &&
+        b2Col.width > 0 &&
+        b3Col.width > 0 &&
+        gearCollapsed.width > 0 &&
+        b1Col.bottom <= b2Col.top + 4 &&
+        b2Col.bottom <= b3Col.top + 4 &&
+        b3Col.bottom <= gearCollapsed.top + 4
+      );
       toggleSidebarBtn.click();
 
       const aspectRatio12Checks = {
@@ -4768,7 +4848,7 @@
         tall960x1000: resolveAutoLiveLayout(960, 1000) === "vertical",
       };
 
-      liveBtn.click();
+      liveBtn2.click();
       await new Promise((r) => setTimeout(r, 200));
       const slot2HiddenAtDefaultCount2 = $("liveSlot2").classList.contains("hidden");
 
@@ -4830,7 +4910,7 @@
 
       const waitForSlotAutoPlayer = async (slotIdx, minAutoCount) => {
         let player = {};
-        for (let i = 0; i < 70; i++) {
+        for (let i = 0; i < 80; i++) {
           await new Promise((r) => setTimeout(r, 250));
           const st = await apiCall("get_live_pane_state");
           const slot = st?.slots?.[slotIdx];
@@ -4850,12 +4930,12 @@
         const ex = tRect.left + tRect.width / 2;
         const ey = tRect.top + tRect.height / 2;
 
-        cardEl.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerId: 101, clientX: sx, clientY: sy }));
-        window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerId: 101, clientX: sx + 20, clientY: sy }));
+        cardEl.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, isPrimary: true, button: 0, pointerId: 101, clientX: sx, clientY: sy }));
+        window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, isPrimary: true, pointerId: 101, clientX: sx + 20, clientY: sy }));
         const ghostVisibleDuringDrag = !$("liveDragGhost").classList.contains("hidden");
-        window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerId: 101, clientX: ex, clientY: ey }));
+        window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, isPrimary: true, pointerId: 101, clientX: ex, clientY: ey }));
         const hoverClassApplied = $(`liveSlot${targetSlotIdx}`).classList.contains("drop-hover");
-        window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 101, clientX: ex, clientY: ey }));
+        window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, isPrimary: true, pointerId: 101, clientX: ex, clientY: ey }));
         if (testClickSuppression) {
           cardEl.dispatchEvent(new MouseEvent("click", { bubbles: true }));
         }
@@ -4996,13 +5076,25 @@
       }
       renderLiveSlotUi(0);
 
-      // Long title truncation check in live slot header
+      // Streamer-name-only & long name truncation check in live slot header
+      const savedChannelName = state.liveSlots[0]?.channelName || "";
       const savedLiveTitle = state.liveSlots[0]?.liveTitle || "";
       if (state.liveSlots[0]) {
-        state.liveSlots[0].liveTitle = "아주 긴 방송 제목 테스트 ".repeat(14);
+        state.liveSlots[0].channelName = savedChannelName || "테스트스트리머";
+        state.liveSlots[0].liveTitle = "테스트방제_노출금지";
         renderLiveSlotUi(0);
       }
       const titleEl0 = $("liveSlotTitle0");
+      const headerShowsStreamerNameOnly = Boolean(
+        titleEl0 &&
+        titleEl0.textContent === (state.liveSlots[0]?.channelName || cid2) &&
+        !titleEl0.textContent.includes("테스트방제_노출금지") &&
+        !titleEl0.textContent.includes("—")
+      );
+      if (state.liveSlots[0]) {
+        state.liveSlots[0].channelName = "아주 긴 스트리머 이름 테스트 ".repeat(14);
+        renderLiveSlotUi(0);
+      }
       const headerEl0 = $("liveSlot0")?.querySelector(".live-slot-header");
       const actionsEl0 = $("liveSlot0")?.querySelector(".live-slot-actions");
       const titleTruncated = Boolean(titleEl0 && titleEl0.scrollWidth > titleEl0.clientWidth);
@@ -5013,6 +5105,7 @@
         actionsEl0.getBoundingClientRect().width > 0
       );
       if (state.liveSlots[0]) {
+        state.liveSlots[0].channelName = savedChannelName;
         state.liveSlots[0].liveTitle = savedLiveTitle;
         renderLiveSlotUi(0);
       }
@@ -5035,8 +5128,8 @@
         stateAfterSwitchToVertical?.slots?.[1]?.createdWebviewCount === stateAfterBothSlots?.slots?.[1]?.createdWebviewCount
       );
 
-      // Switch live slot count 2 -> 3 in Settings, load slot 2 without interrupting slots 0 & 1
-      document.querySelector("#liveSlotCountGroup .seg-btn[data-value='3']").click();
+      // Switch live slot count 2 -> 3 via split sidebar button [3], load slot 2 without interrupting slots 0 & 1
+      liveBtn3.click();
       await new Promise((r) => setTimeout(r, 220));
       const slot2VisibleAtCount3 = !$("liveSlot2").classList.contains("hidden");
       const slot2RectVertical3 = $("liveSlot2").getBoundingClientRect();
@@ -5051,8 +5144,8 @@
         stateAfterThreeSlots?.slots?.[2]?.webviewCreated === true
       );
 
-      // Switch live slot count 3 -> 1 -> keeps slot 0 playing without reload, closes slots 1 & 2
-      document.querySelector("#liveSlotCountGroup .seg-btn[data-value='1']").click();
+      // Switch live slot count 3 -> 1 via split sidebar button [1] -> keeps slot 0 playing without reload, closes slots 1 & 2
+      liveBtn1.click();
       await new Promise((r) => setTimeout(r, 220));
       const stateAfterOneSlot = await apiCall("get_live_pane_state");
       const oneSlotTrimmedCleanly = Boolean(
@@ -5065,67 +5158,10 @@
         stateAfterOneSlot?.slots?.[2]?.active === false
       );
 
-      // Restore defaults ("auto" & 2 slots) before testing right-click context menu & closing
-      document.querySelector("#liveSlotCountGroup .seg-btn[data-value='2']").click();
+      // Restore default count 2 & auto layout before testing link nav, touch drag, & closing
+      liveBtn2.click();
       document.querySelector("#liveLayoutModeGroup .seg-btn[data-value='auto']").click();
       await new Promise((r) => setTimeout(r, 200));
-
-      // Right-click liveModeToggleBtn fixed-position context menu test
-      const liveBtnRectForMenu = liveBtn.getBoundingClientRect();
-      liveBtn.dispatchEvent(
-        new MouseEvent("contextmenu", {
-          bubbles: true,
-          cancelable: true,
-          button: 2,
-          clientX: liveBtnRectForMenu.left + 4,
-          clientY: liveBtnRectForMenu.top + 4,
-        })
-      );
-      const contextMenuEl = $("liveSlotContextMenu");
-      const contextMenuOpened = Boolean(contextMenuEl && !contextMenuEl.classList.contains("hidden"));
-      const menuRectPosA = contextMenuEl?.getBoundingClientRect();
-      liveBtn.dispatchEvent(
-        new MouseEvent("contextmenu", {
-          bubbles: true,
-          cancelable: true,
-          button: 2,
-          clientX: liveBtnRectForMenu.right - 4,
-          clientY: liveBtnRectForMenu.bottom - 4,
-        })
-      );
-      const menuRectPosB = contextMenuEl?.getBoundingClientRect();
-      const contextMenuFixedPosition = Boolean(
-        menuRectPosA &&
-        menuRectPosB &&
-        Math.abs(menuRectPosA.left - menuRectPosB.left) < 1 &&
-        Math.abs(menuRectPosA.top - menuRectPosB.top) < 1
-      );
-      const contextMenuRightOfButtonNoOverlap = Boolean(
-        menuRectPosB &&
-        menuRectPosB.left >= liveBtnRectForMenu.right + 4
-      );
-      contextMenuEl?.querySelector(".context-menu-item[data-slot-count='3']")?.click();
-      await new Promise((r) => setTimeout(r, 150));
-      const contextMenuSelected3 = Boolean(
-        state.settings.live_slot_count === 3 &&
-        contextMenuEl?.classList.contains("hidden") &&
-        !$("liveSlot2").classList.contains("hidden")
-      );
-      liveBtn.dispatchEvent(
-        new MouseEvent("contextmenu", {
-          bubbles: true,
-          cancelable: true,
-          button: 2,
-          clientX: liveBtnRectForMenu.left + 8,
-          clientY: liveBtnRectForMenu.top + 8,
-        })
-      );
-      contextMenuEl?.querySelector(".context-menu-item[data-slot-count='2']")?.click();
-      await new Promise((r) => setTimeout(r, 150));
-      const contextMenuRestored2 = Boolean(
-        state.settings.live_slot_count === 2 &&
-        $("liveSlot2").classList.contains("hidden")
-      );
 
       // Verify WebView2 follow-detect sync updates both live slot button and card heart button
       const savedUserLiveSync = state.user;
@@ -5188,14 +5224,37 @@
       const pRankOff = await apiCall("inspect_live_slot_player", 0);
       chatRankingLiveChecks.hiddenAttrClearedAfterOff = String(pRankOff?.hideChatRankingAttr || "") === "";
 
+      // Touch drag (horizontal swipe on touch pointerType) & liveSession persistence check
+      const tCardRect = card2.getBoundingClientRect();
+      const tSlotRect = $("liveSlotBody0").getBoundingClientRect();
+      const tsx = tCardRect.left + Math.min(40, tCardRect.width / 2);
+      const tsy = tCardRect.top + Math.min(30, tCardRect.height / 2);
+      const tex = tSlotRect.left + tSlotRect.width / 2;
+      const tey = tSlotRect.top + tSlotRect.height / 2;
+      card2.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, isPrimary: true, pointerType: "touch", button: 0, pointerId: 202, clientX: tsx, clientY: tsy }));
+      window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, isPrimary: true, pointerType: "touch", pointerId: 202, clientX: tsx + 28, clientY: tsy }));
+      const touchDragActivated = !$("liveDragGhost").classList.contains("hidden");
+      window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, isPrimary: true, pointerType: "touch", pointerId: 202, clientX: tex, clientY: tey }));
+      window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, isPrimary: true, pointerType: "touch", pointerId: 202, clientX: tex, clientY: tey }));
+      await new Promise((r) => setTimeout(r, 450));
+      const stAfterTouch = await apiCall("get_live_pane_state");
+      const touchDragLoadedSlot0 = stAfterTouch?.slots?.[0]?.channelId === cid2;
+      const initDuringLive = await apiCall("get_initial_state");
+      const sessionActiveWithSlots = Boolean(
+        initDuringLive?.liveSession?.enabled === true &&
+        initDuringLive?.liveSession?.slots?.[0]?.channelId === cid2
+      );
+
       $("liveSlotClose0").click();
       await new Promise((r) => setTimeout(r, 200));
       const stateAfterCloseSlot0 = await apiCall("get_live_pane_state");
 
-      liveBtn.click();
+      liveBtn2.click();
       await new Promise((r) => setTimeout(r, 200));
       const stateAfterExit = await apiCall("get_live_pane_state");
       const explorerRectAfterExit = $("explorerPane").getBoundingClientRect();
+      const initAfterExit = await apiCall("get_initial_state");
+      const sessionClearedAfterExit = Boolean(initAfterExit?.liveSession?.enabled === false);
 
       // Blocked channels bulk clear confirmation popup check
       const blkRes = await apiCall("block_channel", {
@@ -5218,9 +5277,17 @@
 
       window.__smokeTestLiveModeResult = {
         done: true,
-        expandedButtonRightOfSettings,
-        collapsedButtonAboveSettings,
-        liveBtnLabel,
+        expandedButtonsFourWaySplit,
+        collapsedButtonsStacked123Settings,
+        liveBtnTexts,
+        touchDragChecks: {
+          touchDragActivated,
+          touchDragLoadedSlot0,
+        },
+        liveSessionChecks: {
+          sessionActiveWithSlots,
+          sessionClearedAfterExit,
+        },
         aspectRatio12Checks,
         slot2HiddenAtDefaultCount2,
         liveStageVisible,
@@ -5239,13 +5306,6 @@
         oneSlotTrimmedCleanly,
         cardButtonsLayoutOk,
         cardHeartAccentBorder,
-        contextMenuChecks: {
-          contextMenuOpened,
-          contextMenuFixedPosition,
-          contextMenuRightOfButtonNoOverlap,
-          contextMenuSelected3,
-          contextMenuRestored2,
-        },
         liveFollowDetectSyncChecks: {
           liveDetectSyncSlotFollowing,
           liveDetectSyncCardHeartFollowing,
@@ -5284,6 +5344,7 @@
         },
         titleTruncationChecks: {
           titleTruncated,
+          headerShowsStreamerNameOnly,
           actionsFitInHeader,
         },
         cid1,
@@ -5951,19 +6012,13 @@
     const liveLayoutAfterVerticalClick = state.settings.live_layout_mode;
     document.querySelector("#liveLayoutModeGroup .seg-btn[data-value='auto']").click();
 
-    const liveSlotCountLabels = Array.from(document.querySelectorAll("#liveSlotCountGroup .seg-btn")).map((b) =>
-      b.textContent.trim()
-    );
-    const defaultLiveSlotCount = state.settings.live_slot_count;
-    document.querySelector("#liveSlotCountGroup .seg-btn[data-value='3']").click();
-    const liveSlotCountAfterThreeClick = state.settings.live_slot_count;
-    document.querySelector("#liveSlotCountGroup .seg-btn[data-value='2']").click();
-
-    // Chat ranking & Latency correction settings checks
-    const slotCountCard = $("liveSlotCountGroup")?.closest(".setting-group");
+    // Chat ranking & Latency correction settings checks (liveSlotCount & contextMenu removed in v1.04)
+    const layoutModeCard = $("liveLayoutModeGroup")?.closest(".setting-group");
     const chatRankingGroup = $("settingsChatRankingGroup");
     const latencyGroup = $("settingsLatencyGroup");
-    const chatRankingAfterSlotCount = Boolean(slotCountCard && chatRankingGroup && slotCountCard.nextElementSibling === chatRankingGroup);
+    const liveSlotCountSettingRemoved = !$("liveSlotCountGroup");
+    const contextMenuRemoved = !$("liveSlotContextMenu");
+    const chatRankingAfterLayoutMode = Boolean(layoutModeCard && chatRankingGroup && layoutModeCard.nextElementSibling === chatRankingGroup);
     const latencyAfterChatRanking = Boolean(chatRankingGroup && latencyGroup && chatRankingGroup.nextElementSibling === latencyGroup);
     const hideChatRankingEl = $("hideChatRankingToggle");
     const hideChatRankingDefaultOff = Boolean(hideChatRankingEl && !hideChatRankingEl.checked);
@@ -6085,7 +6140,7 @@
       loginModalSubRemoved: !document.querySelector("#loginModal .modal-sub"),
       updateStatusHiddenBefore,
       updateStatusVisibleAfter,
-      updateStatusHasVersion: updateStatusText.includes("v1.03"),
+      updateStatusHasVersion: updateStatusText.includes("v1.04"),
       autoUpdateDefault,
       autoUpdateAfterToggle,
       linkOpenModeLabels,
@@ -6095,10 +6150,9 @@
       liveLayoutModeLabels,
       defaultLiveLayoutMode,
       liveLayoutAfterVerticalClick,
-      liveSlotCountLabels,
-      defaultLiveSlotCount,
-      liveSlotCountAfterThreeClick,
-      chatRankingAfterSlotCount,
+      liveSlotCountSettingRemoved,
+      contextMenuRemoved,
+      chatRankingAfterLayoutMode,
       hideChatRankingDefaultOff,
       hideChatRankingAfterOn,
       hideChatRankingRestored,

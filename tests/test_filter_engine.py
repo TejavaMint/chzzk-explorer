@@ -33,6 +33,7 @@ from app.filter_engine import (
 )
 from app.live_pane_manager import (
     LIVE_AUTO_SETUP_JS,
+    LIVE_CHAT_POPUP_CSS,
     LIVE_CHAT_RANKING_CSS,
     LIVE_INIT_DOCUMENT_JS,
     LIVE_LATENCY_MONITOR_JS,
@@ -684,7 +685,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
             self.assertEqual([x["liveId"] for x in fetched], [1, 2, 3, 4])
 
     def test_settings_persistence_and_browser_launch_helpers(self) -> None:
-        self.assertEqual(APP_VERSION, "v1.03")
+        self.assertEqual(APP_VERSION, "v1.04")
         free_port = _find_free_local_port()
         self.assertTrue(1 <= free_port <= 65535)
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2113,13 +2114,13 @@ class NormalizeAndStorageTests(unittest.TestCase):
             api = Api(storage=storage, smoke_mode=False)
 
             newer_payload = {
-                "tag_name": "v1.04",
-                "name": "CHZZK Explorer v1.04",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.04",
+                "tag_name": "v1.05",
+                "name": "CHZZK Explorer v1.05",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.05",
                 "assets": [
                     {
                         "name": "ChzzkExplorer.exe",
-                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.04/ChzzkExplorer.exe",
+                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.05/ChzzkExplorer.exe",
                     }
                 ],
             }
@@ -2127,12 +2128,12 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 upd = api.check_for_updates()
             self.assertTrue(upd["ok"])
             self.assertTrue(upd["hasUpdate"])
-            self.assertEqual(upd["latestVersion"], "v1.04")
+            self.assertEqual(upd["latestVersion"], "v1.05")
             self.assertTrue(upd["downloadUrl"].endswith("/ChzzkExplorer.exe"))
 
             same_payload = {
-                "tag_name": "v1.03",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.03",
+                "tag_name": "v1.04",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.04",
                 "assets": [],
             }
             with patch("app.main.requests.get", return_value=_MockResp(200, same_payload)):
@@ -2152,12 +2153,95 @@ class NormalizeAndStorageTests(unittest.TestCase):
 
             opened_urls: list[str] = []
             api._open_external_url = lambda u, mode=None: opened_urls.append(u) or {"ok": True, "url": u}  # type: ignore[method-assign]
-            api.open_release_page(f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.04")
+            api.open_release_page(f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.05")
             api.open_release_page("https://evil.example.com/phish")
             self.assertEqual(
                 opened_urls,
-                [f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.04", GITHUB_RELEASES_PAGE_URL],
+                [f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.05", GITHUB_RELEASES_PAGE_URL],
             )
+
+    def test_chat_popup_css_and_live_session_persistence(self) -> None:
+        # 1. Expanded weekly ranking panel selector & chat popup sizing CSS rules
+        self.assertIn('aside#aside-chatting > div:has(button[aria-label*="랭킹"])', LIVE_CHAT_RANKING_CSS)
+        self.assertIn("calc(100vh - 110px)", LIVE_CHAT_POPUP_CSS)
+        self.assertIn("calc(100vh - 8px)", LIVE_CHAT_POPUP_CSS)
+        self.assertIn("@media (max-height: 560px)", LIVE_CHAT_POPUP_CSS)
+        self.assertIn('div[role="alertdialog"]:has([class*="_history_"])', LIVE_CHAT_POPUP_CSS)
+        self.assertIn("chzzk-explorer-chat-popup-style", LIVE_INIT_DOCUMENT_JS)
+        popup_js_off = build_hide_chat_ranking_js(False)
+        self.assertIn("chzzk-explorer-chat-popup-style", popup_js_off)
+        self.assertIn("__chzzkEnsureChatPopupStyle()", popup_js_off)
+
+        # 2. Live session storage normalization, invalid ID filtering, and Api lifecycle persistence
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = Path(tmpdir) / "config.json"
+            storage = AppStorage(config_path=cfg)
+            self.assertEqual(storage.get_live_session(), {"enabled": False, "slots": [None, None, None]})
+
+            saved = storage.set_live_session(
+                {
+                    "enabled": True,
+                    "slots": [
+                        {"channelId": "ch_valid_a", "channelName": "스트리머A", "liveTitle": "방제A"},
+                        {"channelId": "bad!id", "channelName": "Bad", "liveTitle": "Bad"},
+                        {"channelId": "ch_valid_c", "channelName": "스트리머C", "liveTitle": ""},
+                    ],
+                }
+            )
+            self.assertEqual(
+                saved,
+                {
+                    "enabled": True,
+                    "slots": [
+                        {"channelId": "ch_valid_a", "channelName": "스트리머A", "liveTitle": "방제A"},
+                        None,
+                        {"channelId": "ch_valid_c", "channelName": "스트리머C", "liveTitle": ""},
+                    ],
+                },
+            )
+            reloaded = AppStorage(config_path=cfg)
+            self.assertEqual(reloaded.get_live_session(), saved)
+
+            # Api persistence: preserve_saved_slots keeps saved channels on startup toggle, load/nav/trim update, exit clears
+            api = Api(storage=storage, smoke_mode=False)
+            self.assertEqual(api.get_initial_state()["liveSession"], saved)
+            api.set_live_mode(True, mode="horizontal", slot_count=3, preserve_saved_slots=True)
+            self.assertEqual(storage.get_live_session(), saved)
+
+            api.load_live_slot(0, "ch_live_0", "Streamer0", "Title0")
+            api.load_live_slot(2, "ch_live_2", "Streamer2", "Title2")
+            self.assertEqual(
+                storage.get_live_session(),
+                {
+                    "enabled": True,
+                    "slots": [
+                        {"channelId": "ch_live_0", "channelName": "Streamer0", "liveTitle": "Title0"},
+                        None,
+                        {"channelId": "ch_live_2", "channelName": "Streamer2", "liveTitle": "Title2"},
+                    ],
+                },
+            )
+            api._on_live_slot_navigated(0, "ch_live_0")
+            api._live_panes.update_slot_metadata(0, "ch_live_0", "Updated0", "NewTitle0")
+            api._persist_live_session()
+            self.assertEqual(storage.get_live_session()["slots"][0]["channelName"], "Updated0")
+
+            api.set_live_slot_count(1)
+            self.assertEqual(
+                storage.get_live_session(),
+                {
+                    "enabled": True,
+                    "slots": [
+                        {"channelId": "ch_live_0", "channelName": "Updated0", "liveTitle": "NewTitle0"},
+                        None,
+                        None,
+                    ],
+                },
+            )
+            api.close_live_slot(0)
+            self.assertEqual(storage.get_live_session(), {"enabled": True, "slots": [None, None, None]})
+            api.set_live_mode(False, mode="off", slot_count=1)
+            self.assertEqual(storage.get_live_session(), {"enabled": False, "slots": [None, None, None]})
 
 
 class LiveApiSmokeTests(unittest.TestCase):

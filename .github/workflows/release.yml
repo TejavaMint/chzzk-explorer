@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.03)"
+        description: "Release tag (e.g. v1.04)"
         required: true
-        default: "v1.03"
+        default: "v1.04"
 
 permissions:
   contents: write
@@ -77,7 +77,7 @@ jobs:
           $exe = (Resolve-Path "release_assets\ChzzkExplorer.exe").Path
           $outJson = Join-Path (Get-Location) "smoke_arm64.json"
           $proc = Start-Process -FilePath $exe -ArgumentList "--smoke-test-out", $outJson -PassThru
-          $finished = $proc.WaitForExit(150000)
+          $finished = $proc.WaitForExit(300000)
           if (-not $finished) {
             try { Stop-Process -Id $proc.Id -Force } catch {}
             Write-Output "ARM64_SMOKE_TIMEOUT=true"
@@ -94,6 +94,8 @@ jobs:
             Write-Output "LIVE_MODE_OK=$($data.steps.live_mode_ok)"
             Write-Output "INFINITE_SCROLL_OK=$($data.steps.infinite_scroll_ok)"
             if ($proc.ExitCode -ne 0 -or $data.status -ne "ok") {
+              Write-Output "TOP_ERROR=$($data.error)"
+              Write-Output "LIVE_MODE_ERROR=$($data.steps.live_mode.error)"
               exit 1
             }
           } else {

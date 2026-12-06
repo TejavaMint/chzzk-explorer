@@ -40,7 +40,7 @@ from app.storage import (
 )
 
 
-APP_VERSION = "v1.03"
+APP_VERSION = "v1.04"
 GITHUB_REPO = "TejavaMint/chzzk-explorer"
 GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -447,6 +447,7 @@ class Api:
         return {
             "filters": filters,
             "settings": self._storage.get_settings(),
+            "liveSession": self._storage.get_live_session(),
             "blockedChannels": blocked,
             "followedChannelIds": followed_ids,
             "user": user,
@@ -871,14 +872,47 @@ class Api:
         self._live_panes.set_hide_chat_ranking(bool(saved.get("hide_chat_ranking", False)))
         return {"settings": saved}
 
+    def _persist_live_session(self, *, preserve_saved_slots: bool = False) -> None:
+        st = self._live_panes.get_state()
+        enabled = bool(st.get("liveMode"))
+        slot_count = int(st.get("slotCount") or 2)
+        if not enabled:
+            payload: dict[str, Any] = {"enabled": False, "slots": [None, None, None]}
+        else:
+            slots_out: list[dict[str, str] | None] = [None, None, None]
+            has_live_slot = False
+            for idx, slot in enumerate((st.get("slots") or [])[:3]):
+                if idx >= slot_count or not isinstance(slot, dict):
+                    continue
+                cid = str(slot.get("channelId") or "").strip()
+                if slot.get("active") and cid:
+                    slots_out[idx] = {
+                        "channelId": cid,
+                        "channelName": str(slot.get("channelName") or ""),
+                        "liveTitle": str(slot.get("liveTitle") or ""),
+                    }
+                    has_live_slot = True
+            if preserve_saved_slots and not has_live_slot:
+                prev = self._storage.get_live_session()
+                prev_slots = prev.get("slots") if isinstance(prev.get("slots"), list) else []
+                for idx in range(min(3, slot_count)):
+                    if idx < len(prev_slots) and isinstance(prev_slots[idx], dict):
+                        slots_out[idx] = dict(prev_slots[idx])
+            payload = {"enabled": True, "slots": slots_out}
+        try:
+            self._storage.set_live_session(payload)
+        except OSError:
+            pass
+
     def set_live_mode(
         self,
         enabled: bool,
         layout: dict[str, Any] | None = None,
         mode: str = "horizontal",
         slot_count: int | None = None,
+        preserve_saved_slots: bool = False,
     ) -> dict[str, Any]:
-        return {
+        res = {
             "state": self._live_panes.set_live_mode(
                 bool(enabled),
                 layout=layout,
@@ -886,13 +920,17 @@ class Api:
                 slot_count=slot_count,
             )
         }
+        self._persist_live_session(preserve_saved_slots=bool(preserve_saved_slots))
+        return res
 
     def set_live_slot_count(
         self,
         slot_count: int,
         layout: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return {"state": self._live_panes.set_slot_count(slot_count, layout=layout)}
+        res = {"state": self._live_panes.set_slot_count(slot_count, layout=layout)}
+        self._persist_live_session()
+        return res
 
     def update_live_layout(self, layout: dict[str, Any] | None = None) -> dict[str, Any]:
         return {"state": self._live_panes.update_layout(layout)}
@@ -908,19 +946,24 @@ class Api:
         live_title: str = "",
         layout: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return self._live_panes.load_slot(
+        res = self._live_panes.load_slot(
             slot_idx=slot_idx,
             channel_id=channel_id,
             channel_name=channel_name,
             live_title=live_title,
             layout=layout,
         )
+        if res.get("ok"):
+            self._persist_live_session()
+        return res
 
     def reload_live_slot(self, slot_idx: int) -> dict[str, Any]:
         return self._live_panes.reload_slot(slot_idx)
 
     def close_live_slot(self, slot_idx: int) -> dict[str, Any]:
-        return self._live_panes.close_slot(slot_idx)
+        res = self._live_panes.close_slot(slot_idx)
+        self._persist_live_session()
+        return res
 
     def catchup_live_slot(
         self,
@@ -1006,6 +1049,8 @@ class Api:
                         break
                 if ch_name or live_title:
                     break
+        self._live_panes.update_slot_metadata(slot_idx, channel_id, ch_name, live_title)
+        self._persist_live_session()
         if self._window is not None:
             try:
                 js = (
@@ -1496,7 +1541,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("blueAccentApplied") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("themeRestoredDark") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("accentRestoredGreen") is True
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.03"
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.04"
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("loginModalSubRemoved") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusHiddenBefore") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusVisibleAfter") is True
@@ -1512,11 +1557,9 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             == ["자동", "좌우 고정", "상하 고정"]
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("defaultLiveLayoutMode") == "auto"
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("liveLayoutAfterVerticalClick") == "vertical"
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("liveSlotCountLabels")
-            == ["1개", "2개", "3개"]
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("defaultLiveSlotCount") == 2
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("liveSlotCountAfterThreeClick") == 3
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("chatRankingAfterSlotCount") is True
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("liveSlotCountSettingRemoved") is True
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("contextMenuRemoved") is True
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("chatRankingAfterLayoutMode") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("hideChatRankingDefaultOff") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("hideChatRankingAfterOn") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("hideChatRankingRestored") is True
@@ -1622,7 +1665,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
 
         window.evaluate_js("window.__smokeTestLiveMode()")
         live_res = None
-        for _ in range(180):
+        for _ in range(500):
             live_res = window.evaluate_js("window.__smokeTestLiveModeResult")
             if isinstance(live_res, dict) and live_res.get("done"):
                 break
@@ -1648,7 +1691,8 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
         t_trunc = (live_res or {}).get("titleTruncationChecks") or {}
         ar_12 = (live_res or {}).get("aspectRatio12Checks") or {}
         b_conf = (live_res or {}).get("blockedConfirmChecks") or {}
-        ctx_menu = (live_res or {}).get("contextMenuChecks") or {}
+        touch_drag = (live_res or {}).get("touchDragChecks") or {}
+        live_sess = (live_res or {}).get("liveSessionChecks") or {}
         f_sync = (live_res or {}).get("liveFollowDetectSyncChecks") or {}
         l_ui = (live_res or {}).get("latencyUiChecks") or {}
         rank_ui = (live_res or {}).get("chatRankingLiveChecks") or {}
@@ -1659,11 +1703,13 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and live_res.get("done") is True
             and not live_res.get("error")
             and live_res.get("cardButtonsLayoutOk") is True
-            and ctx_menu.get("contextMenuOpened") is True
-            and ctx_menu.get("contextMenuFixedPosition") is True
-            and ctx_menu.get("contextMenuRightOfButtonNoOverlap") is True
-            and ctx_menu.get("contextMenuSelected3") is True
-            and ctx_menu.get("contextMenuRestored2") is True
+            and live_res.get("expandedButtonsFourWaySplit") is True
+            and live_res.get("collapsedButtonsStacked123Settings") is True
+            and live_res.get("liveBtnTexts") == ["1", "2", "3"]
+            and touch_drag.get("touchDragActivated") is True
+            and touch_drag.get("touchDragLoadedSlot0") is True
+            and live_sess.get("sessionActiveWithSlots") is True
+            and live_sess.get("sessionClearedAfterExit") is True
             and f_sync.get("liveDetectSyncSlotFollowing") is True
             and f_sync.get("liveDetectSyncCardHeartFollowing") is True
             and l_ui.get("latencyLeftOfCatchup") is True
@@ -1680,9 +1726,6 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and isinstance(real_lat.get("latencySec"), (int, float))
             and float(real_lat.get("latencySec")) >= 0
             and real_lat.get("source") in ("liveInfo", "pdt", "buffer")
-            and live_res.get("expandedButtonRightOfSettings") is True
-            and live_res.get("collapsedButtonAboveSettings") is True
-            and live_res.get("liveBtnLabel") == "라이브 모드"
             and ar_12.get("atExact12") is True
             and ar_12.get("below12") is True
             and ar_12.get("wide1360x880") is True
@@ -1717,6 +1760,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and f_ui.get("unfollowConfirmOpened") is True
             and f_ui.get("unfollowConfirmClosed") is True
             and t_trunc.get("titleTruncated") is True
+            and t_trunc.get("headerShowsStreamerNameOnly") is True
             and t_trunc.get("actionsFitInHeader") is True
             and invalid_follow_res.get("ok") is False
             and unauth_follow_res.get("loggedIn") is False
@@ -1757,6 +1801,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and int(s_replace[0].get("autoSetupCount") or 0) >= 1
             and s_replace[0].get("muted") is False
             and p_replace.get("rebroadcastWatcherActive") is True
+            and p_replace.get("chatPopupStylePresent") is True
             and (p_replace.get("auto") or {}).get("stoppedReason") == "completed"
             and (p_replace.get("video") or {}).get("muted") is False
             and (p_replace.get("video") or {}).get("paused") is False

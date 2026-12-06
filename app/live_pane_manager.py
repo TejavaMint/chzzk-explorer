@@ -31,6 +31,7 @@ LIVE_CHAT_RANKING_CSS = r"""
 html[data-chzzk-hide-chat-ranking="1"] aside > div:has(> button[class*="_ranking_button_"]),
 html[data-chzzk-hide-chat-ranking="1"] aside > div:has(> strong[class*="_ranking_"]),
 html[data-chzzk-hide-chat-ranking="1"] aside > div:has(> div > button[aria-label*="랭킹"]),
+html[data-chzzk-hide-chat-ranking="1"] aside#aside-chatting > div:has(button[aria-label*="랭킹"]),
 html[data-chzzk-hide-chat-ranking="1"] aside > div[class*="live_chatting_ranking"],
 html[data-chzzk-hide-chat-ranking="1"] div:has(> button[class*="_ranking_button_"]),
 html[data-chzzk-hide-chat-ranking="1"] div:has(> strong[class*="_ranking_"]) {
@@ -40,10 +41,106 @@ html[data-chzzk-hide-chat-ranking="1"] div:has(> strong[class*="_ranking_"]) {
 
 _RANKING_CSS_JSON = json.dumps(LIVE_CHAT_RANKING_CSS)
 
+LIVE_CHAT_POPUP_CSS = r"""
+aside#aside-chatting:has([role="alertdialog"], [role="dialog"]) {
+  overflow: visible !important;
+}
+aside#aside-chatting > div:has([role="alertdialog"], [role="dialog"]) {
+  overflow: visible !important;
+  z-index: 1005 !important;
+}
+aside#aside-chatting > div:last-child [role="alertdialog"],
+aside#aside-chatting > div > div[class*="_emoticon_"],
+aside#aside-chatting [role="alertdialog"][class*="_emoticon_"],
+aside#aside-chatting [role="alertdialog"][class*="_layer_"],
+aside#aside-chatting > div:last-child > div[class*="_layer_"] {
+  max-height: calc(100vh - 110px) !important;
+  z-index: 1006 !important;
+}
+aside#aside-chatting [role="dialog"],
+aside#aside-chatting > div [role="dialog"] [role="alertdialog"],
+aside#aside-chatting [role="dialog"] [role="alertdialog"] {
+  max-height: calc(100vh - 8px) !important;
+  z-index: 1007 !important;
+}
+aside#aside-chatting [role="dialog"] [role="alertdialog"] > div[class*="_contents_"],
+aside#aside-chatting div[class*="_container_"]:has(> div[class*="_header_"] > button[class*="_back_button_"]) > div[class*="_content_"] {
+  max-height: calc(100vh - 60px) !important;
+  overflow-y: auto !important;
+  min-height: 0 !important;
+}
+div[role="alertdialog"]:has([class*="_information_"] [class*="_thumbnail_"]),
+div[role="alertdialog"]:has([class*="_history_"]):has([class*="_thumbnail_"]) {
+  max-height: calc(100vh - 12px) !important;
+  z-index: 1008 !important;
+}
+div[role="alertdialog"]:has([class*="_history_"]):has([class*="_thumbnail_"]) > div[class*="_contents_"],
+div[role="alertdialog"]:has([class*="_information_"] [class*="_thumbnail_"]) > div[class*="_contents_"] {
+  overflow-y: auto !important;
+  min-height: 0 !important;
+}
+@media (max-height: 600px) {
+  div[class*="_dimmed_"]:has(> div[role="alertdialog"]) {
+    padding: 8px !important;
+  }
+  div[class*="_dimmed_"] > div[role="alertdialog"] {
+    max-height: calc(100vh - 16px) !important;
+  }
+}
+@media (max-height: 560px) {
+  aside#aside-chatting [role="alertdialog"] {
+    padding-top: 10px !important;
+  }
+  aside#aside-chatting [role="alertdialog"] > div[class*="_header_"] {
+    padding-bottom: 4px !important;
+  }
+  aside#aside-chatting [role="alertdialog"] > div[class*="_contents_"]:not(:empty) {
+    padding-top: 8px !important;
+    padding-bottom: 10px !important;
+    min-height: 0 !important;
+  }
+  aside#aside-chatting [role="alertdialog"] div[class*="_menu_"]:has([class*="_flicking_"]) {
+    height: 44px !important;
+    padding: 3px 0 !important;
+  }
+  aside#aside-chatting [role="alertdialog"] div[class*="_menu_"]:has([class*="_flicking_"]) + div[class*="_area_"] {
+    margin-top: 8px !important;
+    padding-bottom: 8px !important;
+    min-height: 0 !important;
+  }
+  aside#aside-chatting [role="dialog"] [role="alertdialog"] div[class*="_tablist_"] {
+    padding-top: 2px !important;
+  }
+  aside#aside-chatting [role="dialog"] [role="alertdialog"] div[class*="_tab_"] {
+    padding-top: 7px !important;
+    padding-bottom: 7px !important;
+  }
+  aside#aside-chatting [role="dialog"] [role="alertdialog"] div[class*="_area_"] {
+    padding: 10px 14px 12px !important;
+  }
+  div[role="alertdialog"][style*="top:"]:has([class*="_history_"]),
+  div[role="alertdialog"][style*="top:"]:has([class*="_information_"] [class*="_thumbnail_"]) {
+    top: auto !important;
+    bottom: 8px !important;
+    max-height: calc(100vh - 16px) !important;
+  }
+  div[role="alertdialog"]:has([class*="_history_"]) div[class*="_information_"] {
+    padding-bottom: 8px !important;
+  }
+  div[role="alertdialog"]:has([class*="_history_"]) div[class*="_history_"],
+  div[role="alertdialog"]:has([class*="_history_"]) div[class*="_list_"] {
+    padding: 6px 0 !important;
+  }
+}
+""".strip()
+
+_POPUP_CSS_JSON = json.dumps(LIVE_CHAT_POPUP_CSS)
+
 LIVE_INIT_DOCUMENT_JS = (
     """
 (() => {
   const rankCss = __RANK_CSS__;
+  const popupCss = __POPUP_CSS__;
   const isChzzk = location.hostname === 'chzzk.naver.com' || location.hostname.endsWith('.chzzk.naver.com');
   try {
     if (isChzzk) {
@@ -51,15 +148,15 @@ LIVE_INIT_DOCUMENT_JS = (
     }
   } catch {}
 
-  window.__chzzkEnsureChatRankingStyle = () => {
+  const ensureStyleTag = (id, cssText) => {
     try {
-      let styleEl = document.getElementById('chzzk-explorer-chat-ranking-style');
+      let styleEl = document.getElementById(id);
       if (!styleEl) {
         styleEl = document.createElement('style');
-        styleEl.id = 'chzzk-explorer-chat-ranking-style';
-        styleEl.textContent = rankCss;
-      } else if (styleEl.textContent !== rankCss) {
-        styleEl.textContent = rankCss;
+        styleEl.id = id;
+        styleEl.textContent = cssText;
+      } else if (styleEl.textContent !== cssText) {
+        styleEl.textContent = cssText;
       }
       const target = document.head || document.documentElement;
       if (target && styleEl.parentNode !== target) {
@@ -68,8 +165,12 @@ LIVE_INIT_DOCUMENT_JS = (
     } catch {}
   };
 
+  window.__chzzkEnsureChatRankingStyle = () => ensureStyleTag('chzzk-explorer-chat-ranking-style', rankCss);
+  window.__chzzkEnsureChatPopupStyle = () => ensureStyleTag('chzzk-explorer-chat-popup-style', popupCss);
+
   window.__chzzkSetHideChatRanking = (enabled) => {
     window.__chzzkEnsureChatRankingStyle();
+    window.__chzzkEnsureChatPopupStyle();
     try {
       const root = document.documentElement;
       if (root) {
@@ -87,10 +188,17 @@ LIVE_INIT_DOCUMENT_JS = (
     } catch {}
   };
 
+  if (isChzzk) {
+    window.__chzzkEnsureChatPopupStyle();
+  }
+
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {
       if (typeof window.__chzzkEnsureChatRankingStyle === 'function') {
         window.__chzzkEnsureChatRankingStyle();
+      }
+      if (isChzzk && typeof window.__chzzkEnsureChatPopupStyle === 'function') {
+        window.__chzzkEnsureChatPopupStyle();
       }
     }, { once: true });
   }
@@ -101,39 +209,45 @@ LIVE_INIT_DOCUMENT_JS = (
     }
   } catch {}
 })();
-""".replace("__RANK_CSS__", _RANKING_CSS_JSON)
+""".replace("__RANK_CSS__", _RANKING_CSS_JSON).replace("__POPUP_CSS__", _POPUP_CSS_JSON)
 )
 
 
 def build_hide_chat_ranking_js(enabled: bool) -> str:
-    """Build self-contained JS to install/toggle the CHZZK chat ranking hiding rule immediately."""
+    """Build self-contained JS to install/toggle the CHZZK chat ranking hiding rule and popup sizing CSS immediately."""
     flag = "true" if bool(enabled) else "false"
     return (
         """
 (() => {
   const rankCss = __RANK_CSS__;
+  const popupCss = __POPUP_CSS__;
   const isChzzk = location.hostname === 'chzzk.naver.com' || location.hostname.endsWith('.chzzk.naver.com');
+  const ensureStyleTag = (id, cssText) => {
+    try {
+      let styleEl = document.getElementById(id);
+      if (!styleEl) {
+        styleEl = document.createElement('style');
+        styleEl.id = id;
+        styleEl.textContent = cssText;
+      } else if (styleEl.textContent !== cssText) {
+        styleEl.textContent = cssText;
+      }
+      const target = document.head || document.documentElement;
+      if (target && styleEl.parentNode !== target) {
+        target.appendChild(styleEl);
+      }
+    } catch {}
+  };
   if (typeof window.__chzzkEnsureChatRankingStyle !== 'function') {
-    window.__chzzkEnsureChatRankingStyle = () => {
-      try {
-        let styleEl = document.getElementById('chzzk-explorer-chat-ranking-style');
-        if (!styleEl) {
-          styleEl = document.createElement('style');
-          styleEl.id = 'chzzk-explorer-chat-ranking-style';
-          styleEl.textContent = rankCss;
-        } else if (styleEl.textContent !== rankCss) {
-          styleEl.textContent = rankCss;
-        }
-        const target = document.head || document.documentElement;
-        if (target && styleEl.parentNode !== target) {
-          target.appendChild(styleEl);
-        }
-      } catch {}
-    };
+    window.__chzzkEnsureChatRankingStyle = () => ensureStyleTag('chzzk-explorer-chat-ranking-style', rankCss);
+  }
+  if (typeof window.__chzzkEnsureChatPopupStyle !== 'function') {
+    window.__chzzkEnsureChatPopupStyle = () => ensureStyleTag('chzzk-explorer-chat-popup-style', popupCss);
   }
   if (typeof window.__chzzkSetHideChatRanking !== 'function') {
     window.__chzzkSetHideChatRanking = (flag) => {
       window.__chzzkEnsureChatRankingStyle();
+      window.__chzzkEnsureChatPopupStyle();
       try {
         const root = document.documentElement;
         if (root) {
@@ -151,9 +265,12 @@ def build_hide_chat_ranking_js(enabled: bool) -> str:
       } catch {}
     };
   }
+  window.__chzzkEnsureChatPopupStyle();
   window.__chzzkSetHideChatRanking(__FLAG__);
 })();
-""".replace("__RANK_CSS__", _RANKING_CSS_JSON).replace("__FLAG__", flag)
+""".replace("__RANK_CSS__", _RANKING_CSS_JSON)
+        .replace("__POPUP_CSS__", _POPUP_CSS_JSON)
+        .replace("__FLAG__", flag)
     )
 
 
@@ -431,6 +548,7 @@ _INSPECT_PLAYER_JS = r"""
     cleanbot: (() => { try { return localStorage.getItem('cleanbot'); } catch { return null; } })(),
     hideChatRankingAttr: String(document.documentElement?.dataset?.chzzkHideChatRanking || ''),
     hideChatRankingStylePresent: Boolean(document.getElementById('chzzk-explorer-chat-ranking-style')),
+    chatPopupStylePresent: Boolean(document.getElementById('chzzk-explorer-chat-popup-style')),
     chatRankingHeight: rBox ? Math.round(rBox.getBoundingClientRect().height) : -1,
     video: v ? {
       muted: Boolean(v.muted),
@@ -2330,6 +2448,26 @@ class LivePaneManager:
                     should_reload = True
             if should_reload:
                 threading.Thread(target=self.reload_slot, args=(idx,), daemon=True).start()
+
+    def update_slot_metadata(
+        self,
+        slot_idx: int,
+        channel_id: str,
+        channel_name: str = "",
+        live_title: str = "",
+    ) -> None:
+        """Update cached channel name / title metadata for an active slot without triggering a reload."""
+        idx = validate_slot_index(slot_idx)
+        cid = str(channel_id or "").strip()
+        if not cid:
+            return
+        with self._lock:
+            slot = self._slots[idx]
+            if slot["active"] and slot["channel_id"] == cid:
+                if channel_name:
+                    slot["channel_name"] = str(channel_name)
+                if live_title:
+                    slot["live_title"] = str(live_title)
 
     def get_state(self) -> dict[str, Any]:
         with self._lock:
