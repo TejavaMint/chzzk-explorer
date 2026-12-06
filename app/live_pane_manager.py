@@ -421,7 +421,6 @@ LIVE_AUTO_SETUP_JS = r"""
       if (activeVideo && activeVideo.readyState >= 2) {
         const headerEl = document.querySelector('header');
         const headerHidden = Boolean(!headerEl || !isVisible(headerEl));
-        const asideLarge = Boolean(document.querySelector('#aside-chatting[class*="_is_large_"]'));
         const wideBtn =
           document.querySelector('button.pzp-pc-viewmode-button, button.pzp-viewmode-button') ||
           Array.from(document.querySelectorAll('button')).find((b) => {
@@ -440,22 +439,28 @@ LIVE_AUTO_SETUP_JS = r"""
         if (wideBtn && isVisible(wideBtn)) {
           const label = normText(wideBtn);
           const labelLow = label.toLowerCase();
-          const isWideState =
-            label.includes('좁은화면') ||
-            label.includes('기본화면') ||
-            labelLow.includes('narrow') ||
-            labelLow.includes('default') ||
-            labelLow.includes('normal') ||
-            labelLow.includes('exitwide') ||
-            asideLarge ||
-            headerHidden;
+          const ariaLow = (wideBtn.getAttribute('aria-label') || '').replace(/\s+/g, '').toLowerCase();
           const isNotWideBtn =
             label.includes('넓은화면') ||
-            labelLow === 'wide' ||
+            ariaLow === 'wide' ||
+            (labelLow.includes('wide') &&
+              !labelLow.includes('exitwide') &&
+              !labelLow.includes('narrow') &&
+              !labelLow.includes('default') &&
+              !labelLow.includes('normal')) ||
             labelLow.includes('widescreen') ||
             labelLow.includes('wideview') ||
             labelLow.includes('theater');
-          if (isWideState && (!isNotWideBtn || headerHidden)) {
+          const isWideState =
+            headerHidden ||
+            (!isNotWideBtn &&
+              (label.includes('좁은화면') ||
+                label.includes('기본화면') ||
+                labelLow.includes('narrow') ||
+                labelLow.includes('default') ||
+                labelLow.includes('normal') ||
+                labelLow.includes('exitwide')));
+          if (isWideState) {
             isWide = true;
           } else if (isNotWideBtn && now - lastWideTs >= 450 && window.__chzzkAutoLiveState.wideClicks < 6) {
             wideBtn.click();

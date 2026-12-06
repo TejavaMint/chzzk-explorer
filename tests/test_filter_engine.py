@@ -2172,7 +2172,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
         self.assertIn("chzzk-explorer-chat-popup-style", popup_js_off)
         self.assertIn("__chzzkEnsureChatPopupStyle()", popup_js_off)
         self.assertIn("unmute", LIVE_AUTO_SETUP_JS)
-        self.assertIn("_is_large_", LIVE_AUTO_SETUP_JS)
+        self.assertIn("ariaLow === 'wide'", LIVE_AUTO_SETUP_JS)
 
         # 2. Live session storage normalization, invalid ID filtering, and Api lifecycle persistence
         with tempfile.TemporaryDirectory() as tmpdir:
