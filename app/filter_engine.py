@@ -92,13 +92,13 @@ TAG_SET_METADATA: dict[str, dict[str, dict[str, Any]]] = {
             "tags": list(PRESET_TAG_SETS["cam"]),
         },
         "male": {
-            "title": "남자 태그셋",
+            "title": "남성 태그셋",
             "description": "남성 스트리머·남캠·버미육 등 남성 관련 태그 방송을 모아볼 때 사용합니다. 아래 태그 중 하나라도 정확히 일치하는 방송을 포함합니다.",
             "kind": "include",
             "tags": list(PRESET_TAG_SETS["male"]),
         },
         "female": {
-            "title": "여자 태그셋",
+            "title": "여성 태그셋",
             "description": "여성 스트리머·여캠 등 여성 관련 태그 방송을 모아볼 때 사용합니다. 아래 태그 중 하나라도 정확히 일치하는 방송을 포함합니다.",
             "kind": "include",
             "tags": list(PRESET_TAG_SETS["female"]),
@@ -124,13 +124,13 @@ TAG_SET_METADATA: dict[str, dict[str, dict[str, Any]]] = {
             "tags": list(PRESET_TAG_SETS["cam"]),
         },
         "male": {
-            "title": "남자 태그셋",
+            "title": "남성 태그셋",
             "description": "남성 스트리머·버미육·보이스체인저 등 남성 관련 태그 방송을 숨길 때 사용합니다. 아래 태그 중 하나라도 정확히 일치하면 제외합니다.",
             "kind": "exclude",
             "tags": list(PRESET_TAG_SETS["male"]),
         },
         "female": {
-            "title": "여자 태그셋",
+            "title": "여성 태그셋",
             "description": "여성 스트리머·여캠 등 여성 관련 태그 방송을 숨길 때 사용합니다. 아래 태그 중 하나라도 정확히 일치하면 제외합니다.",
             "kind": "exclude",
             "tags": list(PRESET_TAG_SETS["female"]),

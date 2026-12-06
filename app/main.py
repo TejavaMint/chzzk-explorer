@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import random
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -39,7 +40,7 @@ from app.storage import (
 )
 
 
-APP_VERSION = "v1.00"
+APP_VERSION = "v1.01"
 GITHUB_REPO = "TejavaMint/chzzk-explorer"
 GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -265,12 +266,29 @@ def merge_popular_cache_entries(
     merged: list[dict[str, Any]] = []
     seen_ids: set[int] = set()
     seen_channels: set[str] = set()
-    for item in list(new_streams) + list(old_entry.get("streams") or []):
+    for item in list(new_streams):
         lid = int(item.get("liveId") or 0)
         cid = str(item.get("channelId") or "")
         if lid and lid in seen_ids:
             continue
         if cid and cid in seen_channels:
+            continue
+        if lid:
+            seen_ids.add(lid)
+        if cid:
+            seen_channels.add(cid)
+        merged.append(item)
+
+    # Drop stale old entries that fell inside the freshly fetched viewer band [new_lo, new_hi]
+    for item in list(old_entry.get("streams") or []):
+        lid = int(item.get("liveId") or 0)
+        cid = str(item.get("channelId") or "")
+        if lid and lid in seen_ids:
+            continue
+        if cid and cid in seen_channels:
+            continue
+        old_count = int(item.get("concurrentUserCount") or 0)
+        if old_count >= new_lo and (new_hi is None or old_count <= new_hi):
             continue
         if lid:
             seen_ids.add(lid)
@@ -310,6 +328,13 @@ def get_resource_path(relative_path: str) -> Path:
     """Resolve resource path both in source mode and PyInstaller --onefile mode."""
     base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
     return base / relative_path
+
+
+def _find_free_local_port() -> int:
+    """Return an available ephemeral localhost port so multiple instances do not collide on pywebview's default port 42001."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
 
 
 class Api:
@@ -469,6 +494,7 @@ class Api:
         category_type: str = "",
         category_id: str = "",
         category_value: str = "",
+        force_replace: bool = False,
     ) -> dict[str, Any]:
         cat_type = str(category_type or "").strip()
         cat_id = str(category_id or "").strip()
@@ -576,16 +602,20 @@ class Api:
                             if old_key != "all":
                                 del self._cache[old_key]
                                 break
-                    if strategy == "latest":
-                        self._cache[cache_key] = {
-                            "streams": streams,
-                            "covered_min": None,
-                            "covered_max": None,
-                            "covered_max_uptime": max_up,
-                            "fetched": True,
-                            "fetched_at": now_ts,
-                            "last_updated": now_str,
-                        }
+                    fresh_entry = {
+                        "streams": streams,
+                        "covered_min": None if strategy == "latest" else min_v,
+                        "covered_max": None if strategy == "latest" else max_v,
+                        "covered_max_uptime": max_up if strategy == "latest" else None,
+                        "fetched": True,
+                        "fetched_at": now_ts,
+                        "last_updated": now_str,
+                    }
+                    if cache_key == "all" and bool(force_replace):
+                        for stale_key in [k for k in self._cache.keys() if k != "all"]:
+                            del self._cache[stale_key]
+                    if strategy == "latest" or bool(force_replace):
+                        self._cache[cache_key] = fresh_entry
                     else:
                         self._cache[cache_key] = merge_popular_cache_entries(
                             self._cache.get(cache_key),
@@ -1334,9 +1364,10 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (date_ui.get("tagSetChecks") or {}).get("incHeading") == "포함 태그셋"
             and (date_ui.get("tagSetChecks") or {}).get("excHeading") == "제외 태그셋"
             and (date_ui.get("tagSetChecks") or {}).get("incTagSetLabels")
-            == ["버츄얼", "캠방", "남자", "여자", "커스텀"]
+            == ["버츄얼", "캠방", "남성", "여성", "커스텀"]
             and (date_ui.get("tagSetChecks") or {}).get("excTagSetLabels")
-            == ["버츄얼", "캠방", "남자", "여자", "커스텀"]
+            == ["버츄얼", "캠방", "남성", "여성", "커스텀"]
+            and (date_ui.get("tagSetChecks") or {}).get("tagSetsSingleRow5") is True
             and (date_ui.get("tagSetChecks") or {}).get("incBetweenTitleAndToggle") is True
             and (date_ui.get("tagSetChecks") or {}).get("excBetweenTitleAndToggle") is True
             and (date_ui.get("tagSetChecks") or {}).get("incDrawerOrder")
@@ -1434,7 +1465,8 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("blueAccentApplied") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("themeRestoredDark") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("accentRestoredGreen") is True
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.00"
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.01"
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("loginModalSubRemoved") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusHiddenBefore") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusVisibleAfter") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusHasVersion") is True
@@ -1643,7 +1675,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and f_ui.get("notifyOnHasClass") is True
             and f_ui.get("notifyOffClearsClass") is True
             and f_ui.get("followLabelDefault") == "팔로우"
-            and f_ui.get("followLabelFollowing") == "언팔로우"
+            and f_ui.get("followLabelFollowing") == "팔로잉"
             and f_ui.get("followHasAccentClass") is True
             and f_ui.get("unfollowConfirmOpened") is True
             and f_ui.get("unfollowConfirmClosed") is True
@@ -1653,6 +1685,10 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and unauth_follow_res.get("loggedIn") is False
             and invalid_notif_res.get("ok") is False
             and unauth_notif_res.get("loggedIn") is False
+            and (live_res.get("liveFollowDetectSyncChecks") or {}).get("liveDetectSyncSlotFollowing") is True
+            and (live_res.get("liveFollowDetectSyncChecks") or {}).get("liveDetectSyncCardHeartFollowing") is True
+            and live_res.get("cardButtonsLayoutOk") is True
+            and live_res.get("cardHeartAccentBorder") is True
             and (live_res.get("drag1") or {}).get("ghostVisibleDuringDrag") is True
             and (live_res.get("drag1") or {}).get("hoverClassApplied") is True
             and live_res.get("clickSuppressedAfterDrag") is True
@@ -1795,6 +1831,7 @@ def main() -> None:
         "private_mode": False,
         "storage_path": str(storage_dir),
         "http_server": True,
+        "http_port": _find_free_local_port(),
     }
     if icon_path.exists():
         start_kwargs["icon"] = str(icon_path)

@@ -166,6 +166,8 @@ class ChzzkApiClient:
                 "Referer": "https://chzzk.naver.com/",
                 "Front-Client-Platform-Type": "PC",
                 "Front-Client-Product-Type": "web",
+                "Cache-Control": "no-cache",
+                "Pragma": "no-cache",
             }
         )
 

@@ -65,8 +65,9 @@
       auto_latency_threshold: 10,
       auto_disable_follow_notification: false,
     },
-    appVersion: "v1.00",
+    appVersion: "v1.01",
     updateInfo: null,
+    pollGen: 0,
     settingsSeq: 0,
     settingsSaveChain: Promise.resolve(),
     confirmCallback: null,
@@ -576,7 +577,8 @@
         state.filters.uptime_max_minutes,
         state.filters.category_type,
         state.filters.category_id,
-        state.filters.category_value
+        state.filters.category_value,
+        true
       );
     }
     return true;
@@ -1032,7 +1034,7 @@
         syncCardFollowButtons();
         refreshAllLiveSlotFollows();
         showToast("로그아웃되었습니다.");
-        await triggerRefresh(state.filters.talk_only, state.filters.min_viewers, state.filters.max_viewers, state.filters.uptime_max_minutes, state.filters.category_type, state.filters.category_id, state.filters.category_value);
+        await triggerRefresh(state.filters.talk_only, state.filters.min_viewers, state.filters.max_viewers, state.filters.uptime_max_minutes, state.filters.category_type, state.filters.category_id, state.filters.category_value, true);
       });
       pill.appendChild(logoutBtn);
       root.appendChild(pill);
@@ -1874,7 +1876,8 @@
             state.filters.uptime_max_minutes,
             state.filters.category_type,
             state.filters.category_id,
-            state.filters.category_value
+            state.filters.category_value,
+            Boolean(res.staleCache)
           );
         }
         return res;
@@ -1892,6 +1895,23 @@
     return run;
   }
 
+  function syncAndForceRefresh() {
+    clearTimeout(state.debounceTimer);
+    state.filters.min_viewers = parseMinViewerInput($("minViewersInput").value);
+    state.filters.max_viewers = parseMaxViewerInput($("maxViewersInput").value);
+    highlightMatchingPreset();
+    return triggerRefresh(
+      state.filters.talk_only,
+      state.filters.min_viewers,
+      state.filters.max_viewers,
+      state.filters.uptime_max_minutes,
+      state.filters.category_type,
+      state.filters.category_id,
+      state.filters.category_value,
+      true
+    );
+  }
+
   async function triggerRefresh(
     talkOnly,
     minViewers = null,
@@ -1899,7 +1919,8 @@
     maxUptimeMinutes = state.filters.uptime_max_minutes,
     categoryType = state.filters.category_type,
     categoryId = state.filters.category_id,
-    categoryValue = state.filters.category_value
+    categoryValue = state.filters.category_value,
+    forceReplace = false
   ) {
     applyDateRollover();
     state.isFetching = true;
@@ -1954,18 +1975,25 @@
       null,
       catType,
       catId,
-      catLabel
+      catLabel,
+      Boolean(forceReplace)
     );
     startProgressPolling();
   }
 
   function startProgressPolling() {
     if (state.pollTimer) clearInterval(state.pollTimer);
+    state.pollGen = (state.pollGen || 0) + 1;
+    const myGen = state.pollGen;
     state.lastPartialRevision = -1;
     let partialQueryBusy = false;
+    let pollInFlight = false;
     state.pollTimer = setInterval(async () => {
+      if (myGen !== state.pollGen || pollInFlight) return;
+      pollInFlight = true;
       try {
         const prog = await apiCall("get_fetch_progress");
+        if (myGen !== state.pollGen) return;
         const count = prog.count || 0;
         const pages = prog.pages || 0;
         if (prog.fetching) {
@@ -2031,12 +2059,15 @@
           renderStreams(state.allFilteredItems, { preserveScroll: true });
         }
       } catch (err) {
+        if (myGen !== state.pollGen) return;
         clearInterval(state.pollTimer);
         state.pollTimer = null;
         state.isFetching = false;
         $("refreshIcon").classList.remove("spinning");
         $("progressBanner").classList.add("hidden");
         renderStreams(state.allFilteredItems, { preserveScroll: true });
+      } finally {
+        pollInFlight = false;
       }
     }, 250);
   }
@@ -2366,8 +2397,8 @@
           followBtn.textContent = "확인 중...";
           followBtn.title = "팔로우 상태 확인 중";
         } else if (isFollowing) {
-          followBtn.textContent = "언팔로우";
-          followBtn.title = `${info.channelName || info.channelId} 언팔로우`;
+          followBtn.textContent = "팔로잉";
+          followBtn.title = `${info.channelName || info.channelId} 팔로우 취소`;
         } else {
           followBtn.textContent = "팔로우";
           followBtn.title = loggedIn ? `${info.channelName || info.channelId} 팔로우` : "로그인 후 팔로우";
@@ -3166,7 +3197,7 @@
     const autoCheckCb = $("autoCheckUpdateCheckbox");
     if (autoCheckCb) autoCheckCb.checked = Boolean(state.settings.auto_check_update);
     const versionBadge = $("appVersionBadge");
-    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.00";
+    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.01";
     syncLiveSlotCountUi();
   }
 
@@ -3174,7 +3205,7 @@
     const statusEl = $("updateCheckStatus");
     if (!statusEl || !info) return;
     statusEl.innerHTML = "";
-    const version = state.appVersion || "v1.00";
+    const version = state.appVersion || "v1.01";
     if (info.checking) {
       statusEl.textContent = `업데이트 확인 중... (현재 ${version})`;
       statusEl.classList.remove("hidden");
@@ -3207,7 +3238,7 @@
   }
 
   async function runUpdateCheck({ silent = false } = {}) {
-    const version = state.appVersion || "v1.00";
+    const version = state.appVersion || "v1.01";
     const btn = $("checkUpdateBtn");
     if (btn) btn.disabled = true;
     renderUpdateStatusEl({ checking: true });
@@ -3301,7 +3332,7 @@
             refreshAllLiveSlotFollows();
             closeLoginModal();
             showToast(`${flow.user.nickname || "네이버 계정"}으로 로그인되었습니다.`);
-            await triggerRefresh(state.filters.talk_only, state.filters.min_viewers, state.filters.max_viewers, state.filters.uptime_max_minutes, state.filters.category_type, state.filters.category_id, state.filters.category_value);
+            await triggerRefresh(state.filters.talk_only, state.filters.min_viewers, state.filters.max_viewers, state.filters.uptime_max_minutes, state.filters.category_type, state.filters.category_id, state.filters.category_value, true);
           }
         }
       } catch (err) {
@@ -3546,15 +3577,7 @@
     });
 
     $("refreshBtn").addEventListener("click", () => {
-      triggerRefresh(
-        state.filters.talk_only,
-        state.filters.min_viewers,
-        state.filters.max_viewers,
-        state.filters.uptime_max_minutes,
-        state.filters.category_type,
-        state.filters.category_id,
-        state.filters.category_value
-      );
+      syncAndForceRefresh();
     });
 
     $("searchInput").addEventListener("input", (ev) => {
@@ -4196,7 +4219,7 @@
         refreshAllLiveSlotFollows();
         closeLoginModal();
         showToast(res.message || "로그인되었습니다.");
-        await triggerRefresh(state.filters.talk_only, state.filters.min_viewers, state.filters.max_viewers, state.filters.uptime_max_minutes, state.filters.category_type, state.filters.category_id, state.filters.category_value);
+        await triggerRefresh(state.filters.talk_only, state.filters.min_viewers, state.filters.max_viewers, state.filters.uptime_max_minutes, state.filters.category_type, state.filters.category_id, state.filters.category_value, true);
       } else {
         setLoginStatus(res.message || "쿠키 로그인 실패", "err");
       }
@@ -4344,15 +4367,7 @@
           if (state.smokeMode) {
             window.__smokeTestF5Triggered = true;
           } else {
-            triggerRefresh(
-              state.filters.talk_only,
-              state.filters.min_viewers,
-              state.filters.max_viewers,
-              state.filters.uptime_max_minutes,
-              state.filters.category_type,
-              state.filters.category_id,
-              state.filters.category_value
-            );
+            syncAndForceRefresh();
           }
         }
         return;
@@ -4390,7 +4405,7 @@
 
     const initial = await apiCall("get_initial_state");
     state.smokeMode = Boolean(initial.smokeMode);
-    state.appVersion = initial.appVersion || "v1.00";
+    state.appVersion = initial.appVersion || "v1.01";
     state.tagSetsMeta = initial.tagSets || {};
     state.lastKnownYmd = formatYmd(new Date());
     state.filters = { ...state.filters, ...(initial.filters || {}) };
@@ -4732,6 +4747,32 @@
         heartBtnRect.left < badgesLeftRect.left + 30 &&
         heartBtnRect.bottom > badgesLeftRect.bottom
       );
+      let cardHeartAccentBorder = false;
+      if (heartBtn1) {
+        const hadFollowing = heartBtn1.classList.contains("following");
+        const savedRootAccent = document.documentElement.dataset.accent;
+        heartBtn1.classList.add("following");
+        document.documentElement.dataset.accent = "green";
+        const greenStyle = getComputedStyle(heartBtn1);
+        const greenBorder = greenStyle.borderColor;
+        const greenHeart = greenStyle.color;
+        document.documentElement.dataset.accent = "blue";
+        const blueStyle = getComputedStyle(heartBtn1);
+        const blueBorder = blueStyle.borderColor;
+        const blueHeart = blueStyle.color;
+        if (savedRootAccent) {
+          document.documentElement.dataset.accent = savedRootAccent;
+        } else {
+          delete document.documentElement.dataset.accent;
+        }
+        if (!hadFollowing) heartBtn1.classList.remove("following");
+        cardHeartAccentBorder = Boolean(
+          greenHeart === "rgb(255, 77, 90)" &&
+          blueHeart === "rgb(255, 77, 90)" &&
+          greenBorder === "rgb(0, 255, 163)" &&
+          blueBorder === "rgb(77, 166, 255)"
+        );
+      }
 
       const waitForSlotAutoPlayer = async (slotIdx, minAutoCount) => {
         let player = {};
@@ -5040,7 +5081,7 @@
       window.__onLiveSlotFollowDetected(0, cid2, true);
       const liveDetectSyncSlotFollowing = Boolean(
         $("liveSlotFollow0")?.classList.contains("following") &&
-        $("liveSlotFollow0")?.textContent?.trim() === "언팔로우"
+        $("liveSlotFollow0")?.textContent?.trim() === "팔로잉"
       );
       const card2ForSync = document.querySelector(`.stream-card[data-channel-id="${cid2}"]`);
       const liveDetectSyncCardHeartFollowing = Boolean(
@@ -5102,6 +5143,7 @@
         threeSlotsPreservedExisting,
         oneSlotTrimmedCleanly,
         cardButtonsLayoutOk,
+        cardHeartAccentBorder,
         contextMenuChecks: {
           contextMenuOpened,
           contextMenuFixedPosition,
@@ -5519,6 +5561,22 @@
       excHeading: excTagSetWrap.closest(".filter-section")?.querySelector("h3")?.textContent.trim(),
       incTagSetLabels: Array.from(incTagSetWrap.querySelectorAll(".check-tile span")).map((s) => s.textContent.trim()),
       excTagSetLabels: Array.from(excTagSetWrap.querySelectorAll(".check-tile span")).map((s) => s.textContent.trim()),
+      tagSetsSingleRow5: [incTagSetWrap, excTagSetWrap].every((wrap) => {
+        const tiles = Array.from(wrap.querySelectorAll(".check-tile"));
+        if (tiles.length !== 5) return false;
+        const wrapRect = wrap.getBoundingClientRect();
+        const rects = tiles.map((t) => t.getBoundingClientRect());
+        const baseTop = rects[0].top;
+        return rects.every(
+          (r, i) =>
+            r.width > 20 &&
+            r.height > 15 &&
+            Math.abs(r.top - baseTop) <= 2 &&
+            r.left >= wrapRect.left - 1 &&
+            r.right <= wrapRect.right + 1 &&
+            (i === 0 || rects[i - 1].right <= r.left + 1)
+        );
+      }),
       incBetweenTitleAndToggle: Boolean(
         incTagSetWrap.previousElementSibling?.classList.contains("section-title-row") &&
         incTagSetWrap.nextElementSibling?.classList.contains("tag-toggle-row") &&
@@ -5913,9 +5971,10 @@
       themeRestoredDark: document.documentElement.dataset.theme === "dark",
       accentRestoredGreen: document.documentElement.dataset.accent === "green",
       versionText,
+      loginModalSubRemoved: !document.querySelector("#loginModal .modal-sub"),
       updateStatusHiddenBefore,
       updateStatusVisibleAfter,
-      updateStatusHasVersion: updateStatusText.includes("v1.00"),
+      updateStatusHasVersion: updateStatusText.includes("v1.01"),
       autoUpdateDefault,
       autoUpdateAfterToggle,
       linkOpenModeLabels,

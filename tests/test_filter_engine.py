@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -38,6 +39,7 @@ from app.main import (
     Api,
     CACHE_SOFT_TTL_SECONDS,
     _extract_exe_from_command,
+    _find_free_local_port,
     _query_assoc_executable,
     _resolve_windows_default_browser_exe,
     build_new_window_command,
@@ -671,7 +673,9 @@ class NormalizeAndStorageTests(unittest.TestCase):
             self.assertEqual([x["liveId"] for x in fetched], [1, 2, 3, 4])
 
     def test_settings_persistence_and_browser_launch_helpers(self) -> None:
-        self.assertEqual(APP_VERSION, "v1.00")
+        self.assertEqual(APP_VERSION, "v1.01")
+        free_port = _find_free_local_port()
+        self.assertTrue(1 <= free_port <= 65535)
         with tempfile.TemporaryDirectory() as tmpdir:
             cfg = Path(tmpdir) / "config.json"
             s = AppStorage(config_path=cfg)
@@ -1344,6 +1348,70 @@ class NormalizeAndStorageTests(unittest.TestCase):
         self.assertEqual(disjoint_replaced["covered_max"], 500)
         self.assertEqual([s["liveId"] for s in disjoint_replaced["streams"]], [3])
 
+        # Overlapping band drops stale entries from [new_min, new_max] while preserving items outside it
+        overlap_entry = {
+            "streams": [
+                {"liveId": 1, "channelId": "a", "concurrentUserCount": 25},
+                {"liveId": 9, "channelId": "z", "concurrentUserCount": 80},
+            ],
+            "covered_min": 10,
+            "covered_max": 100,
+            "covered_max_uptime": None,
+            "fetched": True,
+            "fetched_at": 1000.0,
+            "last_updated": "12:00:00",
+        }
+        overlap_merged = merge_popular_cache_entries(
+            overlap_entry,
+            [{"liveId": 2, "channelId": "b", "concurrentUserCount": 22}],
+            10,
+            50,
+            1120.0,
+            "12:02:00",
+        )
+        self.assertEqual(overlap_merged["covered_min"], 10)
+        self.assertEqual(overlap_merged["covered_max"], 100)
+        self.assertEqual([s["liveId"] for s in overlap_merged["streams"]], [9, 2])
+
+        # force_replace=True replaces cached streams with fresh viewer counts and evicts stale category caches
+        with tempfile.TemporaryDirectory() as tmpdir:
+            storage = AppStorage(config_path=Path(tmpdir) / "config.json")
+            api = Api(storage=storage, smoke_mode=False)
+            api._cache["all"] = {
+                "streams": [
+                    {"liveId": 101, "channelId": "c1", "concurrentUserCount": 100},
+                    {"liveId": 102, "channelId": "c2", "concurrentUserCount": 50},
+                ],
+                "covered_min": 0,
+                "covered_max": None,
+                "covered_max_uptime": None,
+                "fetched": True,
+                "fetched_at": time.time(),
+                "last_updated": "12:00:00",
+            }
+            api._cache["cat:ETC:talk"] = {
+                "streams": [{"liveId": 102, "channelId": "c2", "concurrentUserCount": 50}],
+                "covered_min": 0,
+                "covered_max": None,
+                "covered_max_uptime": None,
+                "fetched": True,
+                "fetched_at": time.time(),
+                "last_updated": "12:00:00",
+            }
+            api._client.fetch_lives = lambda **_kw: [  # type: ignore[method-assign]
+                {"liveId": 101, "channelId": "c1", "concurrentUserCount": 250}
+            ]
+            api.refresh_lives(talk_only=False, force_replace=True)
+            for _ in range(100):
+                if not api.get_fetch_progress()["fetching"]:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(
+                [(s["liveId"], s["concurrentUserCount"]) for s in api._cache["all"]["streams"]],
+                [(101, 250)],
+            )
+            self.assertNotIn("cat:ETC:talk", api._cache)
+
     def test_followed_channels_filter_and_api_query_persistence(self) -> None:
         # 1. Mocked fetch_followed_channel_ids (paginated + /followings/live union + 401 handling)
         class _Resp:
@@ -1888,13 +1956,13 @@ class NormalizeAndStorageTests(unittest.TestCase):
             api = Api(storage=storage, smoke_mode=False)
 
             newer_payload = {
-                "tag_name": "v1.01",
-                "name": "CHZZK Explorer v1.01",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.01",
+                "tag_name": "v1.02",
+                "name": "CHZZK Explorer v1.02",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.02",
                 "assets": [
                     {
                         "name": "ChzzkExplorer.exe",
-                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.01/ChzzkExplorer.exe",
+                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.02/ChzzkExplorer.exe",
                     }
                 ],
             }
@@ -1902,12 +1970,12 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 upd = api.check_for_updates()
             self.assertTrue(upd["ok"])
             self.assertTrue(upd["hasUpdate"])
-            self.assertEqual(upd["latestVersion"], "v1.01")
+            self.assertEqual(upd["latestVersion"], "v1.02")
             self.assertTrue(upd["downloadUrl"].endswith("/ChzzkExplorer.exe"))
 
             same_payload = {
-                "tag_name": "v1.00",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.00",
+                "tag_name": "v1.01",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.01",
                 "assets": [],
             }
             with patch("app.main.requests.get", return_value=_MockResp(200, same_payload)):
@@ -1927,11 +1995,11 @@ class NormalizeAndStorageTests(unittest.TestCase):
 
             opened_urls: list[str] = []
             api._open_external_url = lambda u, mode=None: opened_urls.append(u) or {"ok": True, "url": u}  # type: ignore[method-assign]
-            api.open_release_page(f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.01")
+            api.open_release_page(f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.02")
             api.open_release_page("https://evil.example.com/phish")
             self.assertEqual(
                 opened_urls,
-                [f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.01", GITHUB_RELEASES_PAGE_URL],
+                [f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.02", GITHUB_RELEASES_PAGE_URL],
             )
 
 

@@ -1063,31 +1063,34 @@ textarea {
 
 .check-tile {
   position: relative;
-  display: inline-flex;
+  display: flex;
   align-items: center;
   justify-content: center;
-  height: 32px;
-  padding: 0 10px;
-  border-radius: 16px;
+  min-width: 0;
+  padding: 5px 2px;
+  border-radius: 5px;
   border: 1px solid var(--border-color);
-  background: var(--bg-root);
+  background: var(--bg-elevated);
   color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 11px;
+  font-weight: 500;
+  text-align: center;
+  white-space: nowrap;
   cursor: pointer;
   transition: all 0.15s;
 }
 
 .check-tile:hover {
-  background: var(--bg-elevated);
-  color: var(--text-primary);
+  border-color: var(--chzzk-green-border);
+  background: var(--chzzk-green-dim);
+  color: var(--chzzk-green);
 }
 
 .check-tile.checked,
 .check-tile:has(input:checked) {
-  background: var(--chzzk-green);
-  color: var(--accent-on);
-  border-color: var(--chzzk-green);
+  border-color: var(--chzzk-green-border);
+  background: var(--chzzk-green-dim);
+  color: var(--chzzk-green);
   font-weight: 700;
 }
 
@@ -1286,10 +1289,9 @@ textarea {
 }
 
 .tagset-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 4px;
 }
 
 .tagset-label {
@@ -1821,19 +1823,19 @@ textarea {
   justify-content: center;
   cursor: pointer;
   z-index: 2;
-  transition: transform 0.15s, background 0.15s, border-color 0.15s;
+  transition: transform 0.15s, background 0.15s;
 }
 
 .card-follow-btn:hover {
   transform: scale(1.08);
-  border-color: #ff4d5a;
+  border-color: var(--accent-on-dark);
   color: #ff4d5a;
   background: rgba(15, 17, 20, 0.92);
 }
 
 .card-follow-btn.following {
   background: rgba(15, 17, 20, 0.88);
-  border-color: rgba(255, 77, 90, 0.62);
+  border-color: var(--accent-on-dark);
   color: #ff4d5a;
 }
 
