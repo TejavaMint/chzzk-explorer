@@ -5010,22 +5010,24 @@
         catchColorNormal === catchColorDanger &&
         catchBorderNormal === catchBorderDanger
       );
-      const catchupApiRes = await apiCall("catchup_live_slot", 0);
       const smoothCatchupRes = await apiCall("catchup_live_slot", 0, "smooth", 1.3);
       let smoothCatchupActiveOrLive = false;
       for (let i = 0; i < 6; i++) {
         await new Promise((r) => setTimeout(r, 300));
         const smoothPlayer = await apiCall("inspect_live_slot_player", 0);
+        const latSec = smoothPlayer?.latency?.latencySec;
+        const bufSec = smoothPlayer?.latency?.bufferSec;
         smoothCatchupActiveOrLive = Boolean(
           smoothCatchupRes?.ok &&
           (
             (Number(smoothPlayer?.video?.playbackRate || 1) >= 1.25 && smoothPlayer?.latency?.catchingUp === true) ||
-            (typeof smoothPlayer?.latency?.latencySec === "number" && smoothPlayer.latency.latencySec <= 1.35)
+            (typeof latSec === "number" && latSec <= 1.35) ||
+            (typeof bufSec === "number" && bufSec <= 0.85 && (typeof latSec !== "number" || latSec < 4.5))
           )
         );
         if (smoothCatchupActiveOrLive) break;
       }
-      await apiCall("catchup_live_slot", 0, "instant", 1.1).catch(() => {});
+      const catchupApiRes = await apiCall("catchup_live_slot", 0, "instant", 1.1);
       if (state.liveSlots[0]) {
         state.liveSlots[0].latencyStats = savedLatStats;
         renderLiveSlotLatencyUi(0);
