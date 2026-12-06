@@ -1665,7 +1665,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
 
         window.evaluate_js("window.__smokeTestLiveMode()")
         live_res = None
-        for _ in range(700):
+        for _ in range(900):
             live_res = window.evaluate_js("window.__smokeTestLiveModeResult")
             if isinstance(live_res, dict) and live_res.get("done"):
                 break

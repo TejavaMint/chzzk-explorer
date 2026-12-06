@@ -373,7 +373,7 @@ LIVE_AUTO_SETUP_JS = r"""
       if (window.__chzzkAutoLiveToken !== token) { stop('superseded'); return; }
       if (userInteracted) { stop('user_interacted'); return; }
       const now = Date.now();
-      if (now - startedAt > 30000) { stop('timeout'); return; }
+      if (now - startedAt > 45000) { stop('timeout'); return; }
 
       // 1. Click "설치없이 일반 화질 시청" (or English equivalent) if visible
       const normalBtn = findNormalQualityBtn();

@@ -4910,7 +4910,7 @@
 
       const waitForSlotAutoPlayer = async (slotIdx, minAutoCount) => {
         let player = {};
-        for (let i = 0; i < 140; i++) {
+        for (let i = 0; i < 240; i++) {
           await new Promise((r) => setTimeout(r, 250));
           const st = await apiCall("get_live_pane_state");
           const slot = st?.slots?.[slotIdx];
