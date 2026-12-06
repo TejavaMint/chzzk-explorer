@@ -1,0 +1,1 @@
+"""ChzzkExplorer application package."""

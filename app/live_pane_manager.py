@@ -1,0 +1,1833 @@
+"""Native WinForms child WebView2 manager for ChzzkExplorer Live Mode."""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+from typing import Any, Callable
+
+
+CHANNEL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+MAX_LIVE_SLOTS = 3
+
+LIVE_INIT_DOCUMENT_JS = r"""
+try {
+  if (location.hostname === 'chzzk.naver.com' || location.hostname.endsWith('.chzzk.naver.com')) {
+    localStorage.setItem('cleanbot', 'false');
+  }
+} catch {}
+"""
+
+LIVE_AUTO_SETUP_JS = r"""
+(() => {
+  try { localStorage.setItem('cleanbot', 'false'); } catch {}
+  const token = Date.now() + '_' + Math.random();
+  window.__chzzkAutoLiveToken = token;
+  window.__chzzkAutoLiveState = {
+    normalClicked: false,
+    wideClicks: 0,
+    unmuteClicks: 0,
+    stoppedReason: '',
+  };
+
+  let userInteracted = false;
+  let stableSince = 0;
+  let lastNormalTs = 0;
+  let lastWideTs = 0;
+  let lastUnmuteTs = 0;
+  const startedAt = Date.now();
+  let timer = null;
+  let observer = null;
+
+  const stop = (reason) => {
+    if (timer) { clearInterval(timer); timer = null; }
+    if (observer) { observer.disconnect(); observer = null; }
+    document.removeEventListener('pointerdown', onUserInput, true);
+    document.removeEventListener('keydown', onUserInput, true);
+    if (window.__chzzkAutoLiveState) {
+      window.__chzzkAutoLiveState.stoppedReason = reason;
+    }
+  };
+
+  const onUserInput = (ev) => {
+    if (ev && ev.isTrusted) {
+      userInteracted = true;
+      stop('user_interacted');
+    }
+  };
+  document.addEventListener('pointerdown', onUserInput, true);
+  document.addEventListener('keydown', onUserInput, true);
+
+  const isVisible = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+
+  const normText = (el) =>
+    ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || el.textContent || '')).replace(/\s+/g, '');
+
+  const tick = () => {
+    if (window.__chzzkAutoLiveToken !== token) { stop('superseded'); return; }
+    if (userInteracted) { stop('user_interacted'); return; }
+    const now = Date.now();
+    if (now - startedAt > 20000) { stop('timeout'); return; }
+
+    // 1. Click "설치없이 일반 화질 시청" if visible
+    const normalBtn = Array.from(document.querySelectorAll('button')).find((b) => {
+      if (!isVisible(b)) return false;
+      const t = (b.innerText || b.textContent || '').replace(/\s+/g, '');
+      return t.includes('설치없이일반화질시청') || (t.includes('설치없이') && t.includes('일반화질'));
+    });
+    const normalPromptVisible = Boolean(normalBtn);
+    if (normalBtn && !window.__chzzkAutoLiveState.normalClicked && now - lastNormalTs >= 300) {
+      normalBtn.click();
+      window.__chzzkAutoLiveState.normalClicked = true;
+      lastNormalTs = now;
+      stableSince = 0;
+      return;
+    }
+
+    const videos = Array.from(document.querySelectorAll('video')).filter((v) => v.getBoundingClientRect().width > 0);
+    const activeVideo = videos[0] || document.querySelector('video');
+
+    // 2. Unmute player if muted (either saved muted setting or autoplay fallback)
+    const volBtn = document.querySelector('button.pzp-pc-volume-button, button.pzp-volume-button');
+    const volLabel = volBtn ? normText(volBtn) : '';
+    const btnSaysUnmute = volLabel.includes('음소거해제') || volLabel.includes('소리켜기');
+    const isMuted = Boolean(btnSaysUnmute || (activeVideo && activeVideo.muted));
+
+    if (isMuted && now - lastUnmuteTs >= 300 && window.__chzzkAutoLiveState.unmuteClicks < 12) {
+      stableSince = 0;
+      lastUnmuteTs = now;
+      window.__chzzkAutoLiveState.unmuteClicks += 1;
+      if (btnSaysUnmute && volBtn) {
+        volBtn.click();
+      } else if (activeVideo && activeVideo.muted) {
+        activeVideo.muted = false;
+      }
+      if (activeVideo && activeVideo.volume === 0) {
+        activeVideo.volume = 0.5;
+      }
+      if (activeVideo && activeVideo.paused) {
+        activeVideo.play().catch(() => {});
+      }
+      return;
+    }
+
+    // 3. Switch to "넓은 화면" mode once video readyState >= 2
+    let isWide = false;
+    if (activeVideo && activeVideo.readyState >= 2) {
+      const wideBtn =
+        document.querySelector('button.pzp-pc-viewmode-button, button.pzp-viewmode-button') ||
+        Array.from(document.querySelectorAll('button')).find((b) => {
+          if (!isVisible(b)) return false;
+          const t = normText(b);
+          return t.includes('넓은화면') || t.includes('좁은화면');
+        });
+      if (wideBtn && isVisible(wideBtn)) {
+        const label = normText(wideBtn);
+        if (label.includes('좁은화면') || label.includes('기본화면')) {
+          isWide = true;
+        } else if (label.includes('넓은화면') && now - lastWideTs >= 450 && window.__chzzkAutoLiveState.wideClicks < 6) {
+          wideBtn.click();
+          window.__chzzkAutoLiveState.wideClicks += 1;
+          lastWideTs = now;
+          stableSince = 0;
+        }
+      }
+    }
+
+    if (
+      !normalPromptVisible &&
+      isWide &&
+      activeVideo &&
+      !activeVideo.muted &&
+      !activeVideo.paused &&
+      activeVideo.readyState >= 2 &&
+      !btnSaysUnmute
+    ) {
+      if (!stableSince) stableSince = now;
+      if (now - stableSince >= 1500) {
+        stop('completed');
+      }
+    } else {
+      stableSince = 0;
+    }
+  };
+
+  observer = new MutationObserver(() => tick());
+  if (document.documentElement) {
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['aria-label', 'class'],
+    });
+  }
+  timer = setInterval(tick, 250);
+  tick();
+})();
+"""
+
+_INSPECT_PLAYER_JS = r"""
+(() => {
+  const videos = Array.from(document.querySelectorAll('video')).filter((v) => v.getBoundingClientRect().width > 0);
+  const v = videos[0] || document.querySelector('video');
+  const vb = document.querySelector('button.pzp-pc-volume-button, button.pzp-volume-button');
+  const wide = document.querySelector('button.pzp-pc-viewmode-button, button.pzp-viewmode-button');
+  const header = document.querySelector('header');
+  return JSON.stringify({
+    auto: window.__chzzkAutoLiveState || null,
+    follow: window.__chzzkDetectedFollow || null,
+    latency: window.__chzzkLatencyState || null,
+    cleanbot: (() => { try { return localStorage.getItem('cleanbot'); } catch { return null; } })(),
+    video: v ? {
+      muted: Boolean(v.muted),
+      volume: v.volume,
+      paused: Boolean(v.paused),
+      readyState: v.readyState,
+      playbackRate: Number((v.playbackRate || 1).toFixed(2)),
+    } : null,
+    vbAria: vb ? (vb.getAttribute('aria-label') || '') : '',
+    wideAria: wide ? (wide.getAttribute('aria-label') || '') : '',
+    headerVis: Boolean(header && header.getBoundingClientRect().height > 0),
+  });
+})()
+"""
+
+LIVE_FOLLOW_DETECT_JS = r"""
+(() => {
+  const m = String(window.location.pathname || '').match(/^\/live\/([A-Za-z0-9_-]{4,64})/);
+  if (!m) return;
+  const channelId = m[1];
+  const token = Date.now() + '_' + Math.random();
+  window.__chzzkFollowDetectToken = token;
+  window.__chzzkDetectedFollow = null;
+
+  let lastReportedFollow = null;
+  let lastReportedNotify = null;
+  let apiResolved = false;
+  let timer = null;
+  let observer = null;
+  const startedAt = Date.now();
+  const apiHeaders = {
+    'Front-Client-Platform-Type': 'PC',
+    'Front-Client-Product-Type': 'web',
+  };
+
+  const cleanup = () => {
+    if (timer) { clearInterval(timer); timer = null; }
+    if (observer) { observer.disconnect(); observer = null; }
+  };
+
+  const extractFollowingFlag = (val) => {
+    if (typeof val === 'boolean') return val;
+    if (!val || typeof val !== 'object') return null;
+    if (val.following !== undefined) {
+      const inner = extractFollowingFlag(val.following);
+      if (typeof inner === 'boolean') return inner;
+    }
+    if (val.personalData && typeof val.personalData === 'object') {
+      const inner = extractFollowingFlag(val.personalData.following);
+      if (typeof inner === 'boolean') return inner;
+    }
+    if (val.channel && typeof val.channel === 'object') {
+      const inner = extractFollowingFlag(val.channel);
+      if (typeof inner === 'boolean') return inner;
+    }
+    return null;
+  };
+
+  const extractNotificationFlag = (val) => {
+    if (!val || typeof val !== 'object') return null;
+    if (typeof val.notification === 'boolean') return val.notification;
+    if (val.following && typeof val.following === 'object') {
+      const inner = extractNotificationFlag(val.following);
+      if (typeof inner === 'boolean') return inner;
+    }
+    if (val.personalData && typeof val.personalData === 'object') {
+      const inner = extractNotificationFlag(val.personalData);
+      if (typeof inner === 'boolean') return inner;
+    }
+    if (val.channel && typeof val.channel === 'object') {
+      const inner = extractNotificationFlag(val.channel);
+      if (typeof inner === 'boolean') return inner;
+    }
+    return null;
+  };
+
+  const reportFollow = (following, source, notification = null) => {
+    if (window.__chzzkFollowDetectToken !== token) return;
+    if (typeof following !== 'boolean') return;
+    const finalNotify = following === false
+      ? false
+      : (typeof notification === 'boolean' ? notification : lastReportedNotify);
+    if (lastReportedFollow === following && lastReportedNotify === finalNotify) return;
+    lastReportedFollow = following;
+    lastReportedNotify = finalNotify;
+    window.__chzzkDetectedFollow = { channelId, following, notification: finalNotify, source };
+    try {
+      window.chrome?.webview?.postMessage(JSON.stringify({
+        type: 'chzzk_follow_status',
+        channelId,
+        following,
+        notification: finalNotify,
+        source,
+      }));
+    } catch {}
+  };
+
+  const extractIdsFromPayload = (payload) => {
+    const content = payload && payload.content;
+    if (!content || typeof content !== 'object') return [];
+    const rows = Array.isArray(content.followingList)
+      ? content.followingList
+      : (Array.isArray(content.data) ? content.data : (Array.isArray(content.list) ? content.list : []));
+    const out = [];
+    for (const entry of rows) {
+      if (!entry || typeof entry !== 'object') continue;
+      const nested = entry.channel || entry.streamer || entry;
+      const cid = String(entry.channelId || nested.channelId || '').trim();
+      if (cid) out.push(cid);
+    }
+    return out;
+  };
+
+  const syncAllFollowedChannelsOnce = async () => {
+    if (window.__chzzkFollowListSyncedOnce) return;
+    window.__chzzkFollowListSyncedOnce = true;
+    const seen = new Set();
+    const collected = [];
+    const addIds = (ids) => {
+      for (const cid of ids) {
+        if (cid && !seen.has(cid)) {
+          seen.add(cid);
+          collected.push(cid);
+        }
+      }
+    };
+    try {
+      for (let page = 0; page < 10; page += 1) {
+        const res = await fetch(
+          `https://api.chzzk.naver.com/service/v1/channels/followings?page=${page}&size=500&sortType=FOLLOW`,
+          { credentials: 'include', headers: apiHeaders }
+        );
+        if (!res.ok) break;
+        const payload = await res.json().catch(() => null);
+        const ids = extractIdsFromPayload(payload);
+        const beforeSize = seen.size;
+        addIds(ids);
+        const content = payload && payload.content ? payload.content : {};
+        const totalCount = typeof content.totalCount === 'number' ? content.totalCount : null;
+        const totalPage = typeof content.totalPage === 'number'
+          ? content.totalPage
+          : (typeof content.totalPages === 'number' ? content.totalPages : null);
+        if (
+          ids.length === 0 ||
+          seen.size === beforeSize ||
+          (totalCount !== null && collected.length >= totalCount) ||
+          (totalPage !== null && page + 1 >= totalPage && ids.length < 500) ||
+          (totalCount === null && totalPage === null && ids.length < 500)
+        ) {
+          break;
+        }
+      }
+    } catch {}
+    for (const url of [
+      'https://api.chzzk.naver.com/service/v1/channels/followings/live',
+      'https://api.chzzk.naver.com/service/v1/channels/following-lives?sortType=RECOMMEND',
+    ]) {
+      try {
+        const res = await fetch(url, { credentials: 'include', headers: apiHeaders });
+        if (res.ok) {
+          const payload = await res.json().catch(() => null);
+          addIds(extractIdsFromPayload(payload));
+        }
+      } catch {}
+    }
+    if (collected.length > 0) {
+      try {
+        window.chrome?.webview?.postMessage(JSON.stringify({
+          type: 'chzzk_followed_list',
+          channelIds: collected,
+        }));
+      } catch {}
+    }
+  };
+
+  const fetchFollowStatusFromApi = async () => {
+    try {
+      const followRes = await fetch(
+        `https://api.chzzk.naver.com/service/v1/channels/${encodeURIComponent(channelId)}/follow`,
+        { credentials: 'include', headers: apiHeaders }
+      );
+      if (window.__chzzkFollowDetectToken !== token) return;
+      if (followRes.ok) {
+        const fPayload = await followRes.json().catch(() => null);
+        const flag = extractFollowingFlag(fPayload?.content);
+        if (typeof flag === 'boolean') {
+          const notif = flag ? extractNotificationFlag(fPayload?.content) : false;
+          apiResolved = true;
+          reportFollow(flag, 'webview_follow_api', notif);
+          syncAllFollowedChannelsOnce().catch(() => {});
+          return;
+        }
+      }
+    } catch {}
+    try {
+      const chRes = await fetch(
+        `https://api.chzzk.naver.com/service/v1/channels/${encodeURIComponent(channelId)}`,
+        { credentials: 'include', headers: apiHeaders }
+      );
+      if (window.__chzzkFollowDetectToken !== token) return;
+      if (chRes.ok) {
+        const cPayload = await chRes.json().catch(() => null);
+        const flag = extractFollowingFlag(cPayload?.content);
+        if (typeof flag === 'boolean') {
+          const notif = flag ? extractNotificationFlag(cPayload?.content) : false;
+          apiResolved = true;
+          reportFollow(flag, 'webview_channel_api', notif);
+          syncAllFollowedChannelsOnce().catch(() => {});
+          return;
+        }
+      }
+    } catch {}
+    apiResolved = true;
+  };
+
+  const extractDomNotification = (followBtn) => {
+    const scope = followBtn?.parentElement?.parentElement || followBtn?.parentElement;
+    if (!scope) return null;
+    const btns = Array.from(scope.querySelectorAll('button'));
+    for (const btn of btns) {
+      if (btn === followBtn) continue;
+      const label = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.innerText || btn.textContent || '')).replace(/\s+/g, '');
+      const cls = String(btn.className || '');
+      if (!label.includes('알림') && !cls.includes('notification') && !cls.includes('alarm')) continue;
+      if (label.includes('알림해제') || label.includes('알림끄기')) return true;
+      if (label.includes('알림설정') || label.includes('알림켜기')) return false;
+      const pressed = btn.getAttribute('aria-pressed');
+      if (pressed === 'true') return true;
+      if (pressed === 'false') return false;
+    }
+    return null;
+  };
+
+  const extractDomFollow = () => {
+    const infoRoot =
+      document.querySelector('[class*="video_information"], [class*="live_information"], [class*="channel_profile"]') ||
+      document.querySelector('main') ||
+      document.body;
+    if (!infoRoot) return null;
+
+    const candidates = Array.from(infoRoot.querySelectorAll('button')).filter((btn) => {
+      if (btn.closest('nav, aside, header, [role="dialog"], [class*="chat"], [class*="modal"]')) return false;
+      const txt = (btn.innerText || btn.textContent || '').replace(/\s+/g, '').trim();
+      const aria = (btn.getAttribute('aria-label') || '').replace(/\s+/g, '').trim();
+      return txt === '팔로잉' || txt === '팔로우' || aria === '팔로잉' || aria === '팔로우';
+    });
+    if (candidates.length === 0) return null;
+
+    let best = candidates[0];
+    let bestScore = -1;
+    for (const btn of candidates) {
+      let score = 0;
+      if (btn.closest('[class*="video_information"], [class*="live_information"], [class*="channel_profile"]')) score += 4;
+      const parentText = (btn.parentElement?.innerText || btn.parentElement?.textContent || '').replace(/\s+/g, '');
+      if (parentText.includes('팔로워') || parentText.includes('구독') || parentText.includes('알림')) score += 3;
+      const cls = String(btn.className || '');
+      if (cls.includes('follow')) score += 2;
+      if (score > bestScore) {
+        bestScore = score;
+        best = btn;
+      }
+    }
+    const label = ((best.innerText || best.textContent || '').replace(/\s+/g, '').trim()) ||
+      (best.getAttribute('aria-label') || '').replace(/\s+/g, '').trim();
+    if (label === '팔로잉') return { following: true, notification: extractDomNotification(best) };
+    if (label === '팔로우') return { following: false, notification: false };
+    return null;
+  };
+
+  const scan = () => {
+    if (window.__chzzkFollowDetectToken !== token) { cleanup(); return; }
+    const domState = extractDomFollow();
+    if (domState && domState.following === true) {
+      reportFollow(true, 'dom', domState.notification);
+    } else if (domState && domState.following === false) {
+      if (lastReportedFollow === true || (lastReportedFollow === null && (apiResolved || Date.now() - startedAt > 3500))) {
+        reportFollow(false, 'dom', false);
+      }
+    }
+    if (timer && Date.now() - startedAt > 20000) {
+      clearInterval(timer);
+      timer = null;
+    }
+  };
+
+  fetchFollowStatusFromApi();
+  observer = new MutationObserver(() => scan());
+  if (document.documentElement) {
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['aria-label', 'aria-pressed', 'class'],
+    });
+  }
+  timer = setInterval(scan, 500);
+  scan();
+})();
+"""
+
+LIVE_LATENCY_MONITOR_JS = r"""
+(() => {
+  const m = String(window.location.pathname || '').match(/^\/live\/([A-Za-z0-9_-]{4,64})/);
+  if (!m) return;
+  const channelId = m[1];
+  const token = Date.now() + '_' + Math.random();
+  window.__chzzkLatencyToken = token;
+  if (!window.__chzzkLatencyConfig || typeof window.__chzzkLatencyConfig !== 'object') {
+    window.__chzzkLatencyConfig = {
+      mode: 'instant',
+      smoothSpeed: 1.1,
+      autoEnabled: false,
+      autoThreshold: 10,
+    };
+  }
+  window.__chzzkLatencyState = null;
+
+  const startedAt = Date.now();
+  let sampleTimer = null;
+  let smoothTimer = null;
+  let catchingUp = false;
+  let smoothStartedAt = 0;
+  let smoothTargetSpeed = 1.1;
+  let smoothWasAuto = false;
+  let highConsecutive = 0;
+  let lastAutoTriggeredAt = 0;
+  let reloadRequestedAt = 0;
+
+  const getActiveVideo = () => {
+    const all = Array.from(document.querySelectorAll('video'));
+    if (!all.length) return null;
+    const scored = all.map((v) => {
+      const r = v.getBoundingClientRect();
+      const vis = r.width > 0 && r.height > 0 ? 1 : 0;
+      const ready = v.readyState >= 2 ? 1 : 0;
+      const playing = !v.paused && ready ? 1 : 0;
+      const area = Math.max(0, r.width * r.height);
+      return { v, score: (vis * 1e9) + (playing * 1e8) + (ready * 1e7) + area };
+    });
+    scored.sort((a, b) => b.score - a.score);
+    return scored[0].v;
+  };
+
+  const getVideoBufferAhead = (v) => {
+    if (!v || v.readyState < 2 || !v.buffered || !v.buffered.length) return null;
+    try {
+      const end = v.buffered.end(v.buffered.length - 1);
+      return Math.max(0, end - v.currentTime);
+    } catch {
+      return null;
+    }
+  };
+
+  const readMetrics = () => {
+    const v = getActiveVideo();
+    const bufAhead = getVideoBufferAhead(v);
+    let latencySec = null;
+    let source = '';
+    let resolution = '';
+    let fps = '';
+    let bitrate = null;
+
+    // 1. Primary: window.__getLiveInfo()
+    try {
+      if (typeof window.__getLiveInfo === 'function') {
+        const info = window.__getLiveInfo();
+        if (info && typeof info === 'object') {
+          resolution = String(info.resolution || '');
+          fps = info.fps !== undefined && info.fps !== null ? String(info.fps) : '';
+          bitrate = typeof info.bitrate === 'number' && Number.isFinite(info.bitrate) ? info.bitrate : null;
+          if (typeof info.latency === 'number' && Number.isFinite(info.latency) && info.latency >= 0) {
+            latencySec = info.latency / 1000;
+            source = 'liveInfo';
+          }
+        }
+      }
+    } catch {}
+
+    // 2. Secondary fallback: window.__getPlayerPdt()
+    if (latencySec === null) {
+      try {
+        if (typeof window.__getPlayerPdt === 'function') {
+          const pdtObj = window.__getPlayerPdt();
+          const rawPdt = typeof pdtObj === 'number' ? pdtObj : (pdtObj && typeof pdtObj.pdt === 'number' ? pdtObj.pdt : null);
+          if (typeof rawPdt === 'number' && rawPdt > 1e9) {
+            const pdtMs = rawPdt > 1e12 ? rawPdt : rawPdt * 1000;
+            const diff = (Date.now() - pdtMs) / 1000;
+            if (Number.isFinite(diff) && diff >= 0 && diff < 300) {
+              latencySec = diff;
+              source = 'pdt';
+            }
+          }
+        }
+      } catch {}
+    }
+
+    // 3. Tertiary fallback: <video> buffered ahead
+    if (latencySec === null && typeof bufAhead === 'number' && Number.isFinite(bufAhead)) {
+      latencySec = bufAhead;
+      source = 'buffer';
+    }
+
+    return {
+      v,
+      latencySec: typeof latencySec === 'number' ? Number(latencySec.toFixed(2)) : null,
+      bufferSec: typeof bufAhead === 'number' ? Number(bufAhead.toFixed(2)) : null,
+      source,
+      resolution,
+      fps,
+      bitrate,
+    };
+  };
+
+  const postStats = (metrics) => {
+    if (window.__chzzkLatencyToken !== token) return;
+    const rate = metrics.v ? Number((metrics.v.playbackRate || 1).toFixed(2)) : 1;
+    const payload = {
+      type: 'chzzk_latency_stats',
+      channelId,
+      latencySec: metrics.latencySec,
+      bufferSec: metrics.bufferSec,
+      source: metrics.source,
+      resolution: metrics.resolution,
+      fps: metrics.fps,
+      bitrate: metrics.bitrate,
+      catchingUp,
+      playbackRate: rate,
+    };
+    window.__chzzkLatencyState = payload;
+    try {
+      window.chrome?.webview?.postMessage(JSON.stringify(payload));
+    } catch {}
+  };
+
+  const stopSmooth = () => {
+    if (smoothTimer) {
+      clearInterval(smoothTimer);
+      smoothTimer = null;
+    }
+    catchingUp = false;
+    const v = getActiveVideo();
+    if (v && v.playbackRate !== 1) {
+      try { v.playbackRate = 1.0; } catch {}
+    }
+  };
+
+  const clickChzzkLiveBtn = () => {
+    try {
+      const btn =
+        document.querySelector('button.live_time_button') ||
+        Array.from(document.querySelectorAll('button')).find(
+          (b) => (b.innerText || b.textContent || '').replace(/\s+/g, '') === '실시간'
+        );
+      if (btn) {
+        btn.click();
+        return true;
+      }
+    } catch {}
+    return false;
+  };
+
+  window.__chzzkTriggerLatencyCatchup = (reqMode, reqSmoothSpeed, isAuto = false) => {
+    if (window.__chzzkLatencyToken !== token) return { ok: false };
+    const cfg = window.__chzzkLatencyConfig || {};
+    const mode = (reqMode || cfg.mode) === 'smooth' ? 'smooth' : 'instant';
+    const rawSpeed = Number(reqSmoothSpeed ?? cfg.smoothSpeed ?? 1.1);
+    const speed = Number.isFinite(rawSpeed) ? Math.max(1.05, Math.min(1.5, Math.round(rawSpeed * 20) / 20)) : 1.1;
+
+    const v = getActiveVideo();
+    if (!v) return { ok: false };
+
+    if (mode === 'instant') {
+      stopSmooth();
+      let jumped = false;
+      try {
+        const bufEnd = v.buffered && v.buffered.length ? v.buffered.end(v.buffered.length - 1) : v.currentTime;
+        const seekEnd = v.seekable && v.seekable.length ? v.seekable.end(v.seekable.length - 1) : bufEnd;
+        const edge = Math.max(bufEnd, seekEnd);
+        if (edge - v.currentTime > 1.0) {
+          v.currentTime = Math.max(v.currentTime, edge - 0.6);
+          jumped = true;
+        }
+      } catch {}
+      const clickedLive = !jumped ? clickChzzkLiveBtn() : false;
+      const metricsAfter = readMetrics();
+      if (!jumped && !clickedLive && typeof metricsAfter.latencySec === 'number' && metricsAfter.latencySec >= 6.0) {
+        const nowMs = Date.now();
+        if (nowMs - reloadRequestedAt >= 15000) {
+          reloadRequestedAt = nowMs;
+          try {
+            window.chrome?.webview?.postMessage(JSON.stringify({ type: 'chzzk_latency_reload_needed', channelId }));
+          } catch {}
+        }
+      } else if (!jumped && typeof metricsAfter.latencySec === 'number' && metricsAfter.latencySec >= 8.0 && (metricsAfter.bufferSec ?? 0) < 1.0) {
+        const nowMs = Date.now();
+        if (nowMs - reloadRequestedAt >= 15000) {
+          reloadRequestedAt = nowMs;
+          try {
+            window.chrome?.webview?.postMessage(JSON.stringify({ type: 'chzzk_latency_reload_needed', channelId }));
+          } catch {}
+        }
+      }
+      if (isAuto) lastAutoTriggeredAt = Date.now();
+      postStats(metricsAfter);
+      return { ok: true, mode: 'instant' };
+    }
+
+    // Smooth catch-up via playbackRate
+    stopSmooth();
+    const initialMetrics = readMetrics();
+    const initLat = initialMetrics.latencySec;
+    const initBuf = initialMetrics.bufferSec;
+    if (!initialMetrics.v || initialMetrics.v.paused || initialMetrics.v.readyState < 2) {
+      postStats(initialMetrics);
+      return { ok: false, mode: 'smooth' };
+    }
+    const alreadyAtEdge =
+      (typeof initLat === 'number' && initLat <= 1.15) ||
+      (initBuf !== null && initBuf <= 0.70 && (initLat === null || initLat < 4.5));
+    if (alreadyAtEdge) {
+      postStats(initialMetrics);
+      return { ok: true, mode: 'smooth', speed, alreadyLive: true };
+    }
+
+    catchingUp = true;
+    smoothStartedAt = Date.now();
+    smoothTargetSpeed = speed;
+    smoothWasAuto = Boolean(isAuto);
+    if (isAuto) lastAutoTriggeredAt = Date.now();
+
+    const startGap = Math.max(2, (typeof initLat === 'number' ? initLat : (initBuf || 5)) - 1.0);
+    const maxDurationMs = Math.min(240000, Math.max(45000, Math.ceil((startGap / Math.max(0.05, speed - 1)) * 1800)));
+    let bestLat = typeof initLat === 'number' ? initLat : null;
+    let bestBuf = initBuf;
+    let lastImprovedAt = smoothStartedAt;
+
+    try { initialMetrics.v.preservesPitch = true; } catch {}
+    try { initialMetrics.v.playbackRate = speed; } catch {}
+
+    const stepSmooth = () => {
+      if (window.__chzzkLatencyToken !== token) {
+        stopSmooth();
+        return;
+      }
+      const metrics = readMetrics();
+      const vid = metrics.v;
+      const nowMs = Date.now();
+      if (!vid || vid.paused || nowMs - smoothStartedAt > maxDurationMs) {
+        stopSmooth();
+        postStats(readMetrics());
+        return;
+      }
+      const liveCfg = window.__chzzkLatencyConfig || {};
+      if (smoothWasAuto && liveCfg.mode === 'instant') {
+        stopSmooth();
+        postStats(readMetrics());
+        return;
+      }
+      const rawCfgSpeed = Number(liveCfg.smoothSpeed);
+      if (smoothWasAuto && Number.isFinite(rawCfgSpeed)) {
+        smoothTargetSpeed = Math.max(1.05, Math.min(1.5, Math.round(rawCfgSpeed * 20) / 20));
+      }
+      const activeSpeed = smoothTargetSpeed;
+      const buf = metrics.bufferSec;
+      const lat = metrics.latencySec;
+
+      if (typeof lat === 'number' && (bestLat === null || lat < bestLat - 0.12)) {
+        bestLat = lat;
+        lastImprovedAt = nowMs;
+      } else if (lat === null && buf !== null && (bestBuf === null || buf < bestBuf - 0.12)) {
+        bestBuf = buf;
+        lastImprovedAt = nowMs;
+      }
+
+      const caughtByLat = typeof lat === 'number' && lat <= 1.15;
+      const caughtByBuf = buf !== null && buf <= 0.70 && (lat === null || lat < 4.5);
+      const bufferTooLow = buf !== null && buf <= 0.48;
+      const stalledAtFloor = (nowMs - smoothStartedAt > 4500) && (nowMs - lastImprovedAt > 6000);
+      if (caughtByLat || caughtByBuf || bufferTooLow || stalledAtFloor) {
+        stopSmooth();
+        postStats(readMetrics());
+        return;
+      }
+      if (Math.abs((vid.playbackRate || 1) - activeSpeed) > 0.01) {
+        try { vid.preservesPitch = true; } catch {}
+        try { vid.playbackRate = activeSpeed; } catch {}
+      }
+    };
+
+    smoothTimer = setInterval(stepSmooth, 250);
+    postStats(readMetrics());
+    return { ok: true, mode: 'smooth', speed };
+  };
+
+  sampleTimer = setInterval(() => {
+    if (window.__chzzkLatencyToken !== token) {
+      if (sampleTimer) { clearInterval(sampleTimer); sampleTimer = null; }
+      stopSmooth();
+      return;
+    }
+    const metrics = readMetrics();
+    postStats(metrics);
+
+    const cfg = window.__chzzkLatencyConfig || {};
+    const autoEnabled = Boolean(cfg.autoEnabled);
+    const threshold = Math.max(5, Math.min(20, Number(cfg.autoThreshold || 10)));
+    if (
+      autoEnabled &&
+      Date.now() - startedAt >= 5000 &&
+      metrics.v &&
+      !metrics.v.paused &&
+      metrics.v.readyState >= 2 &&
+      !catchingUp &&
+      typeof metrics.latencySec === 'number' &&
+      metrics.latencySec >= threshold
+    ) {
+      highConsecutive += 1;
+      const cooldownMs = cfg.mode === 'smooth' ? 5000 : 15000;
+      if (highConsecutive >= 2 && Date.now() - lastAutoTriggeredAt >= cooldownMs) {
+        highConsecutive = 0;
+        window.__chzzkTriggerLatencyCatchup(cfg.mode, cfg.smoothSpeed, true);
+      }
+    } else {
+      highConsecutive = 0;
+    }
+  }, 1000);
+
+  postStats(readMetrics());
+})();
+"""
+
+
+def _normalize_latency_config(cfg: dict[str, Any] | None) -> dict[str, Any]:
+    raw = cfg if isinstance(cfg, dict) else {}
+    raw_mode = raw.get("latency_correction_mode") if "latency_correction_mode" in raw else raw.get("mode")
+    mode = "smooth" if raw_mode == "smooth" else "instant"
+
+    raw_speed = raw.get("latency_smooth_speed") if "latency_smooth_speed" in raw else raw.get("smoothSpeed")
+    speed = 1.1
+    if not isinstance(raw_speed, bool) and raw_speed is not None:
+        try:
+            spd = float(raw_speed)
+            if spd == spd:
+                clamped = max(1.05, min(1.5, spd))
+                speed = round(round(clamped * 20) / 20, 2)
+        except (TypeError, ValueError):
+            pass
+
+    raw_auto = raw.get("auto_latency_enabled") if "auto_latency_enabled" in raw else raw.get("autoEnabled")
+    auto_enabled = bool(raw_auto)
+
+    raw_thresh = raw.get("auto_latency_threshold") if "auto_latency_threshold" in raw else raw.get("autoThreshold")
+    thresh = 10
+    if not isinstance(raw_thresh, bool) and raw_thresh is not None:
+        try:
+            thresh = max(5, min(20, int(raw_thresh)))
+        except (TypeError, ValueError):
+            pass
+
+    return {
+        "mode": mode,
+        "smoothSpeed": speed,
+        "autoEnabled": auto_enabled,
+        "autoThreshold": thresh,
+    }
+
+
+def _normalize_slot_count(slot_count: Any) -> int:
+    """Validate and return configured live slot count (1, 2, or 3)."""
+    if isinstance(slot_count, bool):
+        return 2
+    try:
+        cnt = int(slot_count)
+    except (TypeError, ValueError):
+        return 2
+    return cnt if cnt in (1, 2, 3) else 2
+
+
+def validate_slot_index(slot_idx: Any) -> int:
+    """Validate and return a live slot index (0, 1, or 2)."""
+    if isinstance(slot_idx, bool):
+        raise ValueError(f"Invalid slot index: {slot_idx!r}")
+    try:
+        idx = int(slot_idx)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid slot index: {slot_idx!r}") from exc
+    if idx not in (0, 1, 2):
+        raise ValueError(f"Slot index out of range: {idx}")
+    return idx
+
+
+def compute_physical_bounds(
+    rect: dict[str, Any] | None,
+    viewport_w: float,
+    viewport_h: float,
+    client_w: int,
+    client_h: int,
+) -> tuple[int, int, int, int]:
+    """Convert CSS viewport bounding rect into clamped WinForms physical bounds."""
+    cw = max(0, int(client_w or 0))
+    ch = max(0, int(client_h or 0))
+    if not rect or cw == 0 or ch == 0:
+        return (0, 0, 0, 0)
+
+    vw = float(viewport_w or 0.0)
+    vh = float(viewport_h or 0.0)
+    scale_x = (cw / vw) if vw > 0 else 1.0
+    scale_y = (ch / vh) if vh > 0 else 1.0
+
+    try:
+        left = float(rect.get("left") or 0.0)
+        top = float(rect.get("top") or 0.0)
+        width = max(0.0, float(rect.get("width") or 0.0))
+        height = max(0.0, float(rect.get("height") or 0.0))
+    except (TypeError, ValueError):
+        return (0, 0, 0, 0)
+
+    x1 = max(0, min(cw, round(left * scale_x)))
+    y1 = max(0, min(ch, round(top * scale_y)))
+    x2 = max(x1, min(cw, round((left + width) * scale_x)))
+    y2 = max(y1, min(ch, round((top + height) * scale_y)))
+    return (x1, y1, max(0, x2 - x1), max(0, y2 - y1))
+
+
+def _make_empty_slot(index: int) -> dict[str, Any]:
+    return {
+        "index": index,
+        "active": False,
+        "channel_id": "",
+        "channel_name": "",
+        "live_title": "",
+        "url": "",
+        "webview": None,
+        "ready": False,
+        "pending_url": "",
+        "webview_created": False,
+        "created_webview_count": 0,
+        "load_count": 0,
+        "last_nav_url": "",
+        "auto_setup_pending": False,
+        "auto_setup_count": 0,
+        "detected_follow": None,
+        "detected_notification": None,
+        "latency_stats": None,
+        "last_latency_reload_at": 0.0,
+    }
+
+
+def _theme_hex(theme: str) -> tuple[int, int, int]:
+    if str(theme or "").lower() == "light":
+        return (0xF4, 0xF6, 0xF8)
+    return (0x14, 0x15, 0x17)
+
+
+class LivePaneManager:
+    """Manages up to 3 native WebView2 child panes docked over the Live Stage."""
+
+    def __init__(
+        self,
+        on_open_external_url: Callable[[str], Any] | None = None,
+        on_follow_status: Callable[[int, str, bool, bool | None], Any] | None = None,
+        on_followed_list: Callable[[list[str]], Any] | None = None,
+        on_latency_stats: Callable[[int, str, dict[str, Any]], Any] | None = None,
+        latency_config: dict[str, Any] | None = None,
+        theme: str = "dark",
+        slot_count: int = 2,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._on_open_external_url = on_open_external_url
+        self._on_follow_status = on_follow_status
+        self._on_followed_list = on_followed_list
+        self._on_latency_stats = on_latency_stats
+        self._latency_config = _normalize_latency_config(latency_config)
+        self._theme = "light" if str(theme or "").lower() == "light" else "dark"
+        self._window: Any = None
+        self._form_hooked = False
+        self._live_mode = False
+        self._layout_mode = "off"
+        self._slot_count = _normalize_slot_count(slot_count)
+        self._drag_active = False
+        self._fullscreen_slot: int | None = None
+        self._layout: dict[str, Any] = {
+            "viewportWidth": 0.0,
+            "viewportHeight": 0.0,
+            "slots": [None] * MAX_LIVE_SLOTS,
+        }
+        self._slots: list[dict[str, Any]] = [_make_empty_slot(i) for i in range(MAX_LIVE_SLOTS)]
+        self._event_refs: list[Any] = []
+
+    def set_window(self, window: Any) -> None:
+        with self._lock:
+            self._window = window
+            self._form_hooked = False
+
+    def set_theme(self, theme: str) -> None:
+        norm = "light" if str(theme or "").lower() == "light" else "dark"
+        with self._lock:
+            self._theme = norm
+
+        def _apply() -> None:
+            from System.Drawing import Color
+
+            r, g, b = _theme_hex(norm)
+            color = Color.FromArgb(255, r, g, b)
+            with self._lock:
+                webviews = [s["webview"] for s in self._slots if s["webview"] is not None]
+            for cw in webviews:
+                try:
+                    if not cw.IsDisposed:
+                        cw.DefaultBackgroundColor = color
+                except Exception:
+                    pass
+
+        self._invoke_ui(_apply)
+
+    def _invoke_ui(self, fn: Callable[[], None]) -> bool:
+        with self._lock:
+            win = self._window
+        if win is None:
+            return False
+        form = getattr(win, "native", None)
+        if form is None:
+            return False
+        try:
+            if getattr(form, "IsDisposed", True) or not getattr(form, "IsHandleCreated", False):
+                return False
+            from System import Action
+
+            if form.InvokeRequired:
+                form.Invoke(Action(fn))
+            else:
+                fn()
+            return True
+        except Exception:
+            return False
+
+    def _normalize_layout(self, layout: dict[str, Any] | None) -> dict[str, Any]:
+        raw = layout if isinstance(layout, dict) else {}
+        slots_in = raw.get("slots") if isinstance(raw.get("slots"), list) else [None] * MAX_LIVE_SLOTS
+        norm_slots: list[dict[str, float] | None] = []
+        for i in range(MAX_LIVE_SLOTS):
+            item = slots_in[i] if i < len(slots_in) else None
+            if isinstance(item, dict):
+                norm_slots.append(
+                    {
+                        "left": float(item.get("left") or 0.0),
+                        "top": float(item.get("top") or 0.0),
+                        "width": float(item.get("width") or 0.0),
+                        "height": float(item.get("height") or 0.0),
+                    }
+                )
+            else:
+                norm_slots.append(None)
+        return {
+            "viewportWidth": float(raw.get("viewportWidth") or 0.0),
+            "viewportHeight": float(raw.get("viewportHeight") or 0.0),
+            "slots": norm_slots,
+        }
+
+    def _calc_slot_rect_ui(self, form: Any, slot_idx: int) -> tuple[int, int, int, int]:
+        cw = max(0, int(form.ClientSize.Width))
+        ch = max(0, int(form.ClientSize.Height))
+        with self._lock:
+            layout = dict(self._layout)
+            layout_mode = self._layout_mode
+            count = max(1, min(MAX_LIVE_SLOTS, self._slot_count))
+        slot_rects = layout.get("slots") or [None] * MAX_LIVE_SLOTS
+        rect = slot_rects[slot_idx] if slot_idx < len(slot_rects) else None
+        if isinstance(rect, dict) and float(rect.get("width") or 0) > 0 and float(rect.get("height") or 0) > 0:
+            bounds = compute_physical_bounds(
+                rect,
+                float(layout.get("viewportWidth") or 0.0),
+                float(layout.get("viewportHeight") or 0.0),
+                cw,
+                ch,
+            )
+            if bounds[2] > 0 and bounds[3] > 0:
+                return bounds
+
+        if layout_mode == "vertical":
+            half_y = ch // 2
+            top_y = half_y + (34 if ch > 68 else 0)
+            pane_h = max(0, ch - top_y)
+            col_w = cw // count
+            left_x = slot_idx * col_w
+            w = (cw - left_x) if slot_idx == count - 1 else col_w
+            return (left_x, top_y, max(0, w), pane_h)
+
+        # Fallback: split right half equally vertically ("horizontal" mode)
+        half_x = cw // 2
+        half_w = cw - half_x
+        row_h = ch // count
+        header_h = 34 if row_h > 68 else 0
+        row_top = slot_idx * row_h
+        row_bottom = ch if slot_idx == count - 1 else (slot_idx + 1) * row_h
+        return (half_x, row_top + header_h, half_w, max(0, row_bottom - row_top - header_h))
+
+    def _ensure_form_hooks_ui(self, form: Any) -> None:
+        with self._lock:
+            if self._form_hooked:
+                return
+            self._form_hooked = True
+
+        def _on_resize(_sender: Any, _args: Any) -> None:
+            try:
+                self._apply_layout_ui(form)
+            except Exception:
+                pass
+
+        def _on_closing(_sender: Any, _args: Any) -> None:
+            self._dispose_all_ui()
+
+        form.Resize += _on_resize
+        form.FormClosing += _on_closing
+        self._event_refs.extend([_on_resize, _on_closing])
+
+    def _dispose_all_ui(self) -> None:
+        with self._lock:
+            webviews = [s["webview"] for s in self._slots if s["webview"] is not None]
+            for s in self._slots:
+                s["webview"] = None
+                s["ready"] = False
+                s["active"] = False
+                s["pending_url"] = ""
+        for cw in webviews:
+            try:
+                if not cw.IsDisposed:
+                    if getattr(cw, "CoreWebView2", None) is not None:
+                        cw.CoreWebView2.Navigate("about:blank")
+                    parent = getattr(cw, "Parent", None)
+                    if parent is not None:
+                        parent.Controls.Remove(cw)
+                    cw.Dispose()
+            except Exception:
+                pass
+
+    def _apply_layout_ui(self, form: Any) -> None:
+        if form is None or getattr(form, "IsDisposed", True):
+            return
+        from System.Drawing import Rectangle
+
+        with self._lock:
+            live_mode = self._live_mode
+            slot_count = self._slot_count
+            drag_active = self._drag_active
+            fs_slot = self._fullscreen_slot
+            snapshot = [
+                {
+                    "index": s["index"],
+                    "active": s["active"],
+                    "webview": s["webview"],
+                }
+                for s in self._slots
+            ]
+
+        cw_total = max(0, int(form.ClientSize.Width))
+        ch_total = max(0, int(form.ClientSize.Height))
+
+        for entry in snapshot:
+            idx = entry["index"]
+            cw = entry["webview"]
+            if cw is None or getattr(cw, "IsDisposed", True):
+                continue
+
+            if not live_mode or not entry["active"] or idx >= slot_count:
+                cw.Visible = False
+                cw.SendToBack()
+                continue
+
+            if fs_slot == idx:
+                cw.Bounds = Rectangle(0, 0, cw_total, ch_total)
+                cw.Visible = True
+                cw.BringToFront()
+                continue
+
+            x, y, w, h = self._calc_slot_rect_ui(form, idx)
+            cw.Bounds = Rectangle(x, y, w, h)
+            if w > 0 and h > 0:
+                cw.Visible = True
+                if drag_active or (fs_slot is not None and fs_slot != idx):
+                    cw.SendToBack()
+                else:
+                    cw.BringToFront()
+            else:
+                cw.Visible = False
+                cw.SendToBack()
+
+    def _ensure_slot_webview_ui(self, form: Any, slot_idx: int) -> Any:
+        with self._lock:
+            existing = self._slots[slot_idx]["webview"]
+            theme = self._theme
+        if existing is not None and not getattr(existing, "IsDisposed", True):
+            return existing
+
+        browser = getattr(form, "browser", None)
+        main_wv = getattr(browser, "webview", None) if browser is not None else None
+        core = getattr(main_wv, "CoreWebView2", None) if main_wv is not None else None
+        env = getattr(core, "Environment", None) if core is not None else None
+        if env is None:
+            return None
+
+        self._ensure_form_hooks_ui(form)
+
+        from Microsoft.Web.WebView2.WinForms import WebView2
+        from System.Drawing import Color, Rectangle
+
+        cw = WebView2()
+        r, g, b = _theme_hex(theme)
+        cw.DefaultBackgroundColor = Color.FromArgb(255, r, g, b)
+        x, y, w, h = self._calc_slot_rect_ui(form, slot_idx)
+        cw.Bounds = Rectangle(x, y, max(1, w), max(1, h))
+        cw.Visible = False
+
+        def _on_init(sender: Any, args: Any) -> None:
+            if not getattr(args, "IsSuccess", False):
+                return
+            try:
+                core_obj = sender.CoreWebView2
+                settings = core_obj.Settings
+                settings.AreDefaultContextMenusEnabled = True
+                settings.IsStatusBarEnabled = False
+                settings.IsSwipeNavigationEnabled = False
+                settings.AreDevToolsEnabled = False
+                settings.IsZoomControlEnabled = True
+                settings.IsScriptEnabled = True
+                settings.IsWebMessageEnabled = True
+                try:
+                    core_obj.AddScriptToExecuteOnDocumentCreatedAsync(LIVE_INIT_DOCUMENT_JS)
+                except Exception:
+                    pass
+
+                def _on_web_message(_s: Any, wm_args: Any) -> None:
+                    try:
+                        raw_msg = wm_args.TryGetWebMessageAsString()
+                    except Exception:
+                        raw_msg = getattr(wm_args, "WebMessageAsJson", "")
+                    if raw_msg:
+                        self._handle_slot_web_message(slot_idx, str(raw_msg))
+
+                def _on_new_window(_s: Any, nw_args: Any) -> None:
+                    try:
+                        nw_args.set_Handled(True)
+                    except Exception:
+                        try:
+                            nw_args.Handled = True
+                        except Exception:
+                            pass
+                    try:
+                        uri = str(nw_args.get_Uri())
+                    except Exception:
+                        uri = str(getattr(nw_args, "Uri", ""))
+                    if uri and self._on_open_external_url is not None:
+                        threading.Thread(
+                            target=self._on_open_external_url,
+                            args=(uri,),
+                            daemon=True,
+                        ).start()
+
+                def _on_fullscreen_changed(fs_sender: Any, _fs_args: Any) -> None:
+                    is_fs = bool(getattr(fs_sender, "ContainsFullScreenElement", False))
+                    with self._lock:
+                        self._fullscreen_slot = slot_idx if is_fs else None
+                    self._apply_layout_ui(form)
+
+                def _on_nav_completed(nav_sender: Any, nav_args: Any) -> None:
+                    if not getattr(nav_args, "IsSuccess", True):
+                        return
+                    try:
+                        src = str(nav_sender.Source)
+                    except Exception:
+                        src = ""
+                    if not src:
+                        return
+                    run_auto = False
+                    run_follow_detect = False
+                    latency_cfg_json = ""
+                    with self._lock:
+                        slot = self._slots[slot_idx]
+                        slot["last_nav_url"] = src
+                        if self._live_mode and slot["active"] and src.startswith("https://chzzk.naver.com/live/"):
+                            run_follow_detect = True
+                            latency_cfg_json = json.dumps(self._latency_config)
+                            if slot["auto_setup_pending"]:
+                                slot["auto_setup_pending"] = False
+                                slot["auto_setup_count"] += 1
+                                run_auto = True
+                    if run_follow_detect:
+                        try:
+                            nav_sender.ExecuteScriptAsync(LIVE_FOLLOW_DETECT_JS)
+                        except Exception:
+                            pass
+                        try:
+                            nav_sender.ExecuteScriptAsync(
+                                f"window.__chzzkLatencyConfig = {latency_cfg_json};\n{LIVE_LATENCY_MONITOR_JS}"
+                            )
+                        except Exception:
+                            pass
+                    if run_auto:
+                        try:
+                            nav_sender.ExecuteScriptAsync(LIVE_AUTO_SETUP_JS)
+                        except Exception:
+                            pass
+
+                core_obj.NewWindowRequested += _on_new_window
+                core_obj.ContainsFullScreenElementChanged += _on_fullscreen_changed
+                core_obj.NavigationCompleted += _on_nav_completed
+                core_obj.WebMessageReceived += _on_web_message
+                self._event_refs.extend([_on_new_window, _on_fullscreen_changed, _on_nav_completed, _on_web_message])
+            except Exception:
+                return
+
+            with self._lock:
+                slot = self._slots[slot_idx]
+                slot["ready"] = True
+                live_mode = self._live_mode
+                active = slot["active"]
+                pending = slot["pending_url"] or (slot["url"] if active else "")
+                slot["pending_url"] = ""
+                drag_active = self._drag_active
+
+            if live_mode and active and pending:
+                sender.CoreWebView2.Navigate(pending)
+                self._apply_layout_ui(form)
+                if drag_active:
+                    sender.SendToBack()
+            else:
+                sender.CoreWebView2.Navigate("about:blank")
+                sender.Visible = False
+                sender.SendToBack()
+
+        cw.CoreWebView2InitializationCompleted += _on_init
+        self._event_refs.append(_on_init)
+
+        with self._lock:
+            slot = self._slots[slot_idx]
+            slot["webview"] = cw
+            slot["ready"] = False
+            slot["webview_created"] = True
+            slot["created_webview_count"] += 1
+
+        form.Controls.Add(cw)
+        cw.SendToBack()
+        cw.EnsureCoreWebView2Async(env)
+        return cw
+
+    @staticmethod
+    def _clear_slot_dict(slot: dict[str, Any]) -> None:
+        slot["active"] = False
+        slot["channel_id"] = ""
+        slot["channel_name"] = ""
+        slot["live_title"] = ""
+        slot["url"] = ""
+        slot["pending_url"] = ""
+        slot["last_nav_url"] = ""
+        slot["auto_setup_pending"] = False
+        slot["detected_follow"] = None
+        slot["detected_notification"] = None
+        slot["latency_stats"] = None
+        slot["last_latency_reload_at"] = 0.0
+
+    def set_slot_count(
+        self,
+        slot_count: int,
+        layout: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        norm_count = _normalize_slot_count(slot_count)
+        trimmed: list[tuple[Any, bool]] = []
+        with self._lock:
+            self._slot_count = norm_count
+            if layout is not None:
+                self._layout = self._normalize_layout(layout)
+            for idx, slot in enumerate(self._slots):
+                if idx >= norm_count:
+                    self._clear_slot_dict(slot)
+                    if self._fullscreen_slot == idx:
+                        self._fullscreen_slot = None
+                    if slot["webview"] is not None:
+                        trimmed.append((slot["webview"], bool(slot["ready"])))
+
+        def _sync_ui() -> None:
+            for cw, ready in trimmed:
+                if cw is not None and not getattr(cw, "IsDisposed", True):
+                    if ready and getattr(cw, "CoreWebView2", None) is not None:
+                        cw.CoreWebView2.Navigate("about:blank")
+                    cw.Visible = False
+                    cw.SendToBack()
+            self._apply_layout_ui(self._window.native)
+
+        self._invoke_ui(_sync_ui)
+        return self.get_state()
+
+    def set_live_mode(
+        self,
+        enabled: bool,
+        layout: dict[str, Any] | None = None,
+        mode: str = "horizontal",
+        slot_count: int | None = None,
+    ) -> dict[str, Any]:
+        flag = bool(enabled)
+        norm_mode = ("vertical" if str(mode or "").lower() == "vertical" else "horizontal") if flag else "off"
+        cleared_slots: list[tuple[Any, bool]] = []
+        with self._lock:
+            self._live_mode = flag
+            self._layout_mode = norm_mode
+            if slot_count is not None:
+                self._slot_count = _normalize_slot_count(slot_count)
+            if layout is not None:
+                self._layout = self._normalize_layout(layout)
+            if not flag:
+                self._drag_active = False
+                self._fullscreen_slot = None
+                for slot in self._slots:
+                    self._clear_slot_dict(slot)
+                    if slot["webview"] is not None:
+                        cleared_slots.append((slot["webview"], bool(slot["ready"])))
+            else:
+                for idx, slot in enumerate(self._slots):
+                    if idx >= self._slot_count:
+                        self._clear_slot_dict(slot)
+                        if self._fullscreen_slot == idx:
+                            self._fullscreen_slot = None
+                        if slot["webview"] is not None:
+                            cleared_slots.append((slot["webview"], bool(slot["ready"])))
+
+        def _sync_ui() -> None:
+            form = self._window.native
+            for cw, ready in cleared_slots:
+                if cw is not None and not getattr(cw, "IsDisposed", True):
+                    if ready and getattr(cw, "CoreWebView2", None) is not None:
+                        cw.CoreWebView2.Navigate("about:blank")
+                    cw.Visible = False
+                    cw.SendToBack()
+            self._apply_layout_ui(form)
+
+        self._invoke_ui(_sync_ui)
+        return self.get_state()
+
+    def update_layout(self, layout: dict[str, Any] | None) -> dict[str, Any]:
+        norm = self._normalize_layout(layout)
+        with self._lock:
+            self._layout = norm
+
+        def _apply() -> None:
+            self._apply_layout_ui(self._window.native)
+
+        self._invoke_ui(_apply)
+        return self.get_state()
+
+    def set_drag_active(self, active: bool) -> dict[str, Any]:
+        flag = bool(active)
+        with self._lock:
+            self._drag_active = flag
+
+        def _apply() -> None:
+            self._apply_layout_ui(self._window.native)
+
+        self._invoke_ui(_apply)
+        return self.get_state()
+
+    def load_slot(
+        self,
+        slot_idx: int,
+        channel_id: str,
+        channel_name: str = "",
+        live_title: str = "",
+        layout: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        idx = validate_slot_index(slot_idx)
+        cid = str(channel_id or "").strip()
+        if not CHANNEL_ID_RE.match(cid):
+            return {"ok": False, "error": "유효하지 않은 채널 ID입니다.", "state": self.get_state()}
+
+        url = f"https://chzzk.naver.com/live/{cid}"
+        out_of_range = False
+        with self._lock:
+            if idx >= self._slot_count:
+                out_of_range = True
+            else:
+                self._live_mode = True
+                if self._layout_mode == "off":
+                    self._layout_mode = "horizontal"
+                self._drag_active = False
+                self._fullscreen_slot = None
+                if layout is not None:
+                    self._layout = self._normalize_layout(layout)
+                slot = self._slots[idx]
+                slot["active"] = True
+                slot["channel_id"] = cid
+                slot["channel_name"] = str(channel_name or "")
+                slot["live_title"] = str(live_title or "")
+                slot["url"] = url
+                slot["pending_url"] = url
+                slot["auto_setup_pending"] = True
+                slot["detected_follow"] = None
+                slot["detected_notification"] = None
+                slot["latency_stats"] = None
+                slot["load_count"] += 1
+        if out_of_range:
+            return {
+                "ok": False,
+                "error": "현재 설정된 라이브 화면 개수 범위를 벗어났습니다.",
+                "state": self.get_state(),
+            }
+
+        def _load_ui() -> None:
+            form = self._window.native
+            cw = self._ensure_slot_webview_ui(form, idx)
+            if cw is None or getattr(cw, "IsDisposed", True):
+                return
+            with self._lock:
+                ready = bool(self._slots[idx]["ready"] and getattr(cw, "CoreWebView2", None) is not None)
+                if ready:
+                    self._slots[idx]["pending_url"] = ""
+            if ready:
+                try:
+                    cur_src = str(cw.CoreWebView2.Source or "").rstrip("/")
+                except Exception:
+                    cur_src = ""
+                if cur_src == url.rstrip("/"):
+                    cw.CoreWebView2.Reload()
+                else:
+                    cw.CoreWebView2.Navigate(url)
+            self._apply_layout_ui(form)
+
+        self._invoke_ui(_load_ui)
+        return {"ok": True, "slot": idx, "url": url, "state": self.get_state()}
+
+    def reload_slot(self, slot_idx: int) -> dict[str, Any]:
+        idx = validate_slot_index(slot_idx)
+        with self._lock:
+            slot = self._slots[idx]
+            active = slot["active"]
+            url = slot["url"]
+            if active and url:
+                slot["auto_setup_pending"] = True
+                slot["latency_stats"] = None
+        if not active or not url:
+            return {"ok": False, "error": "활성화된 방송이 없습니다.", "state": self.get_state()}
+
+        def _reload_ui() -> None:
+            with self._lock:
+                cw = self._slots[idx]["webview"]
+                ready = bool(self._slots[idx]["ready"])
+            if cw is not None and not getattr(cw, "IsDisposed", True) and ready and getattr(cw, "CoreWebView2", None) is not None:
+                try:
+                    cur_src = str(cw.CoreWebView2.Source or "").rstrip("/")
+                except Exception:
+                    cur_src = ""
+                if cur_src == url.rstrip("/"):
+                    cw.CoreWebView2.Reload()
+                else:
+                    cw.CoreWebView2.Navigate(url)
+
+        self._invoke_ui(_reload_ui)
+        return {"ok": True, "slot": idx, "state": self.get_state()}
+
+    def close_slot(self, slot_idx: int) -> dict[str, Any]:
+        idx = validate_slot_index(slot_idx)
+        with self._lock:
+            slot = self._slots[idx]
+            slot["active"] = False
+            slot["channel_id"] = ""
+            slot["channel_name"] = ""
+            slot["live_title"] = ""
+            slot["url"] = ""
+            slot["pending_url"] = ""
+            slot["last_nav_url"] = ""
+            slot["auto_setup_pending"] = False
+            slot["detected_follow"] = None
+            slot["detected_notification"] = None
+            slot["latency_stats"] = None
+            slot["last_latency_reload_at"] = 0.0
+            if self._fullscreen_slot == idx:
+                self._fullscreen_slot = None
+
+        def _close_ui() -> None:
+            with self._lock:
+                cw = self._slots[idx]["webview"]
+                ready = bool(self._slots[idx]["ready"])
+            if cw is not None and not getattr(cw, "IsDisposed", True):
+                if ready and getattr(cw, "CoreWebView2", None) is not None:
+                    cw.CoreWebView2.Navigate("about:blank")
+                cw.Visible = False
+                cw.SendToBack()
+            self._apply_layout_ui(self._window.native)
+
+        self._invoke_ui(_close_ui)
+        return {"ok": True, "slot": idx, "state": self.get_state()}
+
+    def inspect_slot_player(self, slot_idx: int, timeout: float = 4.0) -> dict[str, Any]:
+        idx = validate_slot_index(slot_idx)
+        with self._lock:
+            cw = self._slots[idx]["webview"]
+            ready = bool(self._slots[idx]["ready"])
+        if cw is None or not ready:
+            return {}
+
+        ev = threading.Event()
+        holder: dict[str, Any] = {}
+
+        def _eval_ui() -> None:
+            try:
+                if getattr(cw, "IsDisposed", True) or getattr(cw, "CoreWebView2", None) is None:
+                    ev.set()
+                    return
+                from System import Action, String
+                from System.Threading.Tasks import Task
+
+                def _on_done(task: Any) -> None:
+                    try:
+                        raw = json.loads(task.Result)
+                        parsed = json.loads(raw) if isinstance(raw, str) else raw
+                        if isinstance(parsed, dict):
+                            holder["data"] = parsed
+                    except Exception:
+                        pass
+                    ev.set()
+
+                cw.CoreWebView2.ExecuteScriptAsync(_INSPECT_PLAYER_JS).ContinueWith(Action[Task[String]](_on_done))
+            except Exception:
+                ev.set()
+
+        if not self._invoke_ui(_eval_ui):
+            return {}
+        ev.wait(timeout)
+        return holder.get("data", {})
+
+    def set_latency_config(self, config: dict[str, Any] | None) -> dict[str, Any]:
+        """Update latency monitoring/auto-correction config and push to active WebView2 slots."""
+        norm = _normalize_latency_config(config)
+        with self._lock:
+            self._latency_config = norm
+            webviews = [
+                s["webview"]
+                for s in self._slots
+                if s["active"] and s["webview"] is not None and s["ready"]
+            ]
+
+        if webviews:
+            js = f"window.__chzzkLatencyConfig = {json.dumps(norm)};"
+
+            def _apply_cfg() -> None:
+                for cw in webviews:
+                    try:
+                        if not getattr(cw, "IsDisposed", True) and getattr(cw, "CoreWebView2", None) is not None:
+                            cw.CoreWebView2.ExecuteScriptAsync(js)
+                    except Exception:
+                        pass
+
+            self._invoke_ui(_apply_cfg)
+        return dict(norm)
+
+    def catchup_slot(
+        self,
+        slot_idx: int,
+        mode: str | None = None,
+        smooth_speed: float | None = None,
+    ) -> dict[str, Any]:
+        """Trigger immediate or smooth latency catch-up on an active live slot."""
+        idx = validate_slot_index(slot_idx)
+        with self._lock:
+            slot = self._slots[idx]
+            active = bool(slot["active"])
+            cw = slot["webview"]
+            ready = bool(slot["ready"])
+            cfg = dict(self._latency_config)
+
+        if not active:
+            return {"ok": False, "error": "활성화된 방송이 없습니다."}
+        target_mode = "smooth" if (mode or cfg.get("mode")) == "smooth" else "instant"
+        try:
+            spd = float(smooth_speed if smooth_speed is not None else cfg.get("smoothSpeed", 1.1))
+            spd = max(1.05, min(1.5, round(round(spd * 20) / 20, 2)))
+        except (TypeError, ValueError):
+            spd = 1.1
+
+        if cw is None or not ready:
+            return {"ok": True, "deferred": True, "mode": target_mode, "smoothSpeed": spd}
+
+        eff_cfg = dict(cfg)
+        eff_cfg["mode"] = target_mode
+        eff_cfg["smoothSpeed"] = spd
+        init_js = f"window.__chzzkLatencyConfig = {json.dumps(eff_cfg)};\n{LIVE_LATENCY_MONITOR_JS}"
+        js = (
+            "(() => {\n"
+            "  if (typeof window.__chzzkTriggerLatencyCatchup !== 'function') {\n"
+            f"{init_js}\n"
+            "  }\n"
+            "  return typeof window.__chzzkTriggerLatencyCatchup === 'function' "
+            f"? window.__chzzkTriggerLatencyCatchup({json.dumps(target_mode)}, {spd}, false) "
+            ": { ok: false };\n"
+            "})()"
+        )
+
+        def _exec_ui() -> None:
+            try:
+                if not getattr(cw, "IsDisposed", True) and getattr(cw, "CoreWebView2", None) is not None:
+                    cw.CoreWebView2.ExecuteScriptAsync(js)
+            except Exception:
+                pass
+
+        self._invoke_ui(_exec_ui)
+        return {"ok": True, "slot": idx, "mode": target_mode, "smoothSpeed": spd}
+
+    def _handle_slot_web_message(self, slot_idx: int, raw_msg: str) -> None:
+        """Process follow status or followings list messages sent from an embedded live page WebView2."""
+        try:
+            idx = validate_slot_index(slot_idx)
+            parsed = json.loads(raw_msg)
+            if isinstance(parsed, str):
+                parsed = json.loads(parsed)
+        except Exception:
+            return
+        if not isinstance(parsed, dict):
+            return
+        msg_type = parsed.get("type")
+        if msg_type == "chzzk_follow_status":
+            cid = str(parsed.get("channelId") or "").strip()
+            following = parsed.get("following")
+            if not cid or not isinstance(following, bool):
+                return
+            raw_notif = parsed.get("notification")
+            notif: bool | None = (
+                False
+                if not following
+                else (raw_notif if isinstance(raw_notif, bool) else None)
+            )
+
+            with self._lock:
+                slot = self._slots[idx]
+                if not slot["active"] or slot["channel_id"] != cid:
+                    return
+                slot["detected_follow"] = following
+                if notif is not None:
+                    slot["detected_notification"] = notif
+                cb = self._on_follow_status
+
+            if cb is not None:
+                def _dispatch_follow() -> None:
+                    try:
+                        cb(idx, cid, following, notif)  # type: ignore[call-arg]
+                    except TypeError:
+                        cb(idx, cid, following)  # type: ignore[call-arg]
+
+                threading.Thread(target=_dispatch_follow, daemon=True).start()
+        elif msg_type == "chzzk_followed_list":
+            raw_ids = parsed.get("channelIds")
+            if not isinstance(raw_ids, list):
+                return
+            ids = [
+                str(c).strip()
+                for c in raw_ids
+                if isinstance(c, str) and CHANNEL_ID_RE.match(c.strip())
+            ]
+            if not ids:
+                return
+            with self._lock:
+                list_cb = self._on_followed_list
+            if list_cb is not None:
+                threading.Thread(target=list_cb, args=(ids,), daemon=True).start()
+        elif msg_type == "chzzk_latency_stats":
+            cid = str(parsed.get("channelId") or "").strip()
+            if not cid:
+                return
+            raw_lat = parsed.get("latencySec")
+            lat_val: float | None = None
+            if isinstance(raw_lat, (int, float)) and not isinstance(raw_lat, bool) and raw_lat == raw_lat:
+                lat_val = max(0.0, round(float(raw_lat), 2))
+            raw_buf = parsed.get("bufferSec")
+            buf_val: float | None = None
+            if isinstance(raw_buf, (int, float)) and not isinstance(raw_buf, bool) and raw_buf == raw_buf:
+                buf_val = max(0.0, round(float(raw_buf), 2))
+            raw_br = parsed.get("bitrate")
+            br_val: int | None = None
+            if isinstance(raw_br, (int, float)) and not isinstance(raw_br, bool) and raw_br == raw_br:
+                br_val = max(0, int(raw_br))
+            raw_rate = parsed.get("playbackRate")
+            rate_val = 1.0
+            if isinstance(raw_rate, (int, float)) and not isinstance(raw_rate, bool) and raw_rate == raw_rate:
+                rate_val = max(0.25, round(float(raw_rate), 2))
+            stats = {
+                "latencySec": lat_val,
+                "bufferSec": buf_val,
+                "source": str(parsed.get("source") or ""),
+                "resolution": str(parsed.get("resolution") or ""),
+                "fps": str(parsed.get("fps") or ""),
+                "bitrate": br_val,
+                "catchingUp": bool(parsed.get("catchingUp", False)),
+                "playbackRate": rate_val,
+            }
+            with self._lock:
+                slot = self._slots[idx]
+                if not slot["active"] or slot["channel_id"] != cid:
+                    return
+                slot["latency_stats"] = stats
+                lat_cb = self._on_latency_stats
+            if lat_cb is not None:
+                threading.Thread(target=lat_cb, args=(idx, cid, stats), daemon=True).start()
+        elif msg_type == "chzzk_latency_reload_needed":
+            cid = str(parsed.get("channelId") or "").strip()
+            if not cid:
+                return
+            now_ts = time.time()
+            should_reload = False
+            with self._lock:
+                slot = self._slots[idx]
+                if (
+                    slot["active"]
+                    and slot["channel_id"] == cid
+                    and (now_ts - float(slot.get("last_latency_reload_at") or 0.0)) >= 15.0
+                ):
+                    slot["last_latency_reload_at"] = now_ts
+                    should_reload = True
+            if should_reload:
+                threading.Thread(target=self.reload_slot, args=(idx,), daemon=True).start()
+
+    def get_state(self) -> dict[str, Any]:
+        with self._lock:
+            slots_out = [
+                {
+                    "index": s["index"],
+                    "active": s["active"],
+                    "channelId": s["channel_id"],
+                    "channelName": s["channel_name"],
+                    "liveTitle": s["live_title"],
+                    "url": s["url"],
+                    "webviewCreated": s["webview_created"],
+                    "createdWebviewCount": s["created_webview_count"],
+                    "ready": s["ready"],
+                    "loadCount": s["load_count"],
+                    "lastNavUrl": s["last_nav_url"],
+                    "autoSetupPending": s["auto_setup_pending"],
+                    "autoSetupCount": s["auto_setup_count"],
+                    "detectedFollow": s["detected_follow"],
+                    "detectedNotification": s["detected_notification"],
+                    "latencyStats": s["latency_stats"],
+                }
+                for s in self._slots
+            ]
+            return {
+                "liveMode": self._live_mode,
+                "layoutMode": self._layout_mode if self._live_mode else "off",
+                "slotCount": self._slot_count,
+                "dragActive": self._drag_active,
+                "fullscreenSlot": self._fullscreen_slot,
+                "slots": slots_out,
+            }

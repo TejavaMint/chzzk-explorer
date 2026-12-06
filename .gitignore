@@ -1,0 +1,29 @@
+# Python / Virtual environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Build & local distribution outputs
+build/
+dist/
+*.exe
+*.manifest
+
+# Temporary & test artifacts
+smoke_*.json
+release_notes*.md
+*.log
+.pytest_cache/
+
+# User runtime data (stored in %APPDATA%\ChzzkExplorer, excluded as safeguard)
+config.json
+webview_data/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

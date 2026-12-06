@@ -1,0 +1,151 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.00)"
+        required: true
+        default: "v1.00"
+
+permissions:
+  contents: write
+
+jobs:
+  build-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11 (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          architecture: "x64"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run offline unit tests
+        shell: pwsh
+        run: |
+          python -m unittest tests.test_filter_engine.FilterEngineTests tests.test_filter_engine.NormalizeAndStorageTests -v
+
+      - name: Build single-file EXE with PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean ChzzkExplorer.spec
+
+      - name: Generate SHA256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Path "dist\ChzzkExplorer.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  ChzzkExplorer.exe" | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ascii
+          Write-Output "SHA256=$hash"
+
+      - name: Upload x64 build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: chzzk-explorer-win-x64
+          path: |
+            dist/ChzzkExplorer.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  verify-arm64-emulation:
+    runs-on: windows-11-arm
+    needs: build-x64
+    continue-on-error: true
+    steps:
+      - name: Download x64 build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: chzzk-explorer-win-x64
+          path: release_assets
+
+      - name: Run smoke test under Windows 11 ARM64 emulation
+        shell: pwsh
+        run: |
+          Write-Output "HOST_ARCH=$env:PROCESSOR_ARCHITECTURE"
+          $exe = (Resolve-Path "release_assets\ChzzkExplorer.exe").Path
+          $outJson = Join-Path (Get-Location) "smoke_arm64.json"
+          $proc = Start-Process -FilePath $exe -ArgumentList "--smoke-test-out", $outJson -PassThru
+          $finished = $proc.WaitForExit(150000)
+          if (-not $finished) {
+            try { Stop-Process -Id $proc.Id -Force } catch {}
+            Write-Output "ARM64_SMOKE_TIMEOUT=true"
+            exit 1
+          }
+          Write-Output "ARM64_EXIT=$($proc.ExitCode)"
+          if (Test-Path $outJson) {
+            $data = Get-Content $outJson -Raw -Encoding utf8 | ConvertFrom-Json
+            Write-Output "STATUS=$($data.status)"
+            Write-Output "READY=$($data.steps.ready)"
+            Write-Output "COOKIES_OK=$($data.steps.cookies_ok)"
+            Write-Output "DATE_FILTER_OK=$($data.steps.date_filter_ok)"
+            Write-Output "CATEGORY_MODAL_OK=$($data.steps.category_modal_ok)"
+            Write-Output "LIVE_MODE_OK=$($data.steps.live_mode_ok)"
+            Write-Output "INFINITE_SCROLL_OK=$($data.steps.infinite_scroll_ok)"
+            if ($proc.ExitCode -ne 0 -or $data.status -ne "ok") {
+              exit 1
+            }
+          } else {
+            Write-Output "smoke_arm64.json was not produced"
+            exit 1
+          }
+
+      - name: Upload ARM64 emulation smoke report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm64-emulation-smoke-report
+          path: smoke_arm64.json
+          if-no-files-found: ignore
+
+  publish-release:
+    runs-on: windows-latest
+    needs: build-x64
+    steps:
+      - name: Download x64 build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: chzzk-explorer-win-x64
+          path: release_assets
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $shaLine = (Get-Content "release_assets\SHA256SUMS.txt" -Raw).Trim()
+          $notes = @(
+            "## 치지직 탐색기 (CHZZK Explorer) $tag",
+            "",
+            "### 실행 방법",
+            "- 아래 **Assets**에서 ``ChzzkExplorer.exe``를 다운로드한 뒤 바로 실행하세요. (별도 설치 필요 없음)",
+            "- 처음 실행 시 Windows SmartScreen(*""Windows의 PC 보호""*)이 뜨면 **``추가 정보`` → ``실행``**을 클릭하세요.",
+            "",
+            "### 파일 무결성 (SHA-256)",
+            "``````text",
+            $shaLine,
+            "``````",
+            "",
+            "> GitHub Actions 클라우드 환경에서 소스 코드로부터 직접 빌드되었으며, 로그인 쿠키·설정은 사용자 PC(``%APPDATA%\ChzzkExplorer``)에만 저장됩니다."
+          ) -join "`n"
+          $notes | Set-Content -Path "release_notes.md" -Encoding utf8
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "release_assets\ChzzkExplorer.exe" "release_assets\SHA256SUMS.txt" --clobber
+            gh release edit $tag --title "CHZZK Explorer $tag" --notes-file "release_notes.md"
+          } else {
+            gh release create $tag "release_assets\ChzzkExplorer.exe" "release_assets\SHA256SUMS.txt" --title "CHZZK Explorer $tag" --notes-file "release_notes.md"
+          }

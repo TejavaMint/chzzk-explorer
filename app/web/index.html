@@ -1,0 +1,876 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>치지직 탐색기 (CHZZK Explorer)</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell" id="appShell">
+    <div class="explorer-pane" id="explorerPane">
+    <!-- Top Header -->
+    <header class="top-header">
+      <div class="header-left">
+        <div class="brand" id="brandHome" title="맨 위로">
+          <span class="brand-badge">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
+              <path d="M13.5 2L5.5 13.5H11.5L9.5 22L18.5 10.5H12.5L13.5 2Z" fill="currentColor"/>
+            </svg>
+          </span>
+          <span class="brand-text">CHZZK <span class="brand-sub">탐색기</span></span>
+        </div>
+      </div>
+
+      <div class="header-center">
+        <div class="search-box">
+          <svg class="search-icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="7"/>
+            <path d="M20 20L16.65 16.65"/>
+          </svg>
+          <input
+            id="searchInput"
+            type="text"
+            placeholder="방송 제목, 스트리머, 카테고리, 태그 검색..."
+            autocomplete="off"
+          />
+          <button id="clearSearchBtn" class="icon-clear hidden" title="검색어 지우기">×</button>
+        </div>
+      </div>
+
+      <div class="header-right">
+        <button id="refreshBtn" class="btn btn-secondary" title="치지직 라이브 목록 새로고침">
+          <svg id="refreshIcon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+            <polyline points="21 3 21 9 15 9"/>
+          </svg>
+          <span>새로고침</span>
+        </button>
+
+        <button id="blockedModalBtn" class="btn btn-secondary">
+          <span>차단 목록</span>
+          <span id="blockedCountBadge" class="pill-count">0</span>
+        </button>
+
+        <div id="authArea" class="auth-area">
+          <button id="loginOpenBtn" class="btn btn-primary">로그인</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Body -->
+    <div class="workspace">
+      <!-- Left Filter Sidebar -->
+      <aside id="filterSidebar" class="sidebar">
+        <div class="sidebar-header">
+          <div class="sidebar-header-left">
+            <button
+              id="toggleSidebarBtn"
+              type="button"
+              class="sidebar-collapse-btn"
+              title="탐색 필터 접기"
+              aria-label="탐색 필터 접기/펼치기"
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="15 18 9 12 15 6"/>
+              </svg>
+            </button>
+            <h2 class="sidebar-title">탐색 필터</h2>
+          </div>
+          <button id="resetAllFiltersBtn" type="button" class="text-btn section-clear-btn" title="모든 탐색 필터 초기화">전체 삭제</button>
+        </div>
+
+        <div class="sidebar-scroll">
+          <!-- Follow Filter (only visible when logged in) -->
+        <section class="filter-section follow-filter-section hidden" id="followFilterSection">
+          <div class="follow-filter-row" id="followFilterGroup">
+            <button type="button" class="category-action-btn" data-follow-filter="following">팔로우만</button>
+            <button type="button" class="category-action-btn" data-follow-filter="not_following">미팔로우만</button>
+          </div>
+        </section>
+
+          <!-- Category Filter -->
+        <section class="filter-section" id="categoryFilterSection">
+          <div class="section-title-row">
+            <h3 id="currentCategoryTitle" class="category-title">
+              현재 카테고리 : <span id="currentCategoryValue" class="category-value">미지정</span>
+            </h3>
+            <button id="clearCategoryBtn" type="button" class="text-btn section-clear-btn hidden" title="카테고리 필터 해제">삭제</button>
+          </div>
+          <div class="category-action-row">
+            <button id="talkCategoryBtn" type="button" class="category-action-btn">talk 방송만 보기</button>
+            <button id="openCategoryModalBtn" type="button" class="category-action-btn category-find-btn">찾기</button>
+          </div>
+        </section>
+
+        <!-- Viewer Count Range -->
+        <section class="filter-section">
+          <div class="section-title-row">
+            <h3>시청자수 범위</h3>
+            <button id="clearViewerRangeBtn" type="button" class="text-btn section-clear-btn hidden">삭제</button>
+          </div>
+          <div class="range-inputs">
+            <input id="minViewersInput" type="text" inputmode="numeric" value="0" aria-label="시청자수 하한" />
+            <span class="range-sep">~</span>
+            <input id="maxViewersInput" type="text" inputmode="numeric" value="무제한" aria-label="시청자수 상한" />
+          </div>
+          <div id="rangeWarning" class="field-warning hidden">
+            하한이 상한보다 클 수 없습니다.
+          </div>
+          <div class="viewer-preset-group">
+            <div class="preset-group-label-row">
+              <span class="preset-group-label">하한</span>
+              <button id="clearMinViewerBtn" type="button" class="text-btn section-clear-btn hidden" title="시청자수 하한 해제">삭제</button>
+            </div>
+            <div class="viewer-preset-grid" id="minViewerPresets">
+              <button type="button" class="preset-btn" data-value="1">1</button>
+              <button type="button" class="preset-btn" data-value="3">3</button>
+              <button type="button" class="preset-btn" data-value="5">5</button>
+              <button type="button" class="preset-btn" data-value="10">10</button>
+              <button type="button" class="preset-btn" data-value="20">20</button>
+              <button type="button" class="preset-btn" data-value="30">30</button>
+              <button type="button" class="preset-btn" data-value="50">50</button>
+              <button type="button" class="preset-btn" data-value="100">100</button>
+              <button type="button" class="preset-btn" data-value="300">300</button>
+              <button type="button" class="preset-btn" data-value="1000">1000</button>
+            </div>
+          </div>
+          <div class="viewer-preset-group">
+            <div class="preset-group-label-row">
+              <span class="preset-group-label">상한</span>
+              <button id="clearMaxViewerBtn" type="button" class="text-btn section-clear-btn hidden" title="시청자수 상한 해제">삭제</button>
+            </div>
+            <div class="viewer-preset-grid" id="maxViewerPresets">
+              <button type="button" class="preset-btn" data-value="1">1</button>
+              <button type="button" class="preset-btn" data-value="3">3</button>
+              <button type="button" class="preset-btn" data-value="5">5</button>
+              <button type="button" class="preset-btn" data-value="10">10</button>
+              <button type="button" class="preset-btn" data-value="20">20</button>
+              <button type="button" class="preset-btn" data-value="30">30</button>
+              <button type="button" class="preset-btn" data-value="50">50</button>
+              <button type="button" class="preset-btn" data-value="100">100</button>
+              <button type="button" class="preset-btn" data-value="300">300</button>
+              <button type="button" class="preset-btn" data-value="1000">1000</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Channel First Broadcast Date Filter -->
+        <section class="filter-section">
+          <div class="section-title-row">
+            <h3>방송 시작 날짜</h3>
+            <button id="clearFirstBroadcastBtn" type="button" class="text-btn section-clear-btn hidden">삭제</button>
+          </div>
+          <div class="range-inputs">
+            <div class="date-input-wrap">
+              <input id="firstBroadcastStartInput" type="text" placeholder="년-월-일" aria-label="방송 시작 날짜 하한" autocomplete="off" />
+              <button id="firstBroadcastStartPickerBtn" type="button" class="date-picker-btn" title="달력에서 선택" aria-label="하한 날짜 선택">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="4" width="18" height="18" rx="2"/>
+                  <line x1="16" y1="2" x2="16" y2="6"/>
+                  <line x1="8" y1="2" x2="8" y2="6"/>
+                  <line x1="3" y1="10" x2="21" y2="10"/>
+                </svg>
+              </button>
+              <input id="firstBroadcastStartPicker" type="date" class="date-picker-native" tabindex="-1" aria-hidden="true" />
+            </div>
+            <span class="range-sep">~</span>
+            <div class="date-input-wrap">
+              <input id="firstBroadcastEndInput" type="text" placeholder="년-월-일" aria-label="방송 시작 날짜 상한" autocomplete="off" />
+              <button id="firstBroadcastEndPickerBtn" type="button" class="date-picker-btn" title="달력에서 선택" aria-label="상한 날짜 선택">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="4" width="18" height="18" rx="2"/>
+                  <line x1="16" y1="2" x2="16" y2="6"/>
+                  <line x1="8" y1="2" x2="8" y2="6"/>
+                  <line x1="3" y1="10" x2="21" y2="10"/>
+                </svg>
+              </button>
+              <input id="firstBroadcastEndPicker" type="date" class="date-picker-native" tabindex="-1" aria-hidden="true" />
+            </div>
+          </div>
+          <div id="dateRangeWarning" class="field-warning hidden">
+            시작일이 종료일보다 늦을 수 없습니다.
+          </div>
+          <div class="viewer-preset-group">
+            <div class="preset-group-label-row">
+              <span class="preset-group-label">하한</span>
+              <button id="clearFirstBroadcastMinBtn" type="button" class="text-btn section-clear-btn hidden" title="방송 시작 날짜 하한 해제">삭제</button>
+            </div>
+            <div class="viewer-preset-grid" id="minDatePresets">
+              <button type="button" class="preset-btn" data-preset="today">오늘</button>
+              <button type="button" class="preset-btn" data-preset="3days">3일</button>
+              <button type="button" class="preset-btn" data-preset="week">1주</button>
+              <button type="button" class="preset-btn" data-preset="2weeks">2주</button>
+              <button type="button" class="preset-btn" data-preset="month">1개월</button>
+              <button type="button" class="preset-btn" data-preset="2months">2개월</button>
+              <button type="button" class="preset-btn" data-preset="3months">3개월</button>
+              <button type="button" class="preset-btn" data-preset="6months">6개월</button>
+              <button type="button" class="preset-btn" data-preset="year">1년</button>
+              <button type="button" class="preset-btn" data-preset="2years">2년</button>
+            </div>
+          </div>
+          <div class="viewer-preset-group">
+            <div class="preset-group-label-row">
+              <span class="preset-group-label">상한</span>
+              <button id="clearFirstBroadcastMaxBtn" type="button" class="text-btn section-clear-btn hidden" title="방송 시작 날짜 상한 해제">삭제</button>
+            </div>
+            <div class="viewer-preset-grid" id="maxDatePresets">
+              <button type="button" class="preset-btn" data-preset="today">오늘</button>
+              <button type="button" class="preset-btn" data-preset="3days">3일</button>
+              <button type="button" class="preset-btn" data-preset="week">1주</button>
+              <button type="button" class="preset-btn" data-preset="2weeks">2주</button>
+              <button type="button" class="preset-btn" data-preset="month">1개월</button>
+              <button type="button" class="preset-btn" data-preset="2months">2개월</button>
+              <button type="button" class="preset-btn" data-preset="3months">3개월</button>
+              <button type="button" class="preset-btn" data-preset="6months">6개월</button>
+              <button type="button" class="preset-btn" data-preset="year">1년</button>
+              <button type="button" class="preset-btn" data-preset="2years">2년</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Stream Uptime Filter -->
+        <section class="filter-section">
+          <div class="section-title-row">
+            <h3>방송 시간</h3>
+            <button id="clearUptimeBtn" type="button" class="text-btn section-clear-btn hidden">삭제</button>
+          </div>
+          <div class="range-inputs">
+            <input id="minUptimeInput" type="text" value="0분" aria-label="방송 시간 하한" />
+            <span class="range-sep">~</span>
+            <input id="maxUptimeInput" type="text" value="무제한" aria-label="방송 시간 상한" />
+          </div>
+          <div id="uptimeRangeWarning" class="field-warning hidden">
+            최소 시간이 최대 시간보다 클 수 없습니다.
+          </div>
+          <div class="viewer-preset-group">
+            <div class="preset-group-label-row">
+              <span class="preset-group-label">하한</span>
+              <button id="clearMinUptimeBtn" type="button" class="text-btn section-clear-btn hidden" title="방송 시간 하한 해제">삭제</button>
+            </div>
+            <div class="viewer-preset-grid" id="minUptimePresets">
+              <button type="button" class="preset-btn" data-minutes="5">5분</button>
+              <button type="button" class="preset-btn" data-minutes="10">10분</button>
+              <button type="button" class="preset-btn" data-minutes="30">30분</button>
+              <button type="button" class="preset-btn" data-minutes="60">1시간</button>
+              <button type="button" class="preset-btn" data-minutes="120">2시간</button>
+              <button type="button" class="preset-btn" data-minutes="180">3시간</button>
+              <button type="button" class="preset-btn" data-minutes="360">6시간</button>
+              <button type="button" class="preset-btn" data-minutes="720">12시간</button>
+              <button type="button" class="preset-btn" data-minutes="1440">1일</button>
+              <button type="button" class="preset-btn" data-minutes="2880">2일</button>
+            </div>
+          </div>
+          <div class="viewer-preset-group">
+            <div class="preset-group-label-row">
+              <span class="preset-group-label">상한</span>
+              <button id="clearMaxUptimeBtn" type="button" class="text-btn section-clear-btn hidden" title="방송 시간 상한 해제">삭제</button>
+            </div>
+            <div class="viewer-preset-grid" id="maxUptimePresets">
+              <button type="button" class="preset-btn" data-minutes="5">5분</button>
+              <button type="button" class="preset-btn" data-minutes="10">10분</button>
+              <button type="button" class="preset-btn" data-minutes="30">30분</button>
+              <button type="button" class="preset-btn" data-minutes="60">1시간</button>
+              <button type="button" class="preset-btn" data-minutes="120">2시간</button>
+              <button type="button" class="preset-btn" data-minutes="180">3시간</button>
+              <button type="button" class="preset-btn" data-minutes="360">6시간</button>
+              <button type="button" class="preset-btn" data-minutes="720">12시간</button>
+              <button type="button" class="preset-btn" data-minutes="1440">1일</button>
+              <button type="button" class="preset-btn" data-minutes="2880">2일</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Include Tags -->
+        <section class="filter-section">
+          <div class="section-title-row">
+            <h3>포함 태그셋</h3>
+            <button id="clearIncludeTagsBtn" type="button" class="text-btn section-clear-btn hidden" title="포함 태그 적용 해제">삭제</button>
+          </div>
+          <div class="tagset-row" id="includeTagSets">
+            <label class="check-tile">
+              <input type="checkbox" data-tagset="virtual" />
+              <span>버츄얼</span>
+            </label>
+            <label class="check-tile">
+              <input type="checkbox" data-tagset="cam" />
+              <span>캠방</span>
+            </label>
+            <label class="check-tile">
+              <input type="checkbox" data-tagset="male" />
+              <span>남자</span>
+            </label>
+            <label class="check-tile">
+              <input type="checkbox" data-tagset="female" />
+              <span>여자</span>
+            </label>
+            <label class="check-tile">
+              <input type="checkbox" data-tagset="custom" />
+              <span>커스텀</span>
+            </label>
+          </div>
+          <div class="tag-toggle-row">
+            <button id="toggleIncludeTagsBtn" type="button" class="tag-toggle-btn">
+              <span class="tag-toggle-label">▼ 커스텀 태그 설정</span>
+              <span id="includeTagCount" class="tag-count-badge"></span>
+            </button>
+            <button id="clearIncludeCustomTagsBtn" type="button" class="text-btn section-clear-btn hidden" title="포함 커스텀 태그 일괄 삭제">삭제</button>
+          </div>
+          <div id="includeTagsDrawer" class="tag-drawer hidden">
+            <p class="hint-text">방송 태그 좌클릭 : 포함 커스텀 태그 추가</p>
+            <div class="tag-input-wrap">
+              <input id="includeTagInput" type="text" placeholder="포함 커스텀 태그 입력 후 Enter" />
+              <button id="addIncludeTagBtn" type="button" class="btn-add-tag">+</button>
+            </div>
+            <div id="includeTagChips" class="chip-list"></div>
+          </div>
+        </section>
+
+        <!-- Exclude Tags -->
+        <section class="filter-section">
+          <div class="section-title-row">
+            <h3>제외 태그셋</h3>
+            <button id="clearExcludeTagsBtn" type="button" class="text-btn section-clear-btn hidden" title="제외 태그 적용 해제">삭제</button>
+          </div>
+          <div class="tagset-row" id="excludeTagSets">
+            <label class="check-tile">
+              <input type="checkbox" data-tagset="virtual" />
+              <span>버츄얼</span>
+            </label>
+            <label class="check-tile">
+              <input type="checkbox" data-tagset="cam" />
+              <span>캠방</span>
+            </label>
+            <label class="check-tile">
+              <input type="checkbox" data-tagset="male" />
+              <span>남자</span>
+            </label>
+            <label class="check-tile">
+              <input type="checkbox" data-tagset="female" />
+              <span>여자</span>
+            </label>
+            <label class="check-tile">
+              <input type="checkbox" data-tagset="custom" />
+              <span>커스텀</span>
+            </label>
+          </div>
+          <div class="tag-toggle-row">
+            <button id="toggleExcludeTagsBtn" type="button" class="tag-toggle-btn">
+              <span class="tag-toggle-label">▼ 커스텀 태그 설정</span>
+              <span id="excludeTagCount" class="tag-count-badge"></span>
+            </button>
+            <button id="clearExcludeCustomTagsBtn" type="button" class="text-btn section-clear-btn hidden" title="제외 커스텀 태그 일괄 삭제">삭제</button>
+          </div>
+          <div id="excludeTagsDrawer" class="tag-drawer hidden">
+            <p class="hint-text">방송 태그 우클릭 : 제외 커스텀 태그 추가</p>
+            <div class="tag-input-wrap">
+              <input id="excludeTagInput" type="text" placeholder="제외 커스텀 태그 입력 후 Enter" />
+              <button id="addExcludeTagBtn" type="button" class="btn-add-tag">+</button>
+            </div>
+            <div id="excludeTagChips" class="chip-list"></div>
+          </div>
+        </section>
+
+        </div>
+
+        <div class="sidebar-footer">
+          <button id="settingsModalBtn" type="button" class="sidebar-settings-btn" title="설정" aria-label="설정">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"/>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+            </svg>
+            <span class="sidebar-settings-label">설정</span>
+          </button>
+          <button id="liveModeToggleBtn" type="button" class="sidebar-live-mode-btn" title="라이브 모드 (우클릭: 화면 개수 변경)" aria-label="라이브 모드" aria-pressed="false">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="4" width="20" height="15" rx="2"/>
+              <line x1="12" y1="4" x2="12" y2="19"/>
+              <line x1="12" y1="11.5" x2="22" y2="11.5"/>
+            </svg>
+            <span class="sidebar-live-mode-label">라이브 모드</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Stream Grid Main Column -->
+      <div class="main-column">
+        <main class="main-content" id="mainScrollArea">
+          <!-- Sort Tabs & Summary -->
+          <div class="toolbar">
+            <div class="sort-tabs" id="sortTabs">
+              <button type="button" class="sort-tab active" data-sort="popular">시청자순</button>
+              <button type="button" class="sort-tab" data-sort="viewers_asc">시청자역순</button>
+              <button type="button" class="sort-tab" data-sort="latest">최신순</button>
+              <button type="button" class="sort-tab" data-sort="oldest">오래된순</button>
+              <button type="button" class="sort-tab" data-sort="random">랜덤</button>
+            </div>
+
+            <div class="toolbar-right">
+              <button id="reshuffleBtn" type="button" class="btn btn-accent-outline hidden">
+                다시 섞기
+              </button>
+              <span id="resultSummary" class="result-summary">불러오는 중...</span>
+            </div>
+          </div>
+
+          <!-- Adult Notice Banner when logged out -->
+          <div id="adultNoticeBanner" class="notice-banner hidden">
+            <span>
+              <strong>19금 연령 제한 방송 안내:</strong>
+              비로그인 상태에서는 19금 방송의 썸네일이 가려지며, 로그인 후 전체 정보 및 라이브 입장이 가능합니다.
+            </span>
+            <button id="noticeLoginBtn" type="button" class="btn-inline-link">네이버 로그인</button>
+          </div>
+
+          <!-- Error Banner -->
+          <div id="errorBanner" class="error-banner hidden"></div>
+
+          <!-- Stream Cards Grid -->
+          <div id="streamGrid" class="stream-grid"></div>
+
+          <!-- Loading State (shown while fetching initial/new slice) -->
+          <div id="loadingState" class="loading-state hidden">
+            <div class="loading-spinner"></div>
+            <h3 id="loadingTitle">조건에 맞는 방송을 불러오는 중...</h3>
+            <p id="loadingDesc">치지직 라이브 목록을 가져오고 있습니다. 잠시만 기다려주세요.</p>
+          </div>
+
+          <!-- Empty State -->
+          <div id="emptyState" class="empty-state hidden">
+            <div class="empty-icon">📺</div>
+            <h3 id="emptyTitle">조건에 맞는 방송이 없습니다</h3>
+            <p id="emptyDesc">필터 조건을 완화하거나 상단 새로고침을 눌러 최신 목록을 받아보세요.</p>
+            <button id="emptyResetBtn" type="button" class="btn btn-secondary">필터 초기화</button>
+          </div>
+
+          <!-- Infinite Scroll Sentinel & Page Status -->
+          <div id="scrollSentinel" class="scroll-sentinel hidden" aria-live="polite">
+            <span id="scrollSentinelSpinner" class="scroll-load-spinner hidden" aria-hidden="true"></span>
+            <span id="scrollSentinelText" class="scroll-sentinel-text"></span>
+            <button id="scrollLoadMoreBtn" type="button" class="scroll-load-btn hidden">더 보기</button>
+          </div>
+        </main>
+
+        <!-- Bottom Fetch Progress Bar -->
+        <div id="progressBanner" class="progress-banner hidden">
+          <div class="progress-info">
+            <span class="spinner-dot"></span>
+            <span id="progressText">치지직 라이브 목록을 가져오는 중...</span>
+          </div>
+          <div class="progress-track">
+            <div id="progressBarFill" class="progress-fill"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    </div>
+
+    <!-- Live Mode Split Stage -->
+    <section id="liveStage" class="live-stage hidden" data-slot-count="2" aria-label="라이브 모드 화면">
+      <div id="liveSlot0" class="live-slot" data-slot="0">
+        <div class="live-slot-header">
+          <div class="live-slot-meta">
+            <span class="live-slot-pill">라이브 1</span>
+            <span id="liveSlotTitle0" class="live-slot-title">비어 있음</span>
+          </div>
+          <div class="live-slot-actions">
+            <span id="liveSlotLatency0" class="live-slot-latency hidden" title="실시간 지연시간">--</span>
+            <button id="liveSlotCatchup0" type="button" class="live-slot-btn live-slot-catchup hidden" title="실시간으로 따라잡기">따라잡기</button>
+            <button id="liveSlotFollow0" type="button" class="live-slot-btn live-slot-follow hidden" title="채널 팔로우">팔로우</button>
+            <button id="liveSlotNotify0" type="button" class="live-slot-btn live-slot-notify hidden" title="방송 알림 설정" aria-label="방송 알림 설정" aria-pressed="false"></button>
+            <button id="liveSlotReload0" type="button" class="live-slot-btn hidden" title="방송 새로고침">새로고침</button>
+            <button id="liveSlotOpen0" type="button" class="live-slot-btn hidden" title="외부 브라우저로 열기">외부 열기</button>
+            <button id="liveSlotClose0" type="button" class="live-slot-btn live-slot-close hidden" title="이 창 닫기">닫기</button>
+          </div>
+        </div>
+        <div id="liveSlotBody0" class="live-slot-body">
+          <div class="live-slot-placeholder">
+            <div class="live-slot-placeholder-icon" aria-hidden="true">📺</div>
+            <div id="liveSlotPromptTitle0" class="live-slot-prompt-title">여기에 방송을 끌어다 놓으세요</div>
+            <div id="liveSlotPromptSub0" class="live-slot-prompt-sub">왼쪽 방송 카드를 누른 채로 이 창에 놓으면 라이브가 재생됩니다</div>
+          </div>
+        </div>
+      </div>
+
+      <div id="liveSlot1" class="live-slot" data-slot="1">
+        <div class="live-slot-header">
+          <div class="live-slot-meta">
+            <span class="live-slot-pill">라이브 2</span>
+            <span id="liveSlotTitle1" class="live-slot-title">비어 있음</span>
+          </div>
+          <div class="live-slot-actions">
+            <span id="liveSlotLatency1" class="live-slot-latency hidden" title="실시간 지연시간">--</span>
+            <button id="liveSlotCatchup1" type="button" class="live-slot-btn live-slot-catchup hidden" title="실시간으로 따라잡기">따라잡기</button>
+            <button id="liveSlotFollow1" type="button" class="live-slot-btn live-slot-follow hidden" title="채널 팔로우">팔로우</button>
+            <button id="liveSlotNotify1" type="button" class="live-slot-btn live-slot-notify hidden" title="방송 알림 설정" aria-label="방송 알림 설정" aria-pressed="false"></button>
+            <button id="liveSlotReload1" type="button" class="live-slot-btn hidden" title="방송 새로고침">새로고침</button>
+            <button id="liveSlotOpen1" type="button" class="live-slot-btn hidden" title="외부 브라우저로 열기">외부 열기</button>
+            <button id="liveSlotClose1" type="button" class="live-slot-btn live-slot-close hidden" title="이 창 닫기">닫기</button>
+          </div>
+        </div>
+        <div id="liveSlotBody1" class="live-slot-body">
+          <div class="live-slot-placeholder">
+            <div class="live-slot-placeholder-icon" aria-hidden="true">📺</div>
+            <div id="liveSlotPromptTitle1" class="live-slot-prompt-title">여기에 방송을 끌어다 놓으세요</div>
+            <div id="liveSlotPromptSub1" class="live-slot-prompt-sub">왼쪽 방송 카드를 누른 채로 이 창에 놓으면 라이브가 재생됩니다</div>
+          </div>
+        </div>
+      </div>
+
+      <div id="liveSlot2" class="live-slot hidden" data-slot="2">
+        <div class="live-slot-header">
+          <div class="live-slot-meta">
+            <span class="live-slot-pill">라이브 3</span>
+            <span id="liveSlotTitle2" class="live-slot-title">비어 있음</span>
+          </div>
+          <div class="live-slot-actions">
+            <span id="liveSlotLatency2" class="live-slot-latency hidden" title="실시간 지연시간">--</span>
+            <button id="liveSlotCatchup2" type="button" class="live-slot-btn live-slot-catchup hidden" title="실시간으로 따라잡기">따라잡기</button>
+            <button id="liveSlotFollow2" type="button" class="live-slot-btn live-slot-follow hidden" title="채널 팔로우">팔로우</button>
+            <button id="liveSlotNotify2" type="button" class="live-slot-btn live-slot-notify hidden" title="방송 알림 설정" aria-label="방송 알림 설정" aria-pressed="false"></button>
+            <button id="liveSlotReload2" type="button" class="live-slot-btn hidden" title="방송 새로고침">새로고침</button>
+            <button id="liveSlotOpen2" type="button" class="live-slot-btn hidden" title="외부 브라우저로 열기">외부 열기</button>
+            <button id="liveSlotClose2" type="button" class="live-slot-btn live-slot-close hidden" title="이 창 닫기">닫기</button>
+          </div>
+        </div>
+        <div id="liveSlotBody2" class="live-slot-body">
+          <div class="live-slot-placeholder">
+            <div class="live-slot-placeholder-icon" aria-hidden="true">📺</div>
+            <div id="liveSlotPromptTitle2" class="live-slot-prompt-title">여기에 방송을 끌어다 놓으세요</div>
+            <div id="liveSlotPromptSub2" class="live-slot-prompt-sub">왼쪽 방송 카드를 누른 채로 이 창에 놓으면 라이브가 재생됩니다</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Blocked Channels Modal -->
+  <div id="blockedModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h3>프로그램 내 차단 목록</h3>
+          <p class="modal-sub">치지직 계정과 무관하게 이 탐색기에서만 숨겨지는 채널 목록입니다.</p>
+        </div>
+        <button id="closeBlockedModalBtn" class="modal-close" title="닫기">×</button>
+      </div>
+      <div class="modal-toolbar">
+        <input id="blockedSearchInput" type="text" placeholder="차단한 채널 이름 검색..." />
+        <button id="clearAllBlockedBtn" class="btn btn-danger-outline">전체 해제</button>
+      </div>
+      <div id="blockedListContainer" class="modal-body blocked-list"></div>
+    </div>
+  </div>
+
+  <!-- Login Modal -->
+  <div id="loginModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-header">
+        <div>
+          <h3>네이버 계정 로그인</h3>
+          <p class="modal-sub">19금(성인) 방송 썸네일 및 성인 인증 계정의 탐색을 위해 사용됩니다.</p>
+        </div>
+        <button id="closeLoginModalBtn" class="modal-close" title="닫기">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="login-box">
+          <p class="login-desc">
+            버튼을 누르면 공식 네이버 로그인 창이 열립니다. 로그인을 완료하면 창이 자동으로 닫히며 세션 쿠키가 Windows 사용자 암호화(DPAPI)로 안전하게 저장됩니다.
+          </p>
+          <button id="startNaverLoginBtn" class="btn btn-naver full-width">
+            네이버 로그인 창 열기
+          </button>
+          <div id="loginStatusBox" class="login-status hidden"></div>
+        </div>
+
+        <details class="manual-cookie-details">
+          <summary>고급: 쿠키 직접 입력 (NID_AUT / NID_SES)</summary>
+          <div class="manual-cookie-form">
+            <label>
+              <span>NID_AUT</span>
+              <input id="manualNidAut" type="password" placeholder="NID_AUT 쿠키 값 붙여넣기" autocomplete="off" />
+            </label>
+            <label>
+              <span>NID_SES</span>
+              <input id="manualNidSes" type="password" placeholder="NID_SES 쿠키 값 붙여넣기" autocomplete="off" />
+            </label>
+            <button id="submitManualCookieBtn" type="button" class="btn btn-secondary full-width">쿠키로 로그인</button>
+          </div>
+        </details>
+      </div>
+    </div>
+  </div>
+
+  <!-- Alert / Validation Popup Modal -->
+  <div id="alertModal" class="modal-backdrop hidden" role="alertdialog" aria-modal="true">
+    <div class="modal-card modal-card-xs">
+      <div class="modal-header">
+        <div>
+          <h3 id="alertModalTitle">설정 불가</h3>
+        </div>
+        <button id="closeAlertModalBtn" class="modal-close" title="닫기">×</button>
+      </div>
+      <div class="modal-body">
+        <p id="alertModalMessage" class="alert-message"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="alertModalConfirmBtn" type="button" class="btn btn-primary">확인</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Confirm Popup Modal -->
+  <div id="confirmModal" class="modal-backdrop hidden" role="alertdialog" aria-modal="true">
+    <div class="modal-card modal-card-xs">
+      <div class="modal-header">
+        <div>
+          <h3 id="confirmModalTitle">설정 초기화</h3>
+        </div>
+        <button id="closeConfirmModalBtn" class="modal-close" title="닫기">×</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirmModalMessage" class="alert-message"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="confirmCancelBtn" type="button" class="btn btn-secondary">취소</button>
+        <button id="confirmOkBtn" type="button" class="btn btn-danger-solid">초기화</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Category Finder Modal -->
+  <div id="categoryModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-card-category">
+      <div class="modal-header">
+        <div>
+          <h3>카테고리 찾기</h3>
+        </div>
+        <button id="closeCategoryModalBtn" class="modal-close" title="닫기">×</button>
+      </div>
+      <div class="modal-toolbar category-modal-toolbar">
+        <input id="categorySearchInput" type="text" placeholder="카테고리 이름 검색..." autocomplete="off" />
+        <div class="segmented" id="categorySortGroup" title="카테고리 정렬 방식">
+          <button type="button" class="seg-btn active" data-sort="live_count">방송 많은 순</button>
+          <button type="button" class="seg-btn" data-sort="viewers">시청자 많은 순</button>
+        </div>
+        <button id="refreshCategoriesBtn" type="button" class="btn btn-secondary btn-compact">새로고침</button>
+      </div>
+      <div id="categoryListContainer" class="modal-body category-list"></div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-card-settings">
+      <div class="modal-header">
+        <div>
+          <h3>설정</h3>
+        </div>
+        <button id="closeSettingsModalBtn" class="modal-close" title="닫기">×</button>
+      </div>
+      <div class="modal-body setting-sections">
+        <div class="setting-group">
+          <div class="setting-item-title">화면 테마</div>
+          <div class="segmented full-width" id="themeModeGroup">
+            <button type="button" class="seg-btn active" data-value="dark">다크 모드</button>
+            <button type="button" class="seg-btn" data-value="light">라이트 모드</button>
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <div class="setting-item-title">강조색</div>
+          <div class="accent-color-grid" id="accentColorGroup">
+            <button type="button" class="accent-color-btn active" data-accent="green">
+              <span class="accent-swatch" data-swatch="green"></span>
+              <span>그린</span>
+            </button>
+            <button type="button" class="accent-color-btn" data-accent="blue">
+              <span class="accent-swatch" data-swatch="blue"></span>
+              <span>블루</span>
+            </button>
+            <button type="button" class="accent-color-btn" data-accent="violet">
+              <span class="accent-swatch" data-swatch="violet"></span>
+              <span>퍼플</span>
+            </button>
+            <button type="button" class="accent-color-btn" data-accent="amber">
+              <span class="accent-swatch" data-swatch="amber"></span>
+              <span>앰버</span>
+            </button>
+            <button type="button" class="accent-color-btn" data-accent="rose">
+              <span class="accent-swatch" data-swatch="rose"></span>
+              <span>로즈</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="setting-group" id="settingsAutoRefreshGroup">
+          <div class="setting-title-row">
+            <div class="setting-item-title">자동 새로고침</div>
+            <div class="segmented" id="autoRefreshToggleGroup" title="자동 새로고침 켜기/끄기">
+              <button type="button" class="seg-btn active" data-value="off">OFF</button>
+              <button type="button" class="seg-btn" data-value="on">ON</button>
+            </div>
+          </div>
+          <div id="autoRefreshOnArea" class="auto-refresh-on-area hidden">
+            <div class="auto-refresh-wrap" id="autoRefreshConfigWrap">
+              <div class="refresh-input-row">
+                <input id="autoRefreshValueInput" type="number" min="1" max="86400" placeholder="숫자 입력" />
+                <div class="segmented" id="autoRefreshUnitGroup" title="단위 선택">
+                  <button type="button" class="seg-btn" data-unit="sec">초</button>
+                  <button type="button" class="seg-btn active" data-unit="min">분</button>
+                </div>
+              </div>
+              <div class="preset-row" id="autoRefreshPresets">
+                <button type="button" class="preset-btn" data-seconds="15">15초</button>
+                <button type="button" class="preset-btn" data-seconds="30">30초</button>
+                <button type="button" class="preset-btn" data-seconds="60">1분</button>
+                <button type="button" class="preset-btn" data-seconds="300">5분</button>
+                <button type="button" class="preset-btn" data-seconds="600">10분</button>
+              </div>
+              <label class="detail-check-row" for="autoRefreshSkipRandomCheckbox">
+                <input type="checkbox" id="autoRefreshSkipRandomCheckbox" checked />
+                <span>랜덤 정렬시 자동 새로고침 비활성화</span>
+              </label>
+              <label class="detail-check-row" for="autoRefreshPauseOnScrollCheckbox">
+                <input type="checkbox" id="autoRefreshPauseOnScrollCheckbox" checked />
+                <span>스크롤 내릴시 자동 새로고침 보류</span>
+              </label>
+              <div id="autoRefreshCountdown" class="hint-text"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <div class="setting-item-title">방송 링크 열기 방식</div>
+          <div class="segmented full-width" id="linkOpenModeGroup">
+            <button type="button" class="seg-btn active" data-value="existing">기본 (새 탭)</button>
+            <button type="button" class="seg-btn" data-value="new_window">새 창</button>
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <div class="setting-item-title">라이브 모드 배치</div>
+          <div class="segmented full-width" id="liveLayoutModeGroup">
+            <button type="button" class="seg-btn active" data-value="auto">자동</button>
+            <button type="button" class="seg-btn" data-value="horizontal">좌우 고정</button>
+            <button type="button" class="seg-btn" data-value="vertical">상하 고정</button>
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <div class="setting-item-title">라이브 화면 개수</div>
+          <div class="segmented full-width" id="liveSlotCountGroup">
+            <button type="button" class="seg-btn" data-value="1">1개</button>
+            <button type="button" class="seg-btn active" data-value="2">2개</button>
+            <button type="button" class="seg-btn" data-value="3">3개</button>
+          </div>
+        </div>
+
+        <div class="setting-group" id="settingsLatencyGroup">
+          <div class="setting-item-title">지연 보정</div>
+          <div class="setting-sub-row">
+            <span class="setting-sub-label">보정 방법</span>
+            <div class="segmented full-width" id="latencyCorrectionModeGroup">
+              <button type="button" class="seg-btn active" data-value="instant">즉시 보정</button>
+              <button type="button" class="seg-btn" data-value="smooth">부드럽게 보정</button>
+            </div>
+          </div>
+          <div id="latencySmoothSpeedRow" class="setting-slider-row hidden">
+            <div class="setting-slider-head">
+              <span>보정 배속</span>
+              <span id="latencySmoothSpeedValue" class="setting-slider-value">1.1x</span>
+            </div>
+            <input
+              id="latencySmoothSpeedInput"
+              type="range"
+              class="setting-range-slider"
+              min="1.05"
+              max="1.5"
+              step="0.05"
+              value="1.1"
+              aria-label="부드러운 보정 배속"
+            />
+            <div class="setting-slider-scale">
+              <span>1.05x</span>
+              <span>1.5x</span>
+            </div>
+          </div>
+          <div class="setting-toggle-row">
+            <span class="setting-toggle-label">자동 지연 보정</span>
+            <label class="toggle-switch" for="autoLatencyToggle">
+              <input type="checkbox" id="autoLatencyToggle" aria-label="자동 지연 보정" />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+          <div id="autoLatencyThresholdRow" class="setting-slider-row hidden">
+            <div class="setting-slider-head">
+              <span>자동 보정 기준</span>
+              <span id="autoLatencyThresholdValue" class="setting-slider-value">10초</span>
+            </div>
+            <input
+              id="autoLatencyThresholdInput"
+              type="range"
+              class="setting-range-slider"
+              min="5"
+              max="20"
+              step="1"
+              value="10"
+              aria-label="자동 지연 보정 기준 시간"
+            />
+            <div class="setting-slider-scale">
+              <span>5초</span>
+              <span>20초</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-group" id="settingsFollowGroup">
+          <div class="setting-item-title">팔로우 설정</div>
+          <div class="setting-toggle-row">
+            <span class="setting-toggle-label">팔로우 시 자동 알림 해제</span>
+            <label class="toggle-switch" for="autoDisableNotifyToggle">
+              <input type="checkbox" id="autoDisableNotifyToggle" aria-label="팔로우 시 자동 알림 해제" />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <div class="setting-item-title">버전 및 업데이트</div>
+          <div class="version-row">
+            <div class="version-info">
+              <span class="version-label">현재 버전</span>
+              <span id="appVersionBadge" class="version-badge">v1.00</span>
+            </div>
+            <button id="checkUpdateBtn" type="button" class="btn btn-secondary btn-compact">업데이트 확인</button>
+          </div>
+          <div id="updateCheckStatus" class="hint-text hidden"></div>
+          <label class="detail-check-row" for="autoCheckUpdateCheckbox">
+            <input type="checkbox" id="autoCheckUpdateCheckbox" />
+            <span>실행 시 자동 업데이트 확인</span>
+          </label>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Live Drag Ghost Preview -->
+  <div id="liveDragGhost" class="live-drag-ghost hidden" aria-hidden="true"></div>
+
+  <!-- Tagset Hover Popover -->
+  <div id="tagsetPopover" class="tagset-popover hidden" role="tooltip"></div>
+
+  <!-- Live Slot Count Right-Click Menu -->
+  <div id="liveSlotContextMenu" class="live-slot-context-menu hidden" role="menu" aria-label="라이브 화면 개수 선택">
+    <div class="context-menu-title">라이브 화면 개수</div>
+    <button type="button" class="context-menu-item" data-slot-count="1" role="menuitemradio">1개</button>
+    <button type="button" class="context-menu-item" data-slot-count="2" role="menuitemradio">2개</button>
+    <button type="button" class="context-menu-item" data-slot-count="3" role="menuitemradio">3개</button>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,6111 @@
+(() => {
+  "use strict";
+
+  const PAGE_CHUNK_SIZE = 60;
+  const BOTTOM_SCROLL_THRESHOLD_PX = 80;
+  const LOAD_MORE_DELAY_MS = 60;
+  const MAX_LIVE_SLOTS = 3;
+  const LIVE_AUTO_ASPECT_RATIO = 1.2;
+
+  const state = {
+    filters: {
+      min_viewers: null,
+      max_viewers: null,
+      include_tags: [],
+      exclude_tags: [],
+      include_tag_sets: [],
+      exclude_tag_sets: [],
+      include_mode: "or",
+      talk_only: false,
+      category_type: "",
+      category_id: "",
+      category_value: "",
+      follow_filter: "all",
+      sort_by: "popular",
+      first_broadcast_preset: "",
+      first_broadcast_min_preset: "",
+      first_broadcast_max_preset: "",
+      first_broadcast_detail: false,
+      first_broadcast_start: "",
+      first_broadcast_end: "",
+      first_broadcast_end_tracks_today: false,
+      uptime_preset: "",
+      uptime_min_minutes: null,
+      uptime_max_minutes: null,
+      auto_refresh_enabled: false,
+      auto_refresh_seconds: 60,
+      auto_refresh_skip_random: true,
+      auto_refresh_pause_on_scroll: true,
+    },
+    autoRefreshUnit: "min",
+    pendingAutoRefresh: false,
+    liveMode: "off",
+    liveSlots: [null, null, null],
+    liveFollowSeq: [0, 0, 0],
+    liveLayoutRaf: null,
+    liveAutoResizeTimer: null,
+    liveDrag: null,
+    suppressNextCardClick: false,
+    liveTogglePromise: null,
+    liveResizeObserver: null,
+    categories: [],
+    categorySort: "live_count",
+    categoriesLoading: false,
+    settings: {
+      link_open_mode: "existing",
+      sidebar_collapsed: false,
+      theme: "dark",
+      accent_color: "green",
+      auto_check_update: false,
+      live_layout_mode: "auto",
+      live_slot_count: 2,
+      latency_correction_mode: "instant",
+      latency_smooth_speed: 1.1,
+      auto_latency_enabled: false,
+      auto_latency_threshold: 10,
+      auto_disable_follow_notification: false,
+    },
+    appVersion: "v1.00",
+    updateInfo: null,
+    settingsSeq: 0,
+    settingsSaveChain: Promise.resolve(),
+    confirmCallback: null,
+    includeTagsExpanded: false,
+    excludeTagsExpanded: false,
+    tagSetsMeta: {},
+    tagsetHoverTimer: null,
+    tagsetHideTimer: null,
+    searchQuery: "",
+    blockedChannels: {},
+    followedChannelIds: new Set(),
+    followPendingChannels: new Set(),
+    user: { loggedIn: false, nickname: "", profileImageUrl: "" },
+    baseFilteredItems: [],
+    allFilteredItems: [],
+    localRandomSeed: 1,
+    renderedCount: 0,
+    totalCached: 0,
+    lastUpdatedAt: "",
+    lastFetchRevision: -1,
+    lastPartialRevision: -1,
+    queryLivesRpcCount: 0,
+    isFetching: false,
+    smokeMode: false,
+    lastKnownYmd: "",
+    nextAutoRefreshAt: 0,
+    autoRefreshTimer: null,
+    dateWatcherTimer: null,
+    pollTimer: null,
+    loginPollTimer: null,
+    debounceTimer: null,
+    searchDebounceTimer: null,
+    dateDebounceTimer: null,
+    uptimeDebounceTimer: null,
+    observer: null,
+    isLoadingMore: false,
+    loadMoreTimer: null,
+    renderGeneration: 0,
+    scrollResizeRaf: null,
+    querySeq: 0,
+    lastQueryPromise: null,
+  };
+
+  const UPTIME_PRESET_MAX = {
+    "5m": 5,
+    "10m": 10,
+    "30m": 30,
+    "60m": 60,
+    "120m": 120,
+    "180m": 180,
+    "360m": 360,
+    "720m": 720,
+    "1440m": 1440,
+    "2880m": 2880,
+  };
+
+  const UPTIME_MINUTES_TO_PRESET = Object.fromEntries(
+    Object.entries(UPTIME_PRESET_MAX).map(([k, v]) => [v, k])
+  );
+
+  // DOM helpers
+  const $ = (id) => document.getElementById(id);
+
+  function apiCall(method, ...args) {
+    if (!window.pywebview || !window.pywebview.api || typeof window.pywebview.api[method] !== "function") {
+      return Promise.reject(new Error(`Bridge method unavailable: ${method}`));
+    }
+    return window.pywebview.api[method](...args);
+  }
+
+  function formatNumber(n) {
+    return Number(n || 0).toLocaleString("ko-KR");
+  }
+
+  function parseOpenTimestampMs(openDateStr) {
+    if (!openDateStr) return 0;
+    const raw = String(openDateStr).trim();
+    if (!raw) return 0;
+    let normalized = raw.replace(" ", "T");
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(normalized)) {
+      normalized += "+09:00";
+    }
+    const parsed = new Date(normalized);
+    const ms = parsed.getTime();
+    return Number.isNaN(ms) ? 0 : ms;
+  }
+
+  function formatUptime(openDateStr) {
+    const startMs = parseOpenTimestampMs(openDateStr);
+    if (startMs <= 0) return "";
+    const diffMin = Math.max(0, Math.floor((Date.now() - startMs) / 60000));
+    if (diffMin < 60) return `${diffMin}분`;
+    const hours = Math.floor(diffMin / 60);
+    const mins = diffMin % 60;
+    return mins > 0 ? `${hours}시간 ${mins}분` : `${hours}시간`;
+  }
+
+  function formatFirstBroadcastInfo(dateStr) {
+    if (!dateStr) return null;
+    const m = String(dateStr).match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (!m) return null;
+    const fullYear = Number(m[1]);
+    const shortYear = m[1].slice(-2);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+
+    const firstMidnight = new Date(fullYear, month - 1, day);
+    const now = new Date();
+    const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const diffDays = Math.round((todayMidnight.getTime() - firstMidnight.getTime()) / 86400000);
+    const dayCount = Math.max(1, diffDays + 1);
+
+    return {
+      daysLabel: `${dayCount}일차`,
+      dateLabel: `${shortYear}년 ${month}월 ${day}일`,
+    };
+  }
+
+  function formatYmd(dt) {
+    const y = dt.getFullYear();
+    const m = String(dt.getMonth() + 1).padStart(2, "0");
+    const d = String(dt.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+
+  function formatShortYmd(ymd) {
+    const raw = String(ymd || "").trim();
+    const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) return raw;
+    return `${m[1].slice(-2)}-${m[2]}-${m[3]}`;
+  }
+
+  function isValidYmd(year, month, day) {
+    if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+    const dt = new Date(year, month - 1, day);
+    return dt.getFullYear() === year && dt.getMonth() === month - 1 && dt.getDate() === day;
+  }
+
+  function parseDateInputToYmd(rawVal) {
+    const trimmed = String(rawVal || "").trim();
+    if (!trimmed) return "";
+    let m = trimmed.match(/^(\d{4})[-./](\d{1,2})[-./](\d{1,2})$/);
+    if (m) {
+      const y = Number(m[1]);
+      const mo = Number(m[2]);
+      const d = Number(m[3]);
+      if (!isValidYmd(y, mo, d)) return null;
+      return `${String(y).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    }
+    m = trimmed.match(/^(\d{2})[-./](\d{1,2})[-./](\d{1,2})$/);
+    if (m) {
+      const y = 2000 + Number(m[1]);
+      const mo = Number(m[2]);
+      const d = Number(m[3]);
+      if (!isValidYmd(y, mo, d)) return null;
+      return `${String(y).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    }
+    return null;
+  }
+
+  function subtractMonthsClamped(baseDate, monthsBack) {
+    const targetMonthZero = baseDate.getMonth() - monthsBack;
+    const probe = new Date(baseDate.getFullYear(), targetMonthZero, 1);
+    const maxDay = new Date(probe.getFullYear(), probe.getMonth() + 1, 0).getDate();
+    const clampedDay = Math.min(baseDate.getDate(), maxDay);
+    return new Date(probe.getFullYear(), probe.getMonth(), clampedDay);
+  }
+
+  function computePresetDate(preset, refDate = new Date()) {
+    const today = refDate instanceof Date ? refDate : new Date();
+    if (preset === "today") {
+      return formatYmd(today);
+    }
+    if (preset === "3days") {
+      return formatYmd(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 3));
+    }
+    if (preset === "week") {
+      return formatYmd(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 7));
+    }
+    if (preset === "2weeks") {
+      return formatYmd(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 14));
+    }
+    if (preset === "month") {
+      return formatYmd(subtractMonthsClamped(today, 1));
+    }
+    if (preset === "2months") {
+      return formatYmd(subtractMonthsClamped(today, 2));
+    }
+    if (preset === "3months") {
+      return formatYmd(subtractMonthsClamped(today, 3));
+    }
+    if (preset === "6months") {
+      return formatYmd(subtractMonthsClamped(today, 6));
+    }
+    if (preset === "year") {
+      return formatYmd(subtractMonthsClamped(today, 12));
+    }
+    if (preset === "2years") {
+      return formatYmd(subtractMonthsClamped(today, 24));
+    }
+    return "";
+  }
+
+  function computePresetDateRange(preset, refDate = new Date()) {
+    const today = refDate instanceof Date ? refDate : new Date();
+    const start = computePresetDate(preset, today);
+    if (!start) return { start: "", end: "" };
+    return { start, end: formatYmd(today) };
+  }
+
+  function applyDateRollover(nowDate = new Date(), triggerQuery = true) {
+    const nowYmd = formatYmd(nowDate);
+    const prevYmd = state.lastKnownYmd || nowYmd;
+    if (nowYmd === prevYmd) return false;
+
+    state.lastKnownYmd = nowYmd;
+    let changed = false;
+
+    const minPreset = state.filters.first_broadcast_min_preset || "";
+    const maxPreset = state.filters.first_broadcast_max_preset || "";
+    if (minPreset || maxPreset) {
+      if (minPreset) {
+        const nextStart = computePresetDate(minPreset, nowDate);
+        if (nextStart && state.filters.first_broadcast_start !== nextStart) {
+          state.filters.first_broadcast_start = nextStart;
+          changed = true;
+        }
+      }
+      if (maxPreset) {
+        const nextEnd = computePresetDate(maxPreset, nowDate);
+        const tracksToday = maxPreset === "today";
+        if (
+          (nextEnd && state.filters.first_broadcast_end !== nextEnd) ||
+          state.filters.first_broadcast_end_tracks_today !== tracksToday
+        ) {
+          state.filters.first_broadcast_end = nextEnd;
+          state.filters.first_broadcast_end_tracks_today = tracksToday;
+          changed = true;
+        }
+      }
+    } else if (state.filters.first_broadcast_preset) {
+      const range = computePresetDateRange(state.filters.first_broadcast_preset, nowDate);
+      if (
+        state.filters.first_broadcast_start !== range.start ||
+        state.filters.first_broadcast_end !== range.end ||
+        !state.filters.first_broadcast_end_tracks_today
+      ) {
+        state.filters.first_broadcast_start = range.start;
+        state.filters.first_broadcast_end = range.end;
+        state.filters.first_broadcast_end_tracks_today = true;
+        changed = true;
+      }
+    }
+
+    if (
+      !maxPreset &&
+      !state.filters.first_broadcast_preset &&
+      state.filters.first_broadcast_end &&
+      (state.filters.first_broadcast_end_tracks_today || state.filters.first_broadcast_end === prevYmd)
+    ) {
+      if (state.filters.first_broadcast_end !== nowYmd) {
+        state.filters.first_broadcast_end = nowYmd;
+        state.filters.first_broadcast_end_tracks_today = true;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      syncFirstBroadcastInputs();
+      if (triggerQuery) {
+        runQuery({ skipAutoFetch: true });
+      }
+    }
+    return changed;
+  }
+
+  function escapeText(str) {
+    const div = document.createElement("div");
+    div.textContent = str == null ? "" : String(str);
+    return div.innerHTML;
+  }
+
+  function showToast(message, actionLabel = null, onAction = null, durationMs = 4500) {
+    const container = $("toastContainer");
+    const toast = document.createElement("div");
+    toast.className = "toast";
+
+    const msgSpan = document.createElement("span");
+    msgSpan.textContent = message;
+    toast.appendChild(msgSpan);
+
+    if (actionLabel && typeof onAction === "function") {
+      const btn = document.createElement("button");
+      btn.className = "toast-action";
+      btn.textContent = actionLabel;
+      btn.addEventListener("click", () => {
+        onAction();
+        toast.remove();
+      });
+      toast.appendChild(btn);
+    }
+
+    container.appendChild(toast);
+    setTimeout(() => {
+      if (toast.isConnected) toast.remove();
+    }, durationMs);
+  }
+
+  function syncViewerInputsFromState() {
+    const minVal = state.filters.min_viewers ?? 0;
+    const maxVal = state.filters.max_viewers;
+    $("minViewersInput").value = String(minVal);
+    $("maxViewersInput").value = maxVal == null ? "무제한" : String(maxVal);
+    syncSectionClearButtons();
+  }
+
+  function syncCategoryUi() {
+    const hasCategory = Boolean(state.filters.category_id);
+    const label = hasCategory
+      ? (state.filters.category_value || state.filters.category_id)
+      : "미지정";
+    const valEl = $("currentCategoryValue");
+    if (valEl) {
+      valEl.textContent = label;
+      valEl.classList.toggle("active", hasCategory);
+    }
+    const titleEl = $("currentCategoryTitle");
+    if (titleEl) {
+      titleEl.title = `현재 카테고리 : ${label}`;
+    }
+    const isTalk =
+      hasCategory &&
+      String(state.filters.category_id || "").toLowerCase() === "talk" &&
+      (!state.filters.category_type || String(state.filters.category_type).toUpperCase() === "ETC");
+    const talkBtn = $("talkCategoryBtn");
+    if (talkBtn) {
+      talkBtn.classList.toggle("active", isTalk);
+    }
+    syncSectionClearButtons();
+  }
+
+  function syncSectionClearButtons() {
+    const clearCat = $("clearCategoryBtn");
+    if (clearCat) {
+      clearCat.classList.toggle("hidden", !state.filters.category_id);
+    }
+
+    const minV = state.filters.min_viewers;
+    const maxV = state.filters.max_viewers;
+    const hasMinV = minV !== null && minV !== undefined && minV > 0;
+    const hasMaxV = maxV !== null && maxV !== undefined;
+    const clearViewer = $("clearViewerRangeBtn");
+    if (clearViewer) clearViewer.classList.toggle("hidden", !hasMinV && !hasMaxV);
+    const clearMinV = $("clearMinViewerBtn");
+    if (clearMinV) clearMinV.classList.toggle("hidden", !hasMinV);
+    const clearMaxV = $("clearMaxViewerBtn");
+    if (clearMaxV) clearMaxV.classList.toggle("hidden", !hasMaxV);
+
+    const hasDateMin = Boolean(
+      state.filters.first_broadcast_min_preset ||
+      state.filters.first_broadcast_preset ||
+      state.filters.first_broadcast_start
+    );
+    const hasDateMax = Boolean(
+      state.filters.first_broadcast_max_preset ||
+      state.filters.first_broadcast_preset ||
+      state.filters.first_broadcast_end
+    );
+    const clearDate = $("clearFirstBroadcastBtn");
+    if (clearDate) clearDate.classList.toggle("hidden", !hasDateMin && !hasDateMax);
+    const clearDateMin = $("clearFirstBroadcastMinBtn");
+    if (clearDateMin) clearDateMin.classList.toggle("hidden", !hasDateMin);
+    const clearDateMax = $("clearFirstBroadcastMaxBtn");
+    if (clearDateMax) clearDateMax.classList.toggle("hidden", !hasDateMax);
+
+    const uMin = state.filters.uptime_min_minutes;
+    const uMax = state.filters.uptime_max_minutes;
+    const hasUptimeMin = uMin !== null && uMin !== undefined && uMin > 0;
+    const hasUptimeMax = uMax !== null && uMax !== undefined;
+    const clearUptime = $("clearUptimeBtn");
+    if (clearUptime) {
+      clearUptime.classList.toggle("hidden", !state.filters.uptime_preset && !hasUptimeMin && !hasUptimeMax);
+    }
+    const clearUptimeMin = $("clearMinUptimeBtn");
+    if (clearUptimeMin) clearUptimeMin.classList.toggle("hidden", !hasUptimeMin);
+    const clearUptimeMax = $("clearMaxUptimeBtn");
+    if (clearUptimeMax) clearUptimeMax.classList.toggle("hidden", !hasUptimeMax);
+
+    const clearInc = $("clearIncludeTagsBtn");
+    if (clearInc) {
+      clearInc.classList.toggle("hidden", (state.filters.include_tag_sets || []).length === 0);
+    }
+    const clearExc = $("clearExcludeTagsBtn");
+    if (clearExc) {
+      clearExc.classList.toggle("hidden", (state.filters.exclude_tag_sets || []).length === 0);
+    }
+  }
+
+  function syncFollowFilterUi() {
+    const section = $("followFilterSection");
+    const isLoggedIn = Boolean(state.user && state.user.loggedIn);
+    if (!isLoggedIn && state.filters.follow_filter !== "all") {
+      state.filters.follow_filter = "all";
+    }
+    if (section) {
+      section.classList.toggle("hidden", !isLoggedIn);
+    }
+    document.querySelectorAll("#followFilterGroup .category-action-btn").forEach((btn) => {
+      btn.classList.toggle("active", isLoggedIn && btn.dataset.followFilter === state.filters.follow_filter);
+    });
+    syncSectionClearButtons();
+  }
+
+  function syncSidebarInputsFromState() {
+    syncCategoryUi();
+    syncFollowFilterUi();
+    syncViewerInputsFromState();
+
+    document.querySelectorAll("#sortTabs .sort-tab").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.sort === state.filters.sort_by);
+    });
+    $("reshuffleBtn").classList.toggle("hidden", state.filters.sort_by !== "random");
+
+    highlightMatchingPreset();
+    syncFirstBroadcastInputs();
+    syncUptimeInputs();
+    syncTagSetInputs();
+    syncAutoRefreshUi();
+    renderTagChips();
+    syncSectionClearButtons();
+  }
+
+  function preferredUnitForSeconds(secs) {
+    return secs < 60 || secs % 60 !== 0 ? "sec" : "min";
+  }
+
+  function syncAutoRefreshUi() {
+    const enabled = Boolean(state.filters.auto_refresh_enabled);
+    const secs = Math.max(15, Math.min(86400, Number.parseInt(state.filters.auto_refresh_seconds, 10) || 60));
+    state.filters.auto_refresh_seconds = secs;
+
+    document.querySelectorAll("#autoRefreshToggleGroup .seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", (btn.dataset.value === "on") === enabled);
+    });
+    $("autoRefreshOnArea").classList.toggle("hidden", !enabled);
+    $("autoRefreshConfigWrap").classList.toggle("hidden", !enabled);
+
+    document.querySelectorAll("#autoRefreshUnitGroup .seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.unit === state.autoRefreshUnit);
+    });
+
+    const inputEl = $("autoRefreshValueInput");
+    if (state.autoRefreshUnit === "sec") {
+      inputEl.min = "15";
+      inputEl.max = "86400";
+      inputEl.value = String(secs);
+    } else {
+      inputEl.min = "1";
+      inputEl.max = "1440";
+      inputEl.value = String(Math.max(1, Math.round(secs / 60)));
+    }
+
+    document.querySelectorAll("#autoRefreshPresets .preset-btn").forEach((btn) => {
+      btn.classList.toggle("active", Number.parseInt(btn.dataset.seconds, 10) === secs);
+    });
+    $("autoRefreshSkipRandomCheckbox").checked = Boolean(state.filters.auto_refresh_skip_random);
+    $("autoRefreshPauseOnScrollCheckbox").checked = Boolean(state.filters.auto_refresh_pause_on_scroll);
+  }
+
+  function isMainScrolledDown() {
+    const mainArea = $("mainScrollArea");
+    return Boolean(mainArea && mainArea.scrollTop > 2);
+  }
+
+  function isAutoRefreshPausedByRandom() {
+    return Boolean(
+      state.filters.auto_refresh_enabled &&
+      state.filters.auto_refresh_skip_random &&
+      state.filters.sort_by === "random"
+    );
+  }
+
+  function handleAutoRefreshDue() {
+    if (!state.filters.auto_refresh_enabled || isAutoRefreshPausedByRandom()) {
+      state.pendingAutoRefresh = false;
+      return false;
+    }
+    if (state.filters.auto_refresh_pause_on_scroll && isMainScrolledDown()) {
+      state.pendingAutoRefresh = true;
+      $("autoRefreshCountdown").textContent = "스크롤 상단 이동 시 새로고침 대기 중";
+      return false;
+    }
+    state.pendingAutoRefresh = false;
+    const secs = Math.max(15, Math.min(86400, Number.parseInt(state.filters.auto_refresh_seconds, 10) || 60));
+    state.nextAutoRefreshAt = Date.now() + secs * 1000;
+    $("autoRefreshCountdown").textContent = formatCountdown(secs * 1000);
+    if (state.smokeMode) {
+      window.__smokeTestAutoRefreshFiredCount = (window.__smokeTestAutoRefreshFiredCount || 0) + 1;
+      return true;
+    }
+    applyDateRollover();
+    if (!state.isFetching) {
+      triggerRefresh(
+        state.filters.talk_only,
+        state.filters.min_viewers,
+        state.filters.max_viewers,
+        state.filters.uptime_max_minutes,
+        state.filters.category_type,
+        state.filters.category_id,
+        state.filters.category_value
+      );
+    }
+    return true;
+  }
+
+  function formatCountdown(msRemaining) {
+    const totalSec = Math.max(0, Math.ceil(msRemaining / 1000));
+    const h = Math.floor(totalSec / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    if (h > 0) return `다음 새로고침까지 ${h}시간 ${m}분`;
+    if (m > 0) return `다음 새로고침까지 ${m}분 ${s}초`;
+    return `다음 새로고침까지 ${s}초`;
+  }
+
+  function rescheduleAutoRefresh() {
+    if (state.autoRefreshTimer) {
+      clearInterval(state.autoRefreshTimer);
+      state.autoRefreshTimer = null;
+    }
+
+    if (!state.filters.auto_refresh_enabled) {
+      state.pendingAutoRefresh = false;
+      state.nextAutoRefreshAt = 0;
+      $("autoRefreshCountdown").textContent = "";
+      return;
+    }
+
+    if (isAutoRefreshPausedByRandom()) {
+      state.pendingAutoRefresh = false;
+      state.nextAutoRefreshAt = 0;
+      $("autoRefreshCountdown").textContent = "랜덤 정렬 중 자동 새로고침 비활성화됨";
+      return;
+    }
+
+    if (state.smokeMode) {
+      state.nextAutoRefreshAt = 0;
+      $("autoRefreshCountdown").textContent = state.pendingAutoRefresh ? "스크롤 상단 이동 시 새로고침 대기 중" : "";
+      return;
+    }
+
+    const secs = Math.max(15, Math.min(86400, Number.parseInt(state.filters.auto_refresh_seconds, 10) || 60));
+    state.nextAutoRefreshAt = Date.now() + secs * 1000;
+    $("autoRefreshCountdown").textContent = state.pendingAutoRefresh
+      ? "스크롤 상단 이동 시 새로고침 대기 중"
+      : formatCountdown(state.nextAutoRefreshAt - Date.now());
+
+    state.autoRefreshTimer = setInterval(() => {
+      if (!state.filters.auto_refresh_enabled || state.smokeMode || isAutoRefreshPausedByRandom()) return;
+      if (state.pendingAutoRefresh) {
+        handleAutoRefreshDue();
+        return;
+      }
+      const remaining = state.nextAutoRefreshAt - Date.now();
+      if (remaining <= 0) {
+        handleAutoRefreshDue();
+        return;
+      }
+      $("autoRefreshCountdown").textContent = formatCountdown(remaining);
+    }, 1000);
+  }
+
+  function syncFirstBroadcastInputs() {
+    const minPreset = state.filters.first_broadcast_min_preset || state.filters.first_broadcast_preset || "";
+    const maxPreset =
+      state.filters.first_broadcast_max_preset ||
+      (state.filters.first_broadcast_preset ? "today" : "");
+
+    document.querySelectorAll("#minDatePresets .preset-btn").forEach((btn) => {
+      btn.classList.toggle("active", minPreset !== "" && btn.dataset.preset === minPreset);
+    });
+    document.querySelectorAll("#maxDatePresets .preset-btn").forEach((btn) => {
+      btn.classList.toggle("active", maxPreset !== "" && btn.dataset.preset === maxPreset);
+    });
+
+    $("firstBroadcastStartInput").value = formatShortYmd(state.filters.first_broadcast_start || "");
+    $("firstBroadcastEndInput").value = formatShortYmd(state.filters.first_broadcast_end || "");
+    const startPicker = $("firstBroadcastStartPicker");
+    if (startPicker) startPicker.value = state.filters.first_broadcast_start || "";
+    const endPicker = $("firstBroadcastEndPicker");
+    if (endPicker) endPicker.value = state.filters.first_broadcast_end || "";
+    syncSectionClearButtons();
+  }
+
+  function formatUptimeInput(minutes, isMax = false) {
+    if (minutes === null || minutes === undefined) {
+      return isMax ? "무제한" : "0분";
+    }
+    const mins = Math.max(0, Number.parseInt(minutes, 10) || 0);
+    if (mins === 0) return "0분";
+    if (mins % 1440 === 0) return `${mins / 1440}일`;
+    if (mins % 60 === 0) return `${mins / 60}시간`;
+    if (mins >= 60) {
+      const h = Math.floor(mins / 60);
+      const m = mins % 60;
+      return `${h}시간 ${m}분`;
+    }
+    return `${mins}분`;
+  }
+
+  function parseUptimeText(raw, isMax = false) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return isMax ? null : 0;
+    if (isMax && trimmed === "무제한") return null;
+
+    if (/^\d+$/.test(trimmed)) {
+      return Math.max(0, Number.parseInt(trimmed, 10) || 0);
+    }
+
+    let total = 0;
+    let matched = false;
+    const daysM = trimmed.match(/(\d+)\s*일/);
+    if (daysM) {
+      total += Number.parseInt(daysM[1], 10) * 1440;
+      matched = true;
+    }
+    const hoursM = trimmed.match(/(\d+)\s*시간/);
+    if (hoursM) {
+      total += Number.parseInt(hoursM[1], 10) * 60;
+      matched = true;
+    }
+    const minsM = trimmed.match(/(\d+)\s*분/);
+    if (minsM) {
+      total += Number.parseInt(minsM[1], 10);
+      matched = true;
+    }
+    if (matched) return Math.max(0, total);
+
+    const fallback = Number.parseInt(trimmed.replace(/[^\d]/g, ""), 10);
+    if (!Number.isNaN(fallback)) return Math.max(0, fallback);
+    return isMax ? null : 0;
+  }
+
+  function syncUptimeInputs(skipTextInputs = false) {
+    const uMin = state.filters.uptime_min_minutes;
+    const uMax = state.filters.uptime_max_minutes;
+
+    document.querySelectorAll("#minUptimePresets .preset-btn").forEach((btn) => {
+      const targetMin = Number.parseInt(btn.dataset.minutes, 10);
+      btn.classList.toggle("active", uMin !== null && uMin !== undefined && uMin > 0 && targetMin === uMin);
+    });
+    document.querySelectorAll("#maxUptimePresets .preset-btn").forEach((btn) => {
+      const targetMin = Number.parseInt(btn.dataset.minutes, 10);
+      btn.classList.toggle("active", uMax !== null && uMax !== undefined && targetMin === uMax);
+    });
+
+    if (!skipTextInputs) {
+      $("minUptimeInput").value = formatUptimeInput(uMin === 0 ? null : uMin, false);
+      $("maxUptimeInput").value = formatUptimeInput(uMax, true);
+    }
+    syncSectionClearButtons();
+  }
+
+  function showTagsetPopover(kind, key, anchorEl) {
+    const meta = state.tagSetsMeta?.[kind]?.[key];
+    const pop = $("tagsetPopover");
+    if (!meta || !pop || !anchorEl) return;
+
+    pop.innerHTML = "";
+    const header = document.createElement("div");
+    header.className = "tagset-popover-header";
+
+    const titleEl = document.createElement("span");
+    titleEl.className = "tagset-popover-title";
+    titleEl.textContent = meta.title || key;
+    header.appendChild(titleEl);
+
+    const tags = key === "custom"
+      ? (kind === "exclude" ? (state.filters.exclude_tags || []) : (state.filters.include_tags || []))
+      : (Array.isArray(meta.tags) ? meta.tags : []);
+    const badge = document.createElement("span");
+    badge.className = kind === "exclude" ? "tagset-popover-badge exclude" : "tagset-popover-badge";
+    badge.textContent = `${kind === "exclude" ? "제외" : "포함"} · ${tags.length}개`;
+    header.appendChild(badge);
+    pop.appendChild(header);
+
+    if (meta.description) {
+      const descEl = document.createElement("p");
+      descEl.className = "tagset-popover-desc";
+      descEl.textContent = meta.description;
+      pop.appendChild(descEl);
+    }
+
+    const tagsWrap = document.createElement("div");
+    tagsWrap.className = "tagset-popover-tags";
+    if (tags.length === 0 && key === "custom") {
+      const emptyEl = document.createElement("span");
+      emptyEl.className = "tag-empty-hint";
+      emptyEl.textContent = "등록된 커스텀 태그가 없습니다.";
+      tagsWrap.appendChild(emptyEl);
+    } else {
+      for (const tag of tags) {
+        const chip = document.createElement("span");
+        chip.className = "tagset-popover-chip";
+        chip.textContent = `#${tag}`;
+        tagsWrap.appendChild(chip);
+      }
+    }
+    pop.appendChild(tagsWrap);
+
+    pop.classList.remove("hidden");
+
+    const rect = anchorEl.getBoundingClientRect();
+    const popW = pop.offsetWidth || 320;
+    const popH = pop.offsetHeight || 200;
+    let left = rect.right + 10;
+    if (left + popW > window.innerWidth - 12) {
+      left = Math.max(12, rect.left);
+    }
+    let top = rect.top - 6;
+    if (top + popH > window.innerHeight - 12) {
+      top = Math.max(12, window.innerHeight - popH - 12);
+    }
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  function hideTagsetPopover() {
+    clearTimeout(state.tagsetHoverTimer);
+    clearTimeout(state.tagsetHideTimer);
+    state.tagsetHoverTimer = null;
+    state.tagsetHideTimer = null;
+    const pop = $("tagsetPopover");
+    if (pop) pop.classList.add("hidden");
+  }
+
+  function bindTagsetHoverPopovers() {
+    const bindRow = (selector, kind) => {
+      document.querySelectorAll(selector).forEach((tile) => {
+        const cb = tile.querySelector("input[data-tagset]");
+        if (!cb) return;
+        const key = cb.dataset.tagset;
+        tile.addEventListener("mouseenter", () => {
+          clearTimeout(state.tagsetHideTimer);
+          clearTimeout(state.tagsetHoverTimer);
+          state.tagsetHoverTimer = setTimeout(() => {
+            showTagsetPopover(kind, key, tile);
+          }, 450);
+        });
+        tile.addEventListener("mouseleave", () => {
+          clearTimeout(state.tagsetHoverTimer);
+          state.tagsetHoverTimer = null;
+          clearTimeout(state.tagsetHideTimer);
+          state.tagsetHideTimer = setTimeout(() => {
+            hideTagsetPopover();
+          }, 160);
+        });
+      });
+    };
+
+    bindRow("#includeTagSets .check-tile", "include");
+    bindRow("#excludeTagSets .check-tile", "exclude");
+
+    const pop = $("tagsetPopover");
+    if (pop) {
+      pop.addEventListener("mouseenter", () => {
+        clearTimeout(state.tagsetHideTimer);
+      });
+      pop.addEventListener("mouseleave", () => {
+        clearTimeout(state.tagsetHideTimer);
+        state.tagsetHideTimer = setTimeout(() => {
+          hideTagsetPopover();
+        }, 120);
+      });
+    }
+
+    const sidebarEl = document.querySelector(".sidebar-scroll") || document.querySelector(".sidebar");
+    if (sidebarEl) {
+      sidebarEl.addEventListener("scroll", hideTagsetPopover, { passive: true });
+    }
+  }
+
+  function highlightMatchingPreset() {
+    const minVal = state.filters.min_viewers ?? 0;
+    const maxVal = state.filters.max_viewers;
+    document.querySelectorAll("#minViewerPresets .preset-btn").forEach((btn) => {
+      btn.classList.toggle("active", minVal > 0 && btn.dataset.value === String(minVal));
+    });
+    document.querySelectorAll("#maxViewerPresets .preset-btn").forEach((btn) => {
+      btn.classList.toggle("active", maxVal != null && btn.dataset.value === String(maxVal));
+    });
+    syncSectionClearButtons();
+  }
+
+  function syncTagSetInputs() {
+    const activeInc = new Set(state.filters.include_tag_sets || []);
+    document.querySelectorAll("#includeTagSets input[type='checkbox']").forEach((cb) => {
+      const checked = activeInc.has(cb.dataset.tagset);
+      cb.checked = checked;
+      const tile = cb.closest(".check-tile");
+      if (tile) tile.classList.toggle("checked", checked);
+    });
+
+    const activeExc = new Set(state.filters.exclude_tag_sets || []);
+    document.querySelectorAll("#excludeTagSets input[type='checkbox']").forEach((cb) => {
+      const checked = activeExc.has(cb.dataset.tagset);
+      cb.checked = checked;
+      const tile = cb.closest(".check-tile");
+      if (tile) tile.classList.toggle("checked", checked);
+    });
+    syncSectionClearButtons();
+  }
+
+  function syncTagVisibility() {
+    const incBtn = $("toggleIncludeTagsBtn");
+    const incDrawer = $("includeTagsDrawer");
+    const incClearCustomBtn = $("clearIncludeCustomTagsBtn");
+    const incCount = (state.filters.include_tags || []).length;
+    incBtn.querySelector(".tag-toggle-label").textContent = state.includeTagsExpanded ? "▲ 태그 숨기기" : "▼ 커스텀 태그 설정";
+    $("includeTagCount").textContent = incCount > 0 ? `(${incCount})` : "";
+    incDrawer.classList.toggle("hidden", !state.includeTagsExpanded);
+    if (incClearCustomBtn) incClearCustomBtn.classList.toggle("hidden", !state.includeTagsExpanded || incCount === 0);
+
+    const excBtn = $("toggleExcludeTagsBtn");
+    const excDrawer = $("excludeTagsDrawer");
+    const excClearCustomBtn = $("clearExcludeCustomTagsBtn");
+    const excCount = (state.filters.exclude_tags || []).length;
+    excBtn.querySelector(".tag-toggle-label").textContent = state.excludeTagsExpanded ? "▲ 태그 숨기기" : "▼ 커스텀 태그 설정";
+    $("excludeTagCount").textContent = excCount > 0 ? `(${excCount})` : "";
+    excDrawer.classList.toggle("hidden", !state.excludeTagsExpanded);
+    if (excClearCustomBtn) excClearCustomBtn.classList.toggle("hidden", !state.excludeTagsExpanded || excCount === 0);
+  }
+
+  function renderTagChips() {
+    const incRoot = $("includeTagChips");
+    incRoot.innerHTML = "";
+    if (state.filters.include_tags.length === 0) {
+      const empty = document.createElement("span");
+      empty.className = "tag-empty-hint";
+      empty.textContent = "등록된 태그가 없습니다.";
+      incRoot.appendChild(empty);
+    } else {
+      for (const tag of state.filters.include_tags) {
+        incRoot.appendChild(makeTagChip(tag, false));
+      }
+    }
+
+    const excRoot = $("excludeTagChips");
+    excRoot.innerHTML = "";
+    if (state.filters.exclude_tags.length === 0) {
+      const empty = document.createElement("span");
+      empty.className = "tag-empty-hint";
+      empty.textContent = "등록된 태그가 없습니다.";
+      excRoot.appendChild(empty);
+    } else {
+      for (const tag of state.filters.exclude_tags) {
+        excRoot.appendChild(makeTagChip(tag, true));
+      }
+    }
+
+    syncTagVisibility();
+  }
+
+  function makeTagChip(tag, isExclude) {
+    const chip = document.createElement("span");
+    chip.className = isExclude ? "tag-chip exclude" : "tag-chip";
+
+    const label = document.createElement("span");
+    label.textContent = `#${tag}`;
+    chip.appendChild(label);
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.title = "태그 제거";
+    removeBtn.textContent = "×";
+    removeBtn.addEventListener("click", () => {
+      if (isExclude) {
+        state.filters.exclude_tags = state.filters.exclude_tags.filter(
+          (t) => t.toLowerCase() !== tag.toLowerCase()
+        );
+        if (state.filters.exclude_tags.length === 0) {
+          state.filters.exclude_tag_sets = (state.filters.exclude_tag_sets || []).filter((k) => k !== "custom");
+          syncTagSetInputs();
+        }
+      } else {
+        state.filters.include_tags = state.filters.include_tags.filter(
+          (t) => t.toLowerCase() !== tag.toLowerCase()
+        );
+        if (state.filters.include_tags.length === 0) {
+          state.filters.include_tag_sets = (state.filters.include_tag_sets || []).filter((k) => k !== "custom");
+          syncTagSetInputs();
+        }
+      }
+      renderTagChips();
+      runQuery({ skipAutoFetch: true });
+    });
+    chip.appendChild(removeBtn);
+    return chip;
+  }
+
+  function addTagToFilter(rawTag, isExclude) {
+    const parts = String(rawTag || "")
+      .split(",")
+      .map((s) => s.trim().replace(/^#+/, ""))
+      .filter(Boolean);
+    if (!parts.length) return;
+
+    const targetKey = isExclude ? "exclude_tags" : "include_tags";
+    const setKey = isExclude ? "exclude_tag_sets" : "include_tag_sets";
+    const existingLower = new Set(state.filters[targetKey].map((t) => t.toLowerCase()));
+    let changed = false;
+    for (const p of parts) {
+      if (!existingLower.has(p.toLowerCase())) {
+        existingLower.add(p.toLowerCase());
+        state.filters[targetKey].push(p);
+        changed = true;
+      }
+    }
+    const activeSets = Array.isArray(state.filters[setKey]) ? state.filters[setKey] : [];
+    if (!activeSets.includes("custom")) {
+      state.filters[setKey] = [...activeSets, "custom"];
+      changed = true;
+    }
+    if (changed) {
+      syncTagSetInputs();
+      renderTagChips();
+      runQuery({ skipAutoFetch: true });
+    }
+  }
+
+  function renderAuthArea() {
+    const root = $("authArea");
+    root.innerHTML = "";
+    if (state.user && state.user.loggedIn) {
+      const pill = document.createElement("div");
+      pill.className = "user-pill";
+
+      if (state.user.profileImageUrl) {
+        const img = document.createElement("img");
+        img.className = "user-avatar";
+        img.src = state.user.profileImageUrl;
+        img.alt = state.user.nickname || "프로필";
+        img.referrerPolicy = "no-referrer";
+        pill.appendChild(img);
+      }
+
+      const name = document.createElement("span");
+      name.className = "user-name";
+      name.textContent = state.user.nickname || "로그인됨";
+      pill.appendChild(name);
+
+      const logoutBtn = document.createElement("button");
+      logoutBtn.type = "button";
+      logoutBtn.className = "btn-logout";
+      logoutBtn.textContent = "로그아웃";
+      logoutBtn.addEventListener("click", async () => {
+        const res = await apiCall("logout");
+        state.user = res.user;
+        setFollowedChannelIds([]);
+        state.filters.follow_filter = "all";
+        renderAuthArea();
+        syncFollowFilterUi();
+        syncCardFollowButtons();
+        refreshAllLiveSlotFollows();
+        showToast("로그아웃되었습니다.");
+        await triggerRefresh(state.filters.talk_only, state.filters.min_viewers, state.filters.max_viewers, state.filters.uptime_max_minutes, state.filters.category_type, state.filters.category_id, state.filters.category_value);
+      });
+      pill.appendChild(logoutBtn);
+      root.appendChild(pill);
+    } else {
+      const btn = document.createElement("button");
+      btn.id = "loginOpenBtn";
+      btn.type = "button";
+      btn.className = "btn btn-primary";
+      btn.textContent = "로그인";
+      btn.addEventListener("click", openLoginModal);
+      root.appendChild(btn);
+    }
+  }
+
+  function setFollowedChannelIds(ids) {
+    state.followedChannelIds = new Set(Array.isArray(ids) ? ids.filter(Boolean).map(String) : []);
+  }
+
+  function applyFollowedChannelMembership(channelId, isFollowing) {
+    if (!channelId) return;
+    if (isFollowing) {
+      state.followedChannelIds.add(channelId);
+    } else {
+      state.followedChannelIds.delete(channelId);
+    }
+  }
+
+  function syncCardFollowButtons(targetChannelId = null) {
+    const isLoggedIn = Boolean(state.user && state.user.loggedIn);
+    document.querySelectorAll(".stream-card").forEach((card) => {
+      const cid = card.dataset.channelId;
+      if (targetChannelId && cid !== targetChannelId) return;
+      const btn = card.querySelector(".card-follow-btn");
+      if (!btn || !cid) return;
+      const isFollowing = isLoggedIn && state.followedChannelIds.has(cid);
+      const isBusy = state.followPendingChannels.has(cid);
+      btn.classList.toggle("following", isFollowing);
+      btn.disabled = isBusy;
+      btn.setAttribute("aria-pressed", isFollowing ? "true" : "false");
+      btn.title = isFollowing ? "팔로우 취소" : "팔로우하기";
+    });
+  }
+
+  function makeHeartIconSvg() {
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "14");
+    svg.setAttribute("height", "14");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(svgNS, "path");
+    path.setAttribute(
+      "d",
+      "M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"
+    );
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function makeBellIconSvg(enabled) {
+    const svgNS = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(svgNS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "13");
+    svg.setAttribute("height", "13");
+    svg.setAttribute("fill", enabled ? "currentColor" : "none");
+    svg.setAttribute("fill-opacity", enabled ? "0.22" : "0");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const bell = document.createElementNS(svgNS, "path");
+    bell.setAttribute("d", "M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9");
+    svg.appendChild(bell);
+    const clapper = document.createElementNS(svgNS, "path");
+    clapper.setAttribute("d", "M13.73 21a2 2 0 0 1-3.46 0");
+    svg.appendChild(clapper);
+    if (!enabled) {
+      const slash = document.createElementNS(svgNS, "line");
+      slash.setAttribute("x1", "2");
+      slash.setAttribute("y1", "2");
+      slash.setAttribute("x2", "22");
+      slash.setAttribute("y2", "22");
+      svg.appendChild(slash);
+    }
+    return svg;
+  }
+
+  async function refreshFollowedChannelsFromServer(rerenderIfFiltered = false) {
+    if (!state.user || !state.user.loggedIn) {
+      setFollowedChannelIds([]);
+      syncFollowFilterUi();
+      syncCardFollowButtons();
+      return [];
+    }
+    try {
+      const res = await apiCall("refresh_followed_channels");
+      if (res && res.loggedIn === false) {
+        setFollowedChannelIds([]);
+        syncFollowFilterUi();
+        syncCardFollowButtons();
+        return [];
+      }
+      if (res && Array.isArray(res.channelIds)) {
+        setFollowedChannelIds(res.channelIds);
+        syncFollowFilterUi();
+        syncCardFollowButtons();
+        if (rerenderIfFiltered && state.filters.follow_filter !== "all") {
+          runQuery({ skipAutoFetch: true, preserveScroll: true });
+        }
+        return res.channelIds;
+      }
+    } catch {}
+    return [];
+  }
+
+  async function executeChannelFollowToggle(channelId, channelName, nextFollow) {
+    if (!channelId || state.followPendingChannels.has(channelId)) return;
+    state.followPendingChannels.add(channelId);
+    syncCardFollowButtons(channelId);
+    for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
+      if (state.liveSlots[idx]?.channelId === channelId) {
+        state.liveSlots[idx].followBusy = true;
+        renderLiveSlotUi(idx);
+      }
+    }
+
+    try {
+      const res = await apiCall("set_channel_follow", channelId, nextFollow);
+      if (res && res.loggedIn === false) {
+        applyFollowedChannelMembership(channelId, false);
+        for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
+          if (state.liveSlots[idx]?.channelId === channelId) {
+            state.liveSlots[idx].followState = "not_following";
+          }
+        }
+        showToast("로그인이 필요합니다.");
+        openLoginModal();
+        return;
+      }
+      if (!res || !res.ok) {
+        showToast(res?.error || (nextFollow ? "팔로우 요청에 실패했습니다." : "언팔로우 요청에 실패했습니다."));
+        return;
+      }
+
+      if (Array.isArray(res.followedChannelIds)) {
+        setFollowedChannelIds(res.followedChannelIds);
+      } else {
+        applyFollowedChannelMembership(channelId, Boolean(res.following));
+      }
+      const appliedState = res.following ? "following" : "not_following";
+      const nextNotif = res.following ? (typeof res.notification === "boolean" ? res.notification : true) : false;
+      for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
+        if (state.liveSlots[idx] && state.liveSlots[idx].channelId === channelId) {
+          state.liveFollowSeq[idx] += 1;
+          state.liveSlots[idx].followState = appliedState;
+          state.liveSlots[idx].notifyState = nextNotif;
+        }
+      }
+      if (res.following) {
+        showToast(
+          res.autoNotificationDisabled
+            ? `${channelName} 채널을 팔로우했습니다. (알림 자동 해제됨)`
+            : `${channelName} 채널을 팔로우했습니다.`
+        );
+      } else {
+        showToast(`${channelName} 채널을 언팔로우했습니다.`);
+      }
+      if (state.filters.follow_filter !== "all") {
+        await runQuery({ skipAutoFetch: true, preserveScroll: true });
+      }
+    } catch (err) {
+      showToast(`팔로우 상태 변경 실패: ${err.message || err}`);
+    } finally {
+      state.followPendingChannels.delete(channelId);
+      syncCardFollowButtons(channelId);
+      for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
+        if (state.liveSlots[idx] && state.liveSlots[idx].channelId === channelId) {
+          state.liveSlots[idx].followBusy = false;
+          renderLiveSlotUi(idx);
+        } else if (!state.liveSlots[idx]) {
+          renderLiveSlotUi(idx);
+        }
+      }
+    }
+  }
+
+  function handleCardFollowClick(item) {
+    if (!item || !item.channelId || state.followPendingChannels.has(item.channelId)) return;
+    if (!state.user || !state.user.loggedIn) {
+      showToast("팔로우하려면 네이버 로그인이 필요합니다.");
+      openLoginModal();
+      return;
+    }
+    const cid = item.channelId;
+    const chName = item.channelName || cid;
+    if (state.followedChannelIds.has(cid)) {
+      openConfirmModal({
+        title: "언팔로우 확인",
+        message: `'${chName}' 채널을 언팔로우하시겠습니까?`,
+        confirmLabel: "언팔로우",
+        onConfirm: async () => {
+          closeConfirmModal();
+          await executeChannelFollowToggle(cid, chName, false);
+        },
+      });
+      return;
+    }
+    executeChannelFollowToggle(cid, chName, true);
+  }
+
+  function updateBlockedBadge() {
+    const count = Object.keys(state.blockedChannels || {}).length;
+    $("blockedCountBadge").textContent = String(count);
+  }
+
+  function buildStreamCard(item) {
+    const card = document.createElement("article");
+    card.className = "stream-card";
+    card.dataset.channelId = item.channelId;
+
+    // Thumbnail container
+    const thumbWrap = document.createElement("div");
+    thumbWrap.className = "thumb-wrap";
+
+    if (item.thumbnailUrl) {
+      const img = document.createElement("img");
+      img.className = "thumb-img";
+      img.draggable = false;
+      img.src = item.thumbnailUrl;
+      img.alt = item.liveTitle || item.channelName;
+      img.loading = "lazy";
+      img.referrerPolicy = "no-referrer";
+      img.addEventListener("error", () => {
+        img.replaceWith(makeThumbPlaceholder(item.adult));
+      });
+      thumbWrap.appendChild(img);
+    } else {
+      thumbWrap.appendChild(makeThumbPlaceholder(item.adult));
+    }
+
+    // Left badges
+    const badgesLeft = document.createElement("div");
+    badgesLeft.className = "thumb-badges-left";
+
+    const liveBadge = document.createElement("span");
+    liveBadge.className = "badge-live";
+    liveBadge.textContent = "LIVE";
+    badgesLeft.appendChild(liveBadge);
+
+    const viewerBadge = document.createElement("span");
+    viewerBadge.className = "badge-viewers";
+    viewerBadge.textContent = item.cvExposure === false
+      ? "비공개"
+      : `${formatNumber(item.concurrentUserCount)}명`;
+    badgesLeft.appendChild(viewerBadge);
+
+    if (item.adult) {
+      const adultBadge = document.createElement("span");
+      adultBadge.className = "badge-adult";
+      adultBadge.textContent = "19";
+      badgesLeft.appendChild(adultBadge);
+    }
+    thumbWrap.appendChild(badgesLeft);
+
+    // Right top badge (channel first broadcast date)
+    const badgesRight = document.createElement("div");
+    badgesRight.className = "thumb-badges-right";
+
+    const firstBroadcastInfo = formatFirstBroadcastInfo(item.firstBroadcastDate);
+    if (firstBroadcastInfo) {
+      const fbBadge = document.createElement("span");
+      fbBadge.className = "badge-first-broadcast";
+      fbBadge.title = `채널 최초 방송일: ${String(item.firstBroadcastDate).slice(0, 10)}`;
+
+      const dateSpan = document.createElement("span");
+      dateSpan.className = "fb-date";
+      dateSpan.textContent = firstBroadcastInfo.dateLabel;
+      fbBadge.appendChild(dateSpan);
+
+      fbBadge.appendChild(document.createTextNode(" "));
+
+      const daysSpan = document.createElement("span");
+      daysSpan.className = "fb-days";
+      daysSpan.textContent = firstBroadcastInfo.daysLabel;
+      fbBadge.appendChild(daysSpan);
+
+      badgesRight.appendChild(fbBadge);
+    }
+
+    thumbWrap.appendChild(badgesRight);
+
+    // Hover block button positioned below top badges so live-mode cards don't overlap viewer badges
+    const blockBtn = document.createElement("button");
+    blockBtn.type = "button";
+    blockBtn.className = "card-block-btn";
+    blockBtn.textContent = "차단";
+    blockBtn.title = "이 탐색기에서만 채널 숨기기";
+    blockBtn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      await blockChannel(item);
+    });
+    thumbWrap.appendChild(blockBtn);
+
+    // Bottom-left follow heart button
+    const isFollowing = Boolean(state.user?.loggedIn) && state.followedChannelIds.has(item.channelId);
+    const followBtn = document.createElement("button");
+    followBtn.type = "button";
+    followBtn.className = isFollowing ? "card-follow-btn following" : "card-follow-btn";
+    followBtn.disabled = state.followPendingChannels.has(item.channelId);
+    followBtn.setAttribute("aria-pressed", isFollowing ? "true" : "false");
+    followBtn.title = isFollowing ? "팔로우 취소" : "팔로우하기";
+    followBtn.appendChild(makeHeartIconSvg());
+    followBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      handleCardFollowClick(item);
+    });
+    thumbWrap.appendChild(followBtn);
+
+    // Uptime badge
+    const uptime = formatUptime(item.openDate);
+    if (uptime) {
+      const upEl = document.createElement("span");
+      upEl.className = "badge-uptime";
+      upEl.textContent = uptime;
+      thumbWrap.appendChild(upEl);
+    }
+
+    card.appendChild(thumbWrap);
+
+    // Meta Body
+    const body = document.createElement("div");
+    body.className = "card-body";
+
+    const avatarBtn = document.createElement("button");
+    avatarBtn.type = "button";
+    avatarBtn.className = "channel-avatar-btn";
+    avatarBtn.title = `${item.channelName} 채널 프로필 열기`;
+    avatarBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      apiCall("open_channel", item.channelId, state.settings.link_open_mode).catch((err) => {
+        showToast(`프로필 열기 실패: ${err.message}`);
+      });
+    });
+
+    if (item.channelImageUrl) {
+      const avatar = document.createElement("img");
+      avatar.className = "channel-avatar";
+      avatar.draggable = false;
+      avatar.src = item.channelImageUrl;
+      avatar.alt = item.channelName;
+      avatar.loading = "lazy";
+      avatar.referrerPolicy = "no-referrer";
+      avatar.addEventListener("error", () => {
+        avatar.replaceWith(makeAvatarFallback(item.channelName));
+      });
+      avatarBtn.appendChild(avatar);
+    } else {
+      avatarBtn.appendChild(makeAvatarFallback(item.channelName));
+    }
+    body.appendChild(avatarBtn);
+
+    const meta = document.createElement("div");
+    meta.className = "card-meta";
+
+    const titleEl = document.createElement("div");
+    titleEl.className = "stream-title";
+    titleEl.textContent = item.liveTitle || "(제목 없음)";
+    titleEl.title = item.liveTitle || "";
+    meta.appendChild(titleEl);
+
+    const chRow = document.createElement("div");
+    chRow.className = "channel-row";
+    const chName = document.createElement("span");
+    chName.className = "channel-name";
+    chName.textContent = item.channelName;
+    chRow.appendChild(chName);
+
+    if (item.verifiedMark) {
+      const v = document.createElement("span");
+      v.className = "verified-mark";
+      v.textContent = "✓";
+      v.title = item.verifiedMarkType || "인증 채널";
+      chRow.appendChild(v);
+    }
+    meta.appendChild(chRow);
+
+    const tagsRow = document.createElement("div");
+    tagsRow.className = "meta-tags-row";
+    if (item.liveCategoryValue) {
+      const cat = document.createElement("button");
+      cat.type = "button";
+      cat.className = "cat-badge";
+      cat.textContent = item.liveCategoryValue;
+      cat.title = `클릭: '${item.liveCategoryValue}' 카테고리로 탐색`;
+      cat.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const catId = item.liveCategory || item.liveCategoryValue;
+        const catType = item.categoryType || (String(catId).toLowerCase() === "talk" ? "ETC" : "");
+        selectCategory({
+          categoryType: catType,
+          categoryId: catId,
+          categoryValue: item.liveCategoryValue,
+        });
+        showToast(`'${item.liveCategoryValue}' 카테고리로 변경되었습니다.`);
+      });
+      tagsRow.appendChild(cat);
+    }
+
+    const tagsToShow = (item.tags || []).slice(0, 4);
+    for (const t of tagsToShow) {
+      const tagBtn = document.createElement("button");
+      tagBtn.type = "button";
+      tagBtn.className = "stream-tag";
+      tagBtn.textContent = `#${t}`;
+      tagBtn.title = "클릭: 포함 태그 추가 / 우클릭: 제외 태그 추가";
+      tagBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        addTagToFilter(t, false);
+        showToast(`포함 태그에 #${t} 추가됨`);
+      });
+      tagBtn.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        addTagToFilter(t, true);
+        showToast(`제외 태그에 #${t} 추가됨`);
+      });
+      tagsRow.appendChild(tagBtn);
+    }
+    meta.appendChild(tagsRow);
+
+    body.appendChild(meta);
+    card.appendChild(body);
+
+    card.draggable = false;
+    card.addEventListener("pointerdown", (ev) => {
+      if (state.liveMode === "off" || ev.button !== 0 || ev.target.closest("button")) return;
+      state.liveDrag = {
+        pointerId: ev.pointerId,
+        startX: ev.clientX,
+        startY: ev.clientY,
+        item,
+        cardEl: card,
+        active: false,
+        hoverSlot: null,
+      };
+    });
+
+    card.addEventListener("click", () => {
+      if (state.suppressNextCardClick) {
+        state.suppressNextCardClick = false;
+        if (state.smokeMode) {
+          window.__smokeTestDragSuppressedClickCount = (window.__smokeTestDragSuppressedClickCount || 0) + 1;
+        }
+        return;
+      }
+      apiCall("open_live", item.channelId, state.settings.link_open_mode).catch((err) => {
+        showToast(`링크 열기 실패: ${err.message}`);
+      });
+    });
+
+    return card;
+  }
+
+  function makeThumbPlaceholder(isAdult) {
+    const div = document.createElement("div");
+    div.className = isAdult ? "thumb-placeholder adult-lock" : "thumb-placeholder";
+    if (isAdult) {
+      const circle = document.createElement("div");
+      circle.className = "age-circle";
+      circle.textContent = "19";
+      div.appendChild(circle);
+
+      const txt = document.createElement("span");
+      txt.textContent = state.user && state.user.loggedIn
+        ? "연령 제한 방송"
+        : "로그인 후 19금 썸네일 확인";
+      div.appendChild(txt);
+    } else {
+      div.textContent = "썸네일 준비 중";
+    }
+    return div;
+  }
+
+  function makeAvatarFallback(name) {
+    const div = document.createElement("div");
+    div.className = "channel-avatar-fallback";
+    div.textContent = (name || "?").trim().slice(0, 1).toUpperCase();
+    return div;
+  }
+
+  function isNearBottom(el, threshold = BOTTOM_SCROLL_THRESHOLD_PX) {
+    if (!el || el.clientHeight <= 0) return false;
+    return el.scrollTop + el.clientHeight >= el.scrollHeight - threshold;
+  }
+
+  function updateScrollSentinelUi() {
+    const sentinel = $("scrollSentinel");
+    const spinner = $("scrollSentinelSpinner");
+    const textEl = $("scrollSentinelText");
+    const btn = $("scrollLoadMoreBtn");
+    if (!sentinel || !spinner || !textEl || !btn) return;
+
+    const total = state.allFilteredItems.length;
+    const rendered = state.renderedCount;
+    if (total === 0) {
+      sentinel.classList.add("hidden");
+      spinner.classList.add("hidden");
+      btn.classList.add("hidden");
+      textEl.textContent = "";
+      return;
+    }
+
+    sentinel.classList.remove("hidden");
+    if (rendered < total) {
+      if (state.isLoadingMore) {
+        spinner.classList.remove("hidden");
+        btn.classList.add("hidden");
+        textEl.textContent = `다음 페이지 불러오는 중... (${formatNumber(rendered)} / ${formatNumber(total)}개)`;
+      } else {
+        spinner.classList.add("hidden");
+        btn.classList.remove("hidden");
+        textEl.textContent = `아래로 스크롤하면 다음 페이지를 불러옵니다 (${formatNumber(rendered)} / ${formatNumber(total)}개)`;
+      }
+    } else {
+      spinner.classList.add("hidden");
+      btn.classList.add("hidden");
+      textEl.textContent = `모든 방송을 표시했습니다 (총 ${formatNumber(total)}개)`;
+    }
+  }
+
+  function reobserveSentinel() {
+    const sentinel = $("scrollSentinel");
+    if (!state.observer || !sentinel) return;
+    state.observer.unobserve(sentinel);
+    state.observer.observe(sentinel);
+  }
+
+  function renderMoreCards(chunkSize = PAGE_CHUNK_SIZE) {
+    const grid = $("streamGrid");
+    const items = state.allFilteredItems;
+    if (state.renderedCount >= items.length) {
+      updateScrollSentinelUi();
+      return;
+    }
+
+    const end = Math.min(items.length, state.renderedCount + chunkSize);
+    const frag = document.createDocumentFragment();
+    for (let i = state.renderedCount; i < end; i++) {
+      frag.appendChild(buildStreamCard(items[i]));
+    }
+    grid.appendChild(frag);
+    state.renderedCount = end;
+    updateScrollSentinelUi();
+  }
+
+  function ensureViewportFilled() {
+    const mainArea = $("mainScrollArea");
+    if (!mainArea || mainArea.clientHeight <= 0 || state.renderedCount >= state.allFilteredItems.length) {
+      return;
+    }
+    if (mainArea.scrollHeight <= mainArea.clientHeight + BOTTOM_SCROLL_THRESHOLD_PX) {
+      if (requestLoadMoreCards({ immediate: true })) {
+        const gen = state.renderGeneration;
+        requestAnimationFrame(() => {
+          if (gen === state.renderGeneration) ensureViewportFilled();
+        });
+      }
+    }
+  }
+
+  function requestLoadMoreCards(options = {}) {
+    if (state.renderedCount >= state.allFilteredItems.length || state.isLoadingMore) {
+      return false;
+    }
+    if (options.immediate) {
+      renderMoreCards();
+      reobserveSentinel();
+      return true;
+    }
+    state.isLoadingMore = true;
+    updateScrollSentinelUi();
+    const gen = state.renderGeneration;
+    state.loadMoreTimer = setTimeout(() => {
+      state.loadMoreTimer = null;
+      if (gen !== state.renderGeneration) return;
+      state.isLoadingMore = false;
+      renderMoreCards();
+      reobserveSentinel();
+      requestAnimationFrame(() => {
+        if (gen === state.renderGeneration) ensureViewportFilled();
+      });
+    }, LOAD_MORE_DELAY_MS);
+    return true;
+  }
+
+  function renderStreams(items, options = {}) {
+    if (state.loadMoreTimer) {
+      clearTimeout(state.loadMoreTimer);
+      state.loadMoreTimer = null;
+    }
+    state.isLoadingMore = false;
+    state.renderGeneration += 1;
+
+    const preserveScroll = Boolean(options.preserveScroll);
+    const mainArea = $("mainScrollArea");
+    const prevScrollTop = mainArea ? mainArea.scrollTop : 0;
+    const prevRenderedCount = state.renderedCount;
+
+    state.allFilteredItems = items || [];
+    state.renderedCount = 0;
+    const grid = $("streamGrid");
+    grid.innerHTML = "";
+
+    const hasHiddenAdult = !state.user?.loggedIn && state.allFilteredItems.some((x) => x.adultThumbnailHidden);
+    $("adultNoticeBanner").classList.toggle("hidden", !hasHiddenAdult);
+
+    if (state.allFilteredItems.length === 0) {
+      if (state.isFetching) {
+        $("loadingState").classList.remove("hidden");
+        $("emptyState").classList.add("hidden");
+      } else {
+        $("loadingState").classList.add("hidden");
+        $("emptyState").classList.remove("hidden");
+      }
+      updateScrollSentinelUi();
+    } else {
+      $("loadingState").classList.add("hidden");
+      $("emptyState").classList.add("hidden");
+      const initialCount = preserveScroll ? Math.max(PAGE_CHUNK_SIZE, prevRenderedCount) : PAGE_CHUNK_SIZE;
+      renderMoreCards(initialCount);
+    }
+
+    if (mainArea) {
+      if (preserveScroll) {
+        mainArea.scrollTop = Math.min(prevScrollTop, Math.max(0, mainArea.scrollHeight - mainArea.clientHeight));
+      } else {
+        mainArea.scrollTop = 0;
+      }
+    }
+
+    reobserveSentinel();
+    const gen = state.renderGeneration;
+    requestAnimationFrame(() => {
+      if (gen === state.renderGeneration) ensureViewportFilled();
+    });
+  }
+
+  function formatRangeLabel(minV, maxV) {
+    const hasMin = minV !== null && minV !== undefined;
+    const hasMax = maxV !== null && maxV !== undefined;
+    if (hasMin && hasMax) return `시청자 ${formatNumber(minV)}~${formatNumber(maxV)}명`;
+    if (hasMin) return `시청자 ${formatNumber(minV)}명 이상`;
+    if (hasMax) return `시청자 ${formatNumber(maxV)}명 이하`;
+    return "전체";
+  }
+
+  function formatUptimeMaxLabel(maxMins) {
+    if (maxMins === null || maxMins === undefined || maxMins === "") return "";
+    const minsNum = Math.max(0, Number.parseInt(maxMins, 10) || 0);
+    if (minsNum < 60) return `방송 ${minsNum}분 이하`;
+    const hours = Math.floor(minsNum / 60);
+    const mins = minsNum % 60;
+    return mins > 0 ? `방송 ${hours}시간 ${mins}분 이하` : `방송 ${hours}시간 이하`;
+  }
+
+  function willUseLatestFetch(minV, maxV, maxUp) {
+    if (maxUp === null || maxUp === undefined || maxUp === "") return false;
+    const upNum = Math.max(0, Number.parseInt(maxUp, 10) || 0);
+    if (upNum >= 360) return false;
+    if (minV !== null && minV !== undefined && minV >= 100 && upNum > 15) return false;
+    if (upNum > 180 && ((minV !== null && minV !== undefined && minV >= 30) || (maxV !== null && maxV !== undefined))) {
+      return false;
+    }
+    return true;
+  }
+
+  function mulberry32(seed) {
+    let a = (seed >>> 0) || 1;
+    return () => {
+      a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function updateResultSummary(totalFiltered, isPartial = false) {
+    const summaryEl = $("resultSummary");
+    if (!summaryEl) return;
+    if (isPartial) {
+      summaryEl.textContent = `${formatNumber(totalFiltered)}개 방송 표시 (수집 중 · 전체 ${formatNumber(state.totalCached)}개)`;
+      return;
+    }
+    const timeLabel = state.lastUpdatedAt ? ` · ${state.lastUpdatedAt} 갱신` : "";
+    summaryEl.textContent =
+      `${formatNumber(totalFiltered)}개 방송 표시 (전체 ${formatNumber(state.totalCached)}개${timeLabel})`;
+  }
+
+  function applyLocalSearchAndSort(options = {}) {
+    const source = Array.isArray(state.baseFilteredItems) ? state.baseFilteredItems : [];
+    const q = String(state.searchQuery || "").trim().toLowerCase();
+    let list = !q
+      ? source.slice()
+      : source.filter((item) => {
+          const chName = String(item.channelName || "").toLowerCase();
+          const title = String(item.liveTitle || "").toLowerCase();
+          const catVal = String(item.liveCategoryValue || "").toLowerCase();
+          const tags = Array.isArray(item.tags) ? item.tags : [];
+          return (
+            chName.includes(q) ||
+            title.includes(q) ||
+            catVal.includes(q) ||
+            tags.some((t) => String(t || "").toLowerCase().includes(q))
+          );
+        });
+
+    const sortBy = state.filters.sort_by || "popular";
+    if (sortBy === "random") {
+      if (options.reroll || !state.localRandomSeed) {
+        state.localRandomSeed = ((Date.now() ^ Math.floor(Math.random() * 0x7fffffff)) >>> 0) || 1;
+      }
+      const rand = mulberry32(state.localRandomSeed);
+      for (let i = list.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(rand() * (i + 1));
+        const tmp = list[i];
+        list[i] = list[j];
+        list[j] = tmp;
+      }
+    } else if (sortBy === "viewers_asc") {
+      list.sort((a, b) => {
+        const va = Number(a.concurrentUserCount) || 0;
+        const vb = Number(b.concurrentUserCount) || 0;
+        if (va !== vb) return va - vb;
+        const ta = parseOpenTimestampMs(a.openDate);
+        const tb = parseOpenTimestampMs(b.openDate);
+        if (ta !== tb) return tb - ta;
+        return (Number(b.liveId) || 0) - (Number(a.liveId) || 0);
+      });
+    } else if (sortBy === "latest") {
+      list.sort((a, b) => {
+        const ta = parseOpenTimestampMs(a.openDate);
+        const tb = parseOpenTimestampMs(b.openDate);
+        if (ta !== tb) return tb - ta;
+        return (Number(b.liveId) || 0) - (Number(a.liveId) || 0);
+      });
+    } else if (sortBy === "oldest") {
+      list.sort((a, b) => {
+        const ta = parseOpenTimestampMs(a.openDate);
+        const tb = parseOpenTimestampMs(b.openDate);
+        const aMissing = ta <= 0 ? 1 : 0;
+        const bMissing = tb <= 0 ? 1 : 0;
+        if (aMissing !== bMissing) return aMissing - bMissing;
+        if (ta !== tb) return ta - tb;
+        return (Number(a.liveId) || 0) - (Number(b.liveId) || 0);
+      });
+    } else {
+      list.sort((a, b) => {
+        const va = Number(a.concurrentUserCount) || 0;
+        const vb = Number(b.concurrentUserCount) || 0;
+        if (va !== vb) return vb - va;
+        const ta = parseOpenTimestampMs(a.openDate);
+        const tb = parseOpenTimestampMs(b.openDate);
+        if (ta !== tb) return tb - ta;
+        return (Number(b.liveId) || 0) - (Number(a.liveId) || 0);
+      });
+    }
+
+    renderStreams(list, { preserveScroll: Boolean(options.preserveScroll) });
+    updateResultSummary(list.length, Boolean(options.isPartial));
+    return list;
+  }
+
+  function parseMinViewerInput(val) {
+    const digits = String(val || "").replace(/[^\d]/g, "");
+    if (!digits) return 0;
+    const num = Number.parseInt(digits, 10);
+    return Number.isNaN(num) ? 0 : Math.max(0, num);
+  }
+
+  function parseMaxViewerInput(val) {
+    const trimmed = String(val || "").trim();
+    if (trimmed === "" || trimmed === "무제한") return null;
+    const digits = trimmed.replace(/[^\d]/g, "");
+    if (!digits) return null;
+    const num = Number.parseInt(digits, 10);
+    return Number.isNaN(num) ? null : Math.max(0, num);
+  }
+
+  async function runQuery(options = {}) {
+    state.filters.min_viewers = parseMinViewerInput($("minViewersInput").value);
+    state.filters.max_viewers = parseMaxViewerInput($("maxViewersInput").value);
+    highlightMatchingPreset();
+
+    const seq = ++state.querySeq;
+    const payload = {
+      ...state.filters,
+      search_query: "",
+      reroll: Boolean(options.reroll),
+    };
+
+    const run = (async () => {
+      try {
+        state.queryLivesRpcCount += 1;
+        const res = await apiCall("query_lives", payload);
+        if (seq !== state.querySeq) {
+          return res;
+        }
+        state.totalCached = res.totalCached || 0;
+        state.lastUpdatedAt = res.lastUpdatedAt || "";
+        if (res.randomSeed) {
+          state.localRandomSeed = Number(res.randomSeed) || state.localRandomSeed;
+        }
+        $("rangeWarning").classList.toggle("hidden", !res.invalidRange);
+        $("dateRangeWarning").classList.toggle("hidden", !res.invalidDateRange);
+        $("uptimeRangeWarning").classList.toggle("hidden", !res.invalidUptimeRange);
+
+        if (Array.isArray(res.followedChannelIds)) {
+          setFollowedChannelIds(res.followedChannelIds);
+        }
+        state.baseFilteredItems = Array.isArray(res.items) ? res.items : [];
+        applyLocalSearchAndSort({
+          preserveScroll: Boolean(options.preserveScroll),
+          reroll: Boolean(options.reroll),
+          isPartial: Boolean(res.isPartial),
+        });
+
+        if (res.needsFetch && !options.skipAutoFetch && !state.isFetching) {
+          await triggerRefresh(
+            state.filters.talk_only,
+            state.filters.min_viewers,
+            state.filters.max_viewers,
+            state.filters.uptime_max_minutes,
+            state.filters.category_type,
+            state.filters.category_id,
+            state.filters.category_value
+          );
+        }
+        return res;
+      } catch (err) {
+        if (seq !== state.querySeq) {
+          return null;
+        }
+        $("errorBanner").textContent = `목록 조회 중 오류: ${err.message || err}`;
+        $("errorBanner").classList.remove("hidden");
+        return null;
+      }
+    })();
+
+    state.lastQueryPromise = run;
+    return run;
+  }
+
+  async function triggerRefresh(
+    talkOnly,
+    minViewers = null,
+    maxViewers = null,
+    maxUptimeMinutes = state.filters.uptime_max_minutes,
+    categoryType = state.filters.category_type,
+    categoryId = state.filters.category_id,
+    categoryValue = state.filters.category_value
+  ) {
+    applyDateRollover();
+    state.isFetching = true;
+    state.pendingAutoRefresh = false;
+    if (state.filters.auto_refresh_enabled && !state.smokeMode && !isAutoRefreshPausedByRandom()) {
+      const secs = Math.max(15, Math.min(86400, Number.parseInt(state.filters.auto_refresh_seconds, 10) || 60));
+      state.nextAutoRefreshAt = Date.now() + secs * 1000;
+    }
+    $("errorBanner").classList.add("hidden");
+    $("refreshIcon").classList.add("spinning");
+    $("progressBanner").classList.remove("hidden");
+
+    const minV = minViewers === undefined ? null : minViewers;
+    const maxV = maxViewers === undefined ? null : maxViewers;
+    const maxUp = maxUptimeMinutes === undefined ? null : maxUptimeMinutes;
+    const catType = String(categoryType || "").trim();
+    const catId = String(categoryId || "").trim();
+    const catLabel = String(categoryValue || catId || (talkOnly ? "talk" : "")).trim();
+    const useLatest = willUseLatestFetch(minV, maxV, maxUp);
+    const rangeLabel = formatRangeLabel(minV, maxV);
+    const upLabel = formatUptimeMaxLabel(maxUp);
+    const modePrefix = catLabel ? `${catLabel} ` : "";
+    const hasFilterRange = minV !== null || maxV !== null;
+
+    if (useLatest && upLabel) {
+      $("progressText").textContent = `${modePrefix}${upLabel} 방송만 빠르게 수집 중...`;
+    } else {
+      $("progressText").textContent = hasFilterRange
+        ? `${modePrefix}${rangeLabel} 방송만 빠르게 수집 중...`
+        : `${modePrefix}라이브 목록을 불러오는 중...`;
+    }
+    $("progressBarFill").style.width = "12%";
+
+    if (state.allFilteredItems.length === 0) {
+      $("emptyState").classList.add("hidden");
+      $("loadingState").classList.remove("hidden");
+      if (useLatest && upLabel) {
+        $("loadingTitle").textContent = `${modePrefix}${upLabel} 방송을 불러오는 중...`;
+      } else {
+        $("loadingTitle").textContent = hasFilterRange
+          ? `${modePrefix}${rangeLabel} 방송을 불러오는 중...`
+          : `${modePrefix}조건에 맞는 방송을 불러오는 중...`;
+      }
+    }
+
+    await apiCall(
+      "refresh_lives",
+      Boolean(talkOnly),
+      minV,
+      maxV,
+      maxUp,
+      null,
+      catType,
+      catId,
+      catLabel
+    );
+    startProgressPolling();
+  }
+
+  function startProgressPolling() {
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    state.lastPartialRevision = -1;
+    let partialQueryBusy = false;
+    state.pollTimer = setInterval(async () => {
+      try {
+        const prog = await apiCall("get_fetch_progress");
+        const count = prog.count || 0;
+        const pages = prog.pages || 0;
+        if (prog.fetching) {
+          const isLatest = prog.strategy === "latest";
+          const isCat = Boolean(prog.categoryId) || prog.mode === "talk";
+          const catPrefix = prog.categoryLabel
+            ? `${prog.categoryLabel} `
+            : (prog.mode === "talk" ? "talk " : "");
+          const maxUp = prog.maxUptimeMinutes;
+          const estMax = isLatest
+            ? isCat
+              ? Math.max(2, Math.ceil(((maxUp || 10) + 3) / 8))
+              : Math.max(3, Math.ceil(((maxUp || 10) + 3) / 2))
+            : isCat
+              ? 8
+              : 55;
+          const pct = Math.min(92, Math.max(12, Math.round((pages / estMax) * 100)));
+          $("progressBarFill").style.width = `${pct}%`;
+          if (isLatest) {
+            const upLabel = formatUptimeMaxLabel(maxUp);
+            const prefix = `${catPrefix}${upLabel ? `${upLabel} ` : ""}`;
+            $("progressText").textContent =
+              `${prefix}라이브 수집 중... ${formatNumber(count)}개 (${pages}페이지)`;
+          } else {
+            const rangeLabel = formatRangeLabel(prog.minViewers, prog.maxViewers);
+            const hasRange = prog.minViewers !== null || prog.maxViewers !== null;
+            const prefix = `${catPrefix}${hasRange ? `${rangeLabel} ` : ""}`;
+            $("progressText").textContent =
+              `${prefix}라이브 수집 중... ${formatNumber(count)}개 (${pages}페이지)`;
+          }
+          const partialRev = prog.partialRevision || 0;
+          if (!partialQueryBusy && partialRev > 0 && partialRev > state.lastPartialRevision) {
+            state.lastPartialRevision = partialRev;
+            partialQueryBusy = true;
+            runQuery({ skipAutoFetch: true, preserveScroll: state.renderedCount > 0 })
+              .catch(() => {})
+              .finally(() => {
+                partialQueryBusy = false;
+              });
+          }
+          return;
+        }
+
+        clearInterval(state.pollTimer);
+        state.pollTimer = null;
+        state.isFetching = false;
+        $("refreshIcon").classList.remove("spinning");
+        $("progressBanner").classList.add("hidden");
+
+        if (prog.error) {
+          $("errorBanner").textContent = prog.error;
+          $("errorBanner").classList.remove("hidden");
+          renderStreams(state.allFilteredItems, { preserveScroll: true });
+          return;
+        }
+
+        if (prog.revision !== state.lastFetchRevision) {
+          state.lastFetchRevision = prog.revision;
+          const mainArea = $("mainScrollArea");
+          const shouldPreserve = Boolean(mainArea && mainArea.scrollTop > 40 && state.renderedCount > 0);
+          await runQuery({ skipAutoFetch: true, preserveScroll: shouldPreserve });
+        } else {
+          renderStreams(state.allFilteredItems, { preserveScroll: true });
+        }
+      } catch (err) {
+        clearInterval(state.pollTimer);
+        state.pollTimer = null;
+        state.isFetching = false;
+        $("refreshIcon").classList.remove("spinning");
+        $("progressBanner").classList.add("hidden");
+        renderStreams(state.allFilteredItems, { preserveScroll: true });
+      }
+    }, 250);
+  }
+
+  async function blockChannel(item) {
+    const res = await apiCall("block_channel", {
+      channelId: item.channelId,
+      channelName: item.channelName,
+      channelImageUrl: item.channelImageUrl || "",
+    });
+    state.blockedChannels = res.blockedChannels || {};
+    updateBlockedBadge();
+    await runQuery({ skipAutoFetch: true, preserveScroll: true });
+    showToast(`${item.channelName} 채널이 차단되었습니다.`, "실행 취소", async () => {
+      const undoRes = await apiCall("unblock_channel", item.channelId);
+      state.blockedChannels = undoRes.blockedChannels || {};
+      updateBlockedBadge();
+      await runQuery({ skipAutoFetch: true, preserveScroll: true });
+    });
+  }
+
+  function renderBlockedModalList() {
+    const container = $("blockedListContainer");
+    const q = $("blockedSearchInput").value.trim().toLowerCase();
+    const entries = Object.values(state.blockedChannels || {}).filter((ch) => {
+      if (!q) return true;
+      return (ch.channelName || "").toLowerCase().includes(q) || (ch.channelId || "").toLowerCase().includes(q);
+    });
+
+    container.innerHTML = "";
+    if (!entries.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.style.margin = "24px auto";
+      empty.innerHTML = "<p>차단된 채널이 없습니다.</p>";
+      container.appendChild(empty);
+      return;
+    }
+
+    for (const ch of entries) {
+      const row = document.createElement("div");
+      row.className = "blocked-item";
+
+      const left = document.createElement("div");
+      left.className = "blocked-item-left";
+
+      if (ch.channelImageUrl) {
+        const img = document.createElement("img");
+        img.className = "channel-avatar";
+        img.src = ch.channelImageUrl;
+        img.alt = ch.channelName;
+        img.referrerPolicy = "no-referrer";
+        left.appendChild(img);
+      } else {
+        left.appendChild(makeAvatarFallback(ch.channelName));
+      }
+
+      const info = document.createElement("div");
+      const name = document.createElement("div");
+      name.className = "blocked-item-name";
+      name.textContent = ch.channelName;
+      info.appendChild(name);
+
+      if (ch.blockedAt) {
+        const dt = document.createElement("div");
+        dt.className = "blocked-item-date";
+        dt.textContent = `차단일: ${ch.blockedAt}`;
+        info.appendChild(dt);
+      }
+      left.appendChild(info);
+      row.appendChild(left);
+
+      const unblockBtn = document.createElement("button");
+      unblockBtn.type = "button";
+      unblockBtn.className = "btn btn-secondary";
+      unblockBtn.style.height = "30px";
+      unblockBtn.textContent = "차단 해제";
+      unblockBtn.addEventListener("click", async () => {
+        const res = await apiCall("unblock_channel", ch.channelId);
+        state.blockedChannels = res.blockedChannels || {};
+        updateBlockedBadge();
+        renderBlockedModalList();
+        await runQuery({ skipAutoFetch: true, preserveScroll: true });
+      });
+      row.appendChild(unblockBtn);
+
+      container.appendChild(row);
+    }
+  }
+
+  function openBlockedModal() {
+    $("blockedSearchInput").value = "";
+    renderBlockedModalList();
+    $("blockedModal").classList.remove("hidden");
+  }
+
+  function closeBlockedModal() {
+    $("blockedModal").classList.add("hidden");
+  }
+
+  function openLoginModal() {
+    $("loginStatusBox").classList.add("hidden");
+    $("loginModal").classList.remove("hidden");
+  }
+
+  function closeLoginModal() {
+    $("loginModal").classList.add("hidden");
+    if (state.loginPollTimer) {
+      clearInterval(state.loginPollTimer);
+      state.loginPollTimer = null;
+    }
+  }
+
+  function showAlertModal(title, message) {
+    $("alertModalTitle").textContent = title || "설정 불가";
+    $("alertModalMessage").textContent = message || "";
+    $("alertModal").classList.remove("hidden");
+    $("alertModalConfirmBtn").focus();
+  }
+
+  function closeAlertModal() {
+    $("alertModal").classList.add("hidden");
+  }
+
+  function openConfirmModal({ title = "확인", message = "", confirmLabel = "확인", onConfirm = null }) {
+    $("confirmModalTitle").textContent = title;
+    $("confirmModalMessage").textContent = message;
+    $("confirmOkBtn").textContent = confirmLabel;
+    state.confirmCallback = typeof onConfirm === "function" ? onConfirm : null;
+    $("confirmModal").classList.remove("hidden");
+    $("confirmCancelBtn").focus();
+  }
+
+  function closeConfirmModal() {
+    $("confirmModal").classList.add("hidden");
+    state.confirmCallback = null;
+  }
+
+  function promptResetAllFilters() {
+    openConfirmModal({
+      title: "설정 초기화",
+      message: "모든 탐색 필터를 기본값으로 초기화하시겠습니까?\n(저장된 커스텀 태그와 화면·링크 설정은 유지됩니다.)",
+      confirmLabel: "초기화",
+      onConfirm: async () => {
+        closeConfirmModal();
+        await resetAllFilters();
+        showToast("탐색 필터가 초기화되었습니다.");
+      },
+    });
+  }
+
+  function applyThemeAndAccent() {
+    const theme = state.settings.theme === "light" ? "light" : "dark";
+    const validAccents = ["green", "blue", "violet", "amber", "rose"];
+    const accent = validAccents.includes(state.settings.accent_color) ? state.settings.accent_color : "green";
+    state.settings.theme = theme;
+    state.settings.accent_color = accent;
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.dataset.accent = accent;
+  }
+
+  function syncSidebarCollapseUi() {
+    const collapsed = Boolean(state.settings.sidebar_collapsed);
+    const sidebar = $("filterSidebar");
+    const toggleBtn = $("toggleSidebarBtn");
+    if (sidebar) sidebar.classList.toggle("collapsed", collapsed);
+    if (toggleBtn) toggleBtn.title = collapsed ? "탐색 필터 펼치기" : "탐색 필터 접기";
+    if (collapsed) hideTagsetPopover();
+    if (state.liveMode !== "off") scheduleLiveLayoutSync();
+  }
+
+  function getLiveSlotCount() {
+    const raw = Number.parseInt(state.settings.live_slot_count, 10);
+    return raw === 1 || raw === 2 || raw === 3 ? raw : 2;
+  }
+
+  function resolveAutoLiveLayout(width = window.innerWidth, height = window.innerHeight) {
+    const w = Number(width) || 0;
+    const h = Math.max(1, Number(height) || 1);
+    return w / h >= LIVE_AUTO_ASPECT_RATIO ? "horizontal" : "vertical";
+  }
+
+  function resolveDesiredLiveLayout(width = window.innerWidth, height = window.innerHeight) {
+    const pref = state.settings.live_layout_mode;
+    if (pref === "horizontal" || pref === "vertical") return pref;
+    return resolveAutoLiveLayout(width, height);
+  }
+
+  function syncLiveSlotCountUi() {
+    const count = getLiveSlotCount();
+    const stage = $("liveStage");
+    if (stage) stage.dataset.slotCount = String(count);
+    for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
+      const slotEl = $(`liveSlot${idx}`);
+      const visible = idx < count;
+      if (slotEl) slotEl.classList.toggle("hidden", !visible);
+      if (!visible) {
+        state.liveFollowSeq[idx] += 1;
+        state.liveSlots[idx] = null;
+        slotEl?.classList.remove("drop-hover");
+      }
+      renderLiveSlotUi(idx);
+    }
+  }
+
+  function getLiveLayoutPayload() {
+    const count = getLiveSlotCount();
+    const slots = [];
+    for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
+      if (idx >= count) {
+        slots.push(null);
+        continue;
+      }
+      const rect = $(`liveSlotBody${idx}`)?.getBoundingClientRect();
+      slots.push(
+        rect ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height } : null
+      );
+    }
+    return {
+      viewportWidth: window.innerWidth || 0,
+      viewportHeight: window.innerHeight || 0,
+      slots,
+    };
+  }
+
+  function scheduleLiveLayoutSync() {
+    if (state.liveMode === "off") return;
+    if (state.liveLayoutRaf) return;
+    state.liveLayoutRaf = requestAnimationFrame(() => {
+      state.liveLayoutRaf = null;
+      if (state.liveMode === "off") return;
+      apiCall("update_live_layout", getLiveLayoutPayload()).catch(() => {});
+    });
+  }
+
+  function formatLatencySpeed(speed) {
+    const num = Number(speed);
+    const safe = Number.isFinite(num) ? Math.max(1.05, Math.min(1.5, Math.round(num * 20) / 20)) : 1.1;
+    const str = safe.toFixed(2).replace(/0$/, "");
+    return `${str}x`;
+  }
+
+  function renderLiveSlotLatencyUi(slotIdx) {
+    const info = state.liveSlots[slotIdx];
+    const latEl = $(`liveSlotLatency${slotIdx}`);
+    const catchBtn = $(`liveSlotCatchup${slotIdx}`);
+    const active = Boolean(info && info.channelId);
+
+    if (catchBtn) {
+      catchBtn.classList.toggle("hidden", !active);
+    }
+    if (!latEl) return;
+    latEl.classList.toggle("hidden", !active);
+    latEl.classList.remove("latency-normal", "latency-warn", "latency-danger");
+    if (!active) {
+      latEl.textContent = "--";
+      latEl.title = "실시간 지연시간";
+      return;
+    }
+    const stats = info.latencyStats;
+    const latSec = stats && typeof stats.latencySec === "number" ? stats.latencySec : null;
+    if (latSec === null || Number.isNaN(latSec)) {
+      latEl.textContent = "--";
+      latEl.title = "지연시간 측정 중...";
+      return;
+    }
+    const displayText = `${latSec.toFixed(1)}s`;
+    latEl.textContent = stats.catchingUp ? `${displayText}(${stats.playbackRate || 1}x)` : displayText;
+    if (latSec < 5) {
+      latEl.classList.add("latency-normal");
+    } else if (latSec < 10) {
+      latEl.classList.add("latency-warn");
+    } else {
+      latEl.classList.add("latency-danger");
+    }
+    const tipParts = [`지연시간: ${latSec.toFixed(1)}초`];
+    if (typeof stats.bufferSec === "number") tipParts.push(`버퍼: ${stats.bufferSec.toFixed(1)}초`);
+    if (stats.resolution) tipParts.push(`화질: ${stats.resolution}${stats.fps ? `@${stats.fps}` : ""}`);
+    if (typeof stats.bitrate === "number") tipParts.push(`비트레이트: ${formatNumber(stats.bitrate)} Kbps`);
+    if (stats.catchingUp) tipParts.push(`보정 중 (${stats.playbackRate || 1}x)`);
+    latEl.title = tipParts.join(" · ");
+  }
+
+  function renderLiveSlotUi(slotIdx) {
+    const info = state.liveSlots[slotIdx];
+    const slotEl = $(`liveSlot${slotIdx}`);
+    const titleEl = $(`liveSlotTitle${slotIdx}`);
+    const followBtn = $(`liveSlotFollow${slotIdx}`);
+    const notifyBtn = $(`liveSlotNotify${slotIdx}`);
+    const reloadBtn = $(`liveSlotReload${slotIdx}`);
+    const openBtn = $(`liveSlotOpen${slotIdx}`);
+    const closeBtn = $(`liveSlotClose${slotIdx}`);
+    const promptTitleEl = $(`liveSlotPromptTitle${slotIdx}`);
+    const promptSubEl = $(`liveSlotPromptSub${slotIdx}`);
+    const active = Boolean(info && info.channelId);
+
+    if (slotEl) slotEl.classList.toggle("active", active);
+    if (titleEl) {
+      if (active) {
+        const titlePart = info.liveTitle ? ` — ${info.liveTitle}` : "";
+        titleEl.textContent = `${info.channelName || info.channelId}${titlePart}`;
+        titleEl.title = titleEl.textContent;
+      } else {
+        titleEl.textContent = "비어 있음";
+        titleEl.title = "";
+      }
+    }
+
+    renderLiveSlotLatencyUi(slotIdx);
+
+    const loggedIn = Boolean(state.user && state.user.loggedIn);
+    const fState = active ? (info.followState || "not_following") : "not_following";
+    const isFollowing = active && loggedIn && fState === "following";
+    const isFollowBusy = Boolean(active && info.followBusy);
+
+    if (followBtn) {
+      followBtn.classList.toggle("hidden", !active);
+      if (active) {
+        const isLoading = loggedIn && fState === "loading";
+
+        followBtn.classList.toggle("following", isFollowing);
+        followBtn.disabled = isLoading || isFollowBusy;
+        if (isFollowBusy) {
+          followBtn.textContent = isFollowing ? "해제 중..." : "처리 중...";
+          followBtn.title = "요청 처리 중";
+        } else if (isLoading) {
+          followBtn.textContent = "확인 중...";
+          followBtn.title = "팔로우 상태 확인 중";
+        } else if (isFollowing) {
+          followBtn.textContent = "언팔로우";
+          followBtn.title = `${info.channelName || info.channelId} 언팔로우`;
+        } else {
+          followBtn.textContent = "팔로우";
+          followBtn.title = loggedIn ? `${info.channelName || info.channelId} 팔로우` : "로그인 후 팔로우";
+        }
+      } else {
+        followBtn.classList.remove("following");
+        followBtn.disabled = false;
+        followBtn.textContent = "팔로우";
+        followBtn.title = "채널 팔로우";
+      }
+    }
+
+    if (notifyBtn) {
+      const showNotify = active && isFollowing;
+      notifyBtn.classList.toggle("hidden", !showNotify);
+      if (showNotify) {
+        const isNotifyLoading = info.notifyState === "loading";
+        const isNotifyOn = info.notifyState === true;
+        const isNotifyBusy = Boolean(info.notifyBusy) || isFollowBusy;
+        const iconMode = isNotifyOn ? "on" : "off";
+        if (notifyBtn.dataset.iconMode !== iconMode) {
+          notifyBtn.dataset.iconMode = iconMode;
+          notifyBtn.replaceChildren(makeBellIconSvg(isNotifyOn));
+        }
+        notifyBtn.classList.toggle("notifying", isNotifyOn);
+        notifyBtn.disabled = isNotifyLoading || isNotifyBusy;
+        notifyBtn.setAttribute("aria-pressed", isNotifyOn ? "true" : "false");
+        if (isNotifyBusy) {
+          notifyBtn.title = "알림 설정 변경 중...";
+        } else if (isNotifyLoading) {
+          notifyBtn.title = "알림 설정 확인 중...";
+        } else if (isNotifyOn) {
+          notifyBtn.title = "방송 알림 켜짐 (클릭하여 끄기)";
+        } else {
+          notifyBtn.title = "방송 알림 꺼짐 (클릭하여 켜기)";
+        }
+      } else {
+        notifyBtn.classList.remove("notifying");
+        notifyBtn.disabled = false;
+        notifyBtn.setAttribute("aria-pressed", "false");
+        notifyBtn.title = "방송 알림 설정";
+        if (notifyBtn.dataset.iconMode !== "off") {
+          notifyBtn.dataset.iconMode = "off";
+          notifyBtn.replaceChildren(makeBellIconSvg(false));
+        }
+      }
+    }
+
+    [reloadBtn, openBtn, closeBtn].forEach((btn) => {
+      if (btn) btn.classList.toggle("hidden", !active);
+    });
+    if (promptTitleEl) {
+      promptTitleEl.textContent = active
+        ? "여기에 놓으면 방송이 교체됩니다"
+        : "여기에 방송을 끌어다 놓으세요";
+    }
+    if (promptSubEl) {
+      const sideLabel = state.liveMode === "vertical" ? "위쪽" : "왼쪽";
+      promptSubEl.textContent = active
+        ? `현재 재생 중: ${info.channelName || info.channelId} (이전 방송은 자동으로 꺼집니다)`
+        : `${sideLabel} 방송 카드를 누른 채로 이 창에 놓으면 라이브가 재생됩니다`;
+    }
+  }
+
+  async function fetchLiveSlotFollowStatus(slotIdx, channelId) {
+    const seq = ++state.liveFollowSeq[slotIdx];
+    const current = state.liveSlots[slotIdx];
+    if (!current || current.channelId !== channelId) return;
+
+    if (!state.user || !state.user.loggedIn) {
+      current.followState = "not_following";
+      current.notifyState = false;
+      renderLiveSlotUi(slotIdx);
+      return;
+    }
+
+    const knownInSet = state.followedChannelIds.has(channelId);
+    if (knownInSet) {
+      current.followState = "following";
+      if (typeof current.notifyState !== "boolean") current.notifyState = "loading";
+    } else if (current.followState !== "following") {
+      current.followState = "loading";
+      current.notifyState = "loading";
+    }
+    renderLiveSlotUi(slotIdx);
+    try {
+      const res = await apiCall("get_channel_follow_status", channelId);
+      const latest = state.liveSlots[slotIdx];
+      if (!latest || latest.channelId !== channelId || state.liveFollowSeq[slotIdx] !== seq) return;
+      if (res && res.loggedIn === false) {
+        latest.followState = "not_following";
+        latest.notifyState = false;
+      } else {
+        if (Array.isArray(res?.followedChannelIds)) {
+          setFollowedChannelIds(res.followedChannelIds);
+        }
+        if (res && res.ok) {
+          if (res.known === true || res.following === true) {
+            const isFollowing = Boolean(res.following);
+            latest.followState = isFollowing ? "following" : "not_following";
+            if (!isFollowing) {
+              latest.notifyState = false;
+            } else if (typeof res.notification === "boolean") {
+              latest.notifyState = res.notification;
+            } else if (latest.notifyState === "loading") {
+              latest.notifyState = false;
+            }
+            applyFollowedChannelMembership(channelId, isFollowing);
+            syncCardFollowButtons(channelId);
+          } else {
+            const fallbackFollowed = state.followedChannelIds.has(channelId);
+            latest.followState = fallbackFollowed ? "following" : "not_following";
+            latest.notifyState = fallbackFollowed && typeof res.notification === "boolean" ? res.notification : false;
+            syncCardFollowButtons(channelId);
+          }
+        } else {
+          const fallbackFollowed = state.followedChannelIds.has(channelId);
+          latest.followState = fallbackFollowed ? "following" : "not_following";
+          if (!fallbackFollowed) {
+            latest.notifyState = false;
+          } else if (latest.notifyState === "loading") {
+            latest.notifyState = false;
+          }
+        }
+      }
+    } catch {
+      const latest = state.liveSlots[slotIdx];
+      if (!latest || latest.channelId !== channelId || state.liveFollowSeq[slotIdx] !== seq) return;
+      const fallbackFollowed = state.followedChannelIds.has(channelId);
+      latest.followState = fallbackFollowed ? "following" : "not_following";
+      if (!fallbackFollowed || latest.notifyState === "loading") {
+        latest.notifyState = false;
+      }
+    }
+    renderLiveSlotUi(slotIdx);
+  }
+
+  window.__onLiveSlotFollowDetected = (slotIdx, channelId, following, notification = null) => {
+    if (!channelId || typeof following !== "boolean") return;
+    if (!state.user || !state.user.loggedIn) return;
+    applyFollowedChannelMembership(channelId, following);
+    syncCardFollowButtons(channelId);
+    const nextState = following ? "following" : "not_following";
+    for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
+      const slot = state.liveSlots[idx];
+      if (slot && slot.channelId === channelId && !slot.followBusy) {
+        if (idx === slotIdx) {
+          state.liveFollowSeq[idx] += 1;
+        }
+        slot.followState = nextState;
+        if (!following) {
+          slot.notifyState = false;
+        } else if (typeof notification === "boolean" && !slot.notifyBusy) {
+          slot.notifyState = notification;
+        }
+        renderLiveSlotUi(idx);
+      }
+    }
+    if (state.filters.follow_filter !== "all") {
+      runQuery({ skipAutoFetch: true, preserveScroll: true });
+    }
+  };
+
+  window.__onFollowedListSynced = (channelIds) => {
+    if (!state.user || !state.user.loggedIn || !Array.isArray(channelIds)) return;
+    setFollowedChannelIds(channelIds);
+    syncCardFollowButtons();
+    for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
+      const slot = state.liveSlots[idx];
+      if (slot && slot.channelId && !slot.followBusy && state.followedChannelIds.has(slot.channelId)) {
+        if (slot.followState !== "following") {
+          slot.followState = "following";
+          renderLiveSlotUi(idx);
+        }
+      }
+    }
+    if (state.filters.follow_filter !== "all") {
+      runQuery({ skipAutoFetch: true, preserveScroll: true });
+    }
+  };
+
+  window.__onLiveSlotLatency = (slotIdx, channelId, stats) => {
+    const info = state.liveSlots[slotIdx];
+    if (!info || info.channelId !== channelId || !stats || typeof stats !== "object") return;
+    info.latencyStats = stats;
+    renderLiveSlotLatencyUi(slotIdx);
+  };
+
+  function refreshAllLiveSlotFollows() {
+    for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
+      const slot = state.liveSlots[idx];
+      if (slot && slot.channelId) {
+        fetchLiveSlotFollowStatus(idx, slot.channelId);
+      } else {
+        renderLiveSlotUi(idx);
+      }
+    }
+  }
+
+  async function executeLiveSlotFollowToggle(slotIdx, nextFollow) {
+    const info = state.liveSlots[slotIdx];
+    if (!info || !info.channelId || info.followBusy) return;
+    const cid = info.channelId;
+    const chName = info.channelName || cid;
+    info.followBusy = true;
+    state.followPendingChannels.add(cid);
+    syncCardFollowButtons(cid);
+    renderLiveSlotUi(slotIdx);
+
+    try {
+      const res = await apiCall("set_channel_follow", cid, nextFollow);
+      if (res && res.loggedIn === false) {
+        applyFollowedChannelMembership(cid, false);
+        if (state.liveSlots[slotIdx]?.channelId === cid) {
+          state.liveSlots[slotIdx].followState = "not_following";
+        }
+        showToast("로그인이 필요합니다.");
+        openLoginModal();
+        return;
+      }
+      if (!res || !res.ok) {
+        showToast(res?.error || (nextFollow ? "팔로우 요청에 실패했습니다." : "언팔로우 요청에 실패했습니다."));
+        return;
+      }
+
+      if (Array.isArray(res.followedChannelIds)) {
+        setFollowedChannelIds(res.followedChannelIds);
+      } else {
+        applyFollowedChannelMembership(cid, Boolean(res.following));
+      }
+      const appliedState = res.following ? "following" : "not_following";
+      const nextNotif = res.following ? (typeof res.notification === "boolean" ? res.notification : true) : false;
+      for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
+        if (state.liveSlots[idx] && state.liveSlots[idx].channelId === cid) {
+          state.liveFollowSeq[idx] += 1;
+          state.liveSlots[idx].followState = appliedState;
+          state.liveSlots[idx].notifyState = nextNotif;
+          renderLiveSlotUi(idx);
+        }
+      }
+      if (res.following) {
+        showToast(
+          res.autoNotificationDisabled
+            ? `${chName} 채널을 팔로우했습니다. (알림 자동 해제됨)`
+            : `${chName} 채널을 팔로우했습니다.`
+        );
+      } else {
+        showToast(`${chName} 채널을 언팔로우했습니다.`);
+      }
+      if (state.filters.follow_filter !== "all") {
+        await runQuery({ skipAutoFetch: true, preserveScroll: true });
+      }
+    } catch (err) {
+      showToast(`팔로우 상태 변경 실패: ${err.message || err}`);
+    } finally {
+      state.followPendingChannels.delete(cid);
+      syncCardFollowButtons(cid);
+      if (state.liveSlots[slotIdx] && state.liveSlots[slotIdx].channelId === cid) {
+        state.liveSlots[slotIdx].followBusy = false;
+        renderLiveSlotUi(slotIdx);
+      }
+    }
+  }
+
+  function handleLiveSlotFollowClick(slotIdx) {
+    const info = state.liveSlots[slotIdx];
+    if (!info || !info.channelId || info.followBusy) return;
+    if (!state.user || !state.user.loggedIn) {
+      showToast("팔로우하려면 네이버 로그인이 필요합니다.");
+      openLoginModal();
+      return;
+    }
+    if (info.followState === "loading") return;
+    if (info.followState === "following") {
+      const cid = info.channelId;
+      const chName = info.channelName || cid;
+      openConfirmModal({
+        title: "언팔로우 확인",
+        message: `'${chName}' 채널을 언팔로우하시겠습니까?`,
+        confirmLabel: "언팔로우",
+        onConfirm: async () => {
+          closeConfirmModal();
+          if (state.liveSlots[slotIdx]?.channelId === cid) {
+            await executeLiveSlotFollowToggle(slotIdx, false);
+          }
+        },
+      });
+      return;
+    }
+    executeLiveSlotFollowToggle(slotIdx, true);
+  }
+
+  async function handleLiveSlotNotifyClick(slotIdx) {
+    const info = state.liveSlots[slotIdx];
+    if (!info || !info.channelId || info.followBusy || info.notifyBusy) return;
+    if (!state.user || !state.user.loggedIn) {
+      showToast("알림 설정을 변경하려면 네이버 로그인이 필요합니다.");
+      openLoginModal();
+      return;
+    }
+    if (info.followState !== "following" || info.notifyState === "loading") return;
+
+    const cid = info.channelId;
+    const chName = info.channelName || cid;
+    const nextNotify = !(info.notifyState === true);
+    info.notifyBusy = true;
+    renderLiveSlotUi(slotIdx);
+
+    try {
+      const res = await apiCall("set_channel_notification", cid, nextNotify);
+      if (res && res.loggedIn === false) {
+        showToast("로그인이 필요합니다.");
+        openLoginModal();
+        return;
+      }
+      if (!res || !res.ok) {
+        showToast(res?.error || "알림 설정 변경에 실패했습니다.");
+        return;
+      }
+      const applied = typeof res.notification === "boolean" ? res.notification : nextNotify;
+      for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
+        if (state.liveSlots[idx] && state.liveSlots[idx].channelId === cid) {
+          state.liveSlots[idx].notifyState = applied;
+          renderLiveSlotUi(idx);
+        }
+      }
+      showToast(applied ? `${chName} 방송 알림을 켰습니다.` : `${chName} 방송 알림을 껐습니다.`);
+    } catch (err) {
+      showToast(`알림 설정 변경 실패: ${err.message || err}`);
+    } finally {
+      if (state.liveSlots[slotIdx] && state.liveSlots[slotIdx].channelId === cid) {
+        state.liveSlots[slotIdx].notifyBusy = false;
+        renderLiveSlotUi(slotIdx);
+      }
+    }
+  }
+
+  function renderLiveDragGhost(item) {
+    const ghost = $("liveDragGhost");
+    if (!ghost) return;
+    ghost.innerHTML = "";
+    if (item.thumbnailUrl) {
+      const thumb = document.createElement("img");
+      thumb.className = "live-drag-ghost-thumb";
+      thumb.src = item.thumbnailUrl;
+      thumb.alt = "";
+      thumb.referrerPolicy = "no-referrer";
+      ghost.appendChild(thumb);
+    }
+    const meta = document.createElement("div");
+    meta.className = "live-drag-ghost-meta";
+    const ch = document.createElement("div");
+    ch.className = "live-drag-ghost-channel";
+    ch.textContent = item.channelName || item.channelId;
+    const ti = document.createElement("div");
+    ti.className = "live-drag-ghost-title";
+    ti.textContent = item.liveTitle || "치지직 라이브";
+    meta.appendChild(ch);
+    meta.appendChild(ti);
+    ghost.appendChild(meta);
+  }
+
+  function positionLiveDragGhost(clientX, clientY) {
+    const ghost = $("liveDragGhost");
+    if (!ghost) return;
+    const x = Math.min(Math.max(8, clientX + 14), Math.max(8, window.innerWidth - 270));
+    const y = Math.min(Math.max(8, clientY + 14), Math.max(8, window.innerHeight - 60));
+    ghost.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+  }
+
+  function hitTestLiveSlot(clientX, clientY) {
+    if (state.liveMode === "off") return null;
+    const count = getLiveSlotCount();
+    for (let idx = 0; idx < count; idx += 1) {
+      const el = $(`liveSlot${idx}`);
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      if (
+        rect.width > 0 &&
+        rect.height > 0 &&
+        clientX >= rect.left &&
+        clientX <= rect.right &&
+        clientY >= rect.top &&
+        clientY <= rect.bottom
+      ) {
+        return idx;
+      }
+    }
+    return null;
+  }
+
+  function clearDragVisuals() {
+    document.body.classList.remove("live-dragging");
+    $("liveStage")?.classList.remove("live-dragging");
+    for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
+      $(`liveSlot${idx}`)?.classList.remove("drop-hover");
+    }
+    $("liveDragGhost")?.classList.add("hidden");
+  }
+
+  async function setLiveModeLayout(targetMode) {
+    const next = targetMode === "horizontal" || targetMode === "vertical" ? targetMode : "off";
+    if (next === state.liveMode) return;
+    const prevMode = state.liveMode;
+    state.liveMode = next;
+    state.liveDrag = null;
+    clearDragVisuals();
+
+    const isActive = next !== "off";
+    document.body.classList.toggle("live-mode", isActive);
+    document.body.classList.toggle("live-mode-horizontal", next === "horizontal");
+    document.body.classList.toggle("live-mode-vertical", next === "vertical");
+    const shell = $("appShell");
+    if (shell) {
+      shell.classList.toggle("live-mode", isActive);
+      shell.classList.toggle("live-mode-horizontal", next === "horizontal");
+      shell.classList.toggle("live-mode-vertical", next === "vertical");
+    }
+    $("liveStage")?.classList.toggle("hidden", !isActive);
+
+    const toggleBtn = $("liveModeToggleBtn");
+    if (toggleBtn) {
+      toggleBtn.classList.toggle("active", isActive);
+      toggleBtn.setAttribute("aria-pressed", isActive ? "true" : "false");
+    }
+
+    const slotCount = getLiveSlotCount();
+    if (!isActive) {
+      for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
+        state.liveFollowSeq[idx] += 1;
+        state.liveSlots[idx] = null;
+      }
+      syncLiveSlotCountUi();
+      const p = apiCall("set_live_mode", false, null, "off", slotCount).catch((err) => {
+        showToast(`라이브 모드 종료 실패: ${err.message || err}`);
+      });
+      state.liveTogglePromise = p;
+      await p;
+      ensureViewportFilled();
+      return;
+    }
+
+    syncLiveSlotCountUi();
+    const p = new Promise((resolve) => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(resolve);
+      });
+    }).then(() =>
+      apiCall("set_live_mode", true, getLiveLayoutPayload(), next, slotCount).catch((err) => {
+        showToast(`라이브 모드 전환 실패: ${err.message || err}`);
+      })
+    );
+    state.liveTogglePromise = p;
+    await p;
+    if (prevMode === "off" || next !== prevMode) {
+      ensureViewportFilled();
+    }
+  }
+
+  async function toggleLiveMode(forceValue = null) {
+    if (typeof forceValue === "string") {
+      return setLiveModeLayout(forceValue);
+    }
+    if (typeof forceValue === "boolean") {
+      return setLiveModeLayout(forceValue ? resolveDesiredLiveLayout() : "off");
+    }
+    return setLiveModeLayout(state.liveMode === "off" ? resolveDesiredLiveLayout() : "off");
+  }
+
+  async function loadStreamIntoLiveSlot(slotIdx, item) {
+    if (!item || !item.channelId) return;
+    const isLoggedIn = Boolean(state.user && state.user.loggedIn);
+    const initialFollowState = isLoggedIn
+      ? (state.followedChannelIds.has(item.channelId) ? "following" : "loading")
+      : "not_following";
+    state.liveSlots[slotIdx] = {
+      channelId: item.channelId,
+      channelName: item.channelName || item.channelId,
+      liveTitle: item.liveTitle || "",
+      liveUrl: item.liveUrl || `https://chzzk.naver.com/live/${item.channelId}`,
+      followState: initialFollowState,
+      followBusy: false,
+      notifyState: isLoggedIn ? "loading" : false,
+      notifyBusy: false,
+      latencyStats: null,
+    };
+    renderLiveSlotUi(slotIdx);
+    fetchLiveSlotFollowStatus(slotIdx, item.channelId);
+    const res = await apiCall(
+      "load_live_slot",
+      slotIdx,
+      item.channelId,
+      item.channelName || "",
+      item.liveTitle || "",
+      getLiveLayoutPayload()
+    );
+    if (!res?.ok) {
+      showToast(res?.error || "라이브 화면을 불러오지 못했습니다.");
+    }
+  }
+
+  async function closeLiveSlot(slotIdx) {
+    state.liveFollowSeq[slotIdx] += 1;
+    state.liveSlots[slotIdx] = null;
+    renderLiveSlotUi(slotIdx);
+    await apiCall("close_live_slot", slotIdx).catch(() => {});
+  }
+
+  async function reloadLiveSlot(slotIdx) {
+    const info = state.liveSlots[slotIdx];
+    if (info && info.channelId) {
+      info.latencyStats = null;
+      renderLiveSlotLatencyUi(slotIdx);
+      fetchLiveSlotFollowStatus(slotIdx, info.channelId);
+    }
+    await apiCall("reload_live_slot", slotIdx).catch((err) => {
+      showToast(`새로고침 실패: ${err.message || err}`);
+    });
+  }
+
+  function selectCategory({ categoryType = "", categoryId = "", categoryValue = "" }) {
+    const cid = String(categoryId || "").trim();
+    const ctype = String(categoryType || "").trim();
+    const cval = String(categoryValue || cid).trim();
+    state.filters.category_type = cid ? ctype : "";
+    state.filters.category_id = cid;
+    state.filters.category_value = cid ? cval : "";
+    state.filters.talk_only = Boolean(
+      cid && cid.toLowerCase() === "talk" && (!ctype || ctype.toUpperCase() === "ETC")
+    );
+    syncCategoryUi();
+    return runQuery();
+  }
+
+  function clearCategoryFilter() {
+    state.filters.category_type = "";
+    state.filters.category_id = "";
+    state.filters.category_value = "";
+    state.filters.talk_only = false;
+    syncCategoryUi();
+    return runQuery();
+  }
+
+  function renderCategoryModalList() {
+    const container = $("categoryListContainer");
+    if (!container) return;
+    if (state.categoriesLoading) {
+      container.innerHTML = `<div class="empty-state" style="margin: 28px auto;"><div class="loading-spinner"></div><p>카테고리 목록을 불러오는 중...</p></div>`;
+      return;
+    }
+
+    const q = ($("categorySearchInput")?.value || "").trim().toLowerCase();
+    const sortBy = state.categorySort === "viewers" ? "viewers" : "live_count";
+    const items = (state.categories || [])
+      .filter((c) => {
+        if (!q) return true;
+        return (
+          (c.categoryValue || "").toLowerCase().includes(q) ||
+          (c.categoryId || "").toLowerCase().includes(q)
+        );
+      })
+      .slice()
+      .sort((a, b) => {
+        if (sortBy === "viewers") {
+          const vDiff = (b.concurrentUserCount || 0) - (a.concurrentUserCount || 0);
+          if (vDiff !== 0) return vDiff;
+          return (b.openLiveCount || 0) - (a.openLiveCount || 0);
+        }
+        const lDiff = (b.openLiveCount || 0) - (a.openLiveCount || 0);
+        if (lDiff !== 0) return lDiff;
+        return (b.concurrentUserCount || 0) - (a.concurrentUserCount || 0);
+      });
+
+    container.innerHTML = "";
+    if (!items.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.style.margin = "28px auto";
+      empty.innerHTML = "<p>일치하는 라이브 카테고리가 없습니다.</p>";
+      container.appendChild(empty);
+      return;
+    }
+
+    const activeCid = String(state.filters.category_id || "").toLowerCase();
+    const frag = document.createDocumentFragment();
+    for (const cat of items) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const isSelected = Boolean(activeCid && String(cat.categoryId || "").toLowerCase() === activeCid);
+      btn.className = isSelected ? "category-item active" : "category-item";
+      btn.dataset.categoryId = cat.categoryId;
+      btn.dataset.categoryType = cat.categoryType;
+      btn.dataset.categoryValue = cat.categoryValue;
+
+      const left = document.createElement("div");
+      left.className = "category-item-left";
+
+      if (cat.posterImageUrl) {
+        const img = document.createElement("img");
+        img.className = "category-poster";
+        img.src = cat.posterImageUrl;
+        img.alt = cat.categoryValue;
+        img.loading = "lazy";
+        img.referrerPolicy = "no-referrer";
+        img.addEventListener("error", () => {
+          const fb = document.createElement("div");
+          fb.className = "category-poster-fallback";
+          fb.textContent = (cat.categoryValue || "?").slice(0, 1).toUpperCase();
+          img.replaceWith(fb);
+        });
+        left.appendChild(img);
+      } else {
+        const fb = document.createElement("div");
+        fb.className = "category-poster-fallback";
+        fb.textContent = (cat.categoryValue || "?").slice(0, 1).toUpperCase();
+        left.appendChild(fb);
+      }
+
+      const meta = document.createElement("div");
+      meta.className = "category-item-meta";
+
+      const nameEl = document.createElement("div");
+      nameEl.className = "category-item-name";
+      nameEl.textContent = cat.categoryValue || cat.categoryId;
+      meta.appendChild(nameEl);
+
+      const statsEl = document.createElement("div");
+      statsEl.className = "category-item-stats";
+      statsEl.textContent = `방송 ${formatNumber(cat.openLiveCount)}개 · 시청자 ${formatNumber(cat.concurrentUserCount)}명`;
+      meta.appendChild(statsEl);
+
+      left.appendChild(meta);
+      btn.appendChild(left);
+
+      if (isSelected) {
+        const badge = document.createElement("span");
+        badge.className = "category-item-badge";
+        badge.textContent = "선택됨";
+        btn.appendChild(badge);
+      }
+
+      btn.addEventListener("click", () => {
+        closeCategoryModal();
+        selectCategory({
+          categoryType: cat.categoryType,
+          categoryId: cat.categoryId,
+          categoryValue: cat.categoryValue,
+        });
+      });
+      frag.appendChild(btn);
+    }
+    container.appendChild(frag);
+  }
+
+  async function loadCategories(forceRefresh = false) {
+    state.categoriesLoading = true;
+    renderCategoryModalList();
+    try {
+      const res = await apiCall("get_live_categories", Boolean(forceRefresh));
+      state.categories = Array.isArray(res?.categories) ? res.categories : [];
+    } catch (err) {
+      state.categories = [];
+      showToast(`카테고리 목록 조회 실패: ${err.message || err}`);
+    } finally {
+      state.categoriesLoading = false;
+      renderCategoryModalList();
+    }
+  }
+
+  function openCategoryModal() {
+    $("categorySearchInput").value = "";
+    document.querySelectorAll("#categorySortGroup .seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.sort === state.categorySort);
+    });
+    $("categoryModal").classList.remove("hidden");
+    loadCategories(false);
+  }
+
+  function closeCategoryModal() {
+    $("categoryModal").classList.add("hidden");
+  }
+
+  function applyLiveSlotCount(count) {
+    const parsed = Number.parseInt(count, 10);
+    const nextCount = parsed === 1 || parsed === 2 || parsed === 3 ? parsed : 2;
+    state.settings.live_slot_count = nextCount;
+    syncSettingsUi();
+    saveSettingsPatch({ live_slot_count: nextCount });
+    if (state.liveMode !== "off") {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          apiCall("set_live_slot_count", nextCount, getLiveLayoutPayload()).catch(() => {});
+        });
+      });
+    }
+    return nextCount;
+  }
+
+  function closeLiveSlotContextMenu() {
+    const menu = $("liveSlotContextMenu");
+    if (menu) menu.classList.add("hidden");
+  }
+
+  function openLiveSlotContextMenu() {
+    const menu = $("liveSlotContextMenu");
+    const anchor = $("liveModeToggleBtn");
+    if (!menu) return;
+    const currentCount = getLiveSlotCount();
+    menu.querySelectorAll(".context-menu-item").forEach((item) => {
+      const val = Number.parseInt(item.dataset.slotCount, 10);
+      const isActive = val === currentCount;
+      item.classList.toggle("active", isActive);
+      item.setAttribute("aria-checked", isActive ? "true" : "false");
+    });
+    menu.classList.remove("hidden");
+    const menuRect = menu.getBoundingClientRect();
+    const maxLeft = Math.max(8, (window.innerWidth || 1200) - menuRect.width - 8);
+    const maxTop = Math.max(8, (window.innerHeight || 800) - menuRect.height - 8);
+    let left = 248;
+    let top = maxTop;
+    if (anchor) {
+      const btnRect = anchor.getBoundingClientRect();
+      if (btnRect.width > 0) {
+        left = Math.max(8, Math.min(btnRect.right + 8, maxLeft));
+        top = Math.max(8, Math.min(btnRect.bottom - menuRect.height, maxTop));
+      }
+    }
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+  }
+
+  function syncSettingsUi() {
+    applyThemeAndAccent();
+    const mode = state.settings.link_open_mode === "new_window" ? "new_window" : "existing";
+    state.settings.link_open_mode = mode;
+
+    const layoutModeRaw = state.settings.live_layout_mode;
+    const layoutMode =
+      layoutModeRaw === "horizontal" || layoutModeRaw === "vertical" ? layoutModeRaw : "auto";
+    state.settings.live_layout_mode = layoutMode;
+
+    const rawCount = Number.parseInt(state.settings.live_slot_count, 10);
+    const slotCount = rawCount === 1 || rawCount === 2 || rawCount === 3 ? rawCount : 2;
+    state.settings.live_slot_count = slotCount;
+
+    const latencyMode = state.settings.latency_correction_mode === "smooth" ? "smooth" : "instant";
+    state.settings.latency_correction_mode = latencyMode;
+    const rawSpeed = Number(state.settings.latency_smooth_speed);
+    const smoothSpeed = Number.isFinite(rawSpeed)
+      ? Math.max(1.05, Math.min(1.5, Math.round(rawSpeed * 20) / 20))
+      : 1.1;
+    state.settings.latency_smooth_speed = smoothSpeed;
+    const autoLatEnabled = Boolean(state.settings.auto_latency_enabled);
+    state.settings.auto_latency_enabled = autoLatEnabled;
+    const rawThresh = Number.parseInt(state.settings.auto_latency_threshold, 10);
+    const autoThresh = Number.isFinite(rawThresh) ? Math.max(5, Math.min(20, rawThresh)) : 10;
+    state.settings.auto_latency_threshold = autoThresh;
+
+    document.querySelectorAll("#themeModeGroup .seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.value === state.settings.theme);
+    });
+    document.querySelectorAll("#accentColorGroup .accent-color-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.accent === state.settings.accent_color);
+    });
+    document.querySelectorAll("#linkOpenModeGroup .seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.value === mode);
+    });
+    document.querySelectorAll("#liveLayoutModeGroup .seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.value === layoutMode);
+    });
+    document.querySelectorAll("#liveSlotCountGroup .seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", Number.parseInt(btn.dataset.value, 10) === slotCount);
+    });
+    document.querySelectorAll("#latencyCorrectionModeGroup .seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.value === latencyMode);
+    });
+    $("latencySmoothSpeedRow")?.classList.toggle("hidden", latencyMode !== "smooth");
+    const speedInput = $("latencySmoothSpeedInput");
+    if (speedInput) speedInput.value = String(smoothSpeed);
+    const speedValEl = $("latencySmoothSpeedValue");
+    if (speedValEl) speedValEl.textContent = formatLatencySpeed(smoothSpeed);
+
+    const autoLatToggle = $("autoLatencyToggle");
+    if (autoLatToggle) autoLatToggle.checked = autoLatEnabled;
+    $("autoLatencyThresholdRow")?.classList.toggle("hidden", !autoLatEnabled);
+    const threshInput = $("autoLatencyThresholdInput");
+    if (threshInput) threshInput.value = String(autoThresh);
+    const threshValEl = $("autoLatencyThresholdValue");
+    if (threshValEl) threshValEl.textContent = `${autoThresh}초`;
+
+    const autoDisableNotify = Boolean(state.settings.auto_disable_follow_notification);
+    state.settings.auto_disable_follow_notification = autoDisableNotify;
+    const autoDisableNotifyToggle = $("autoDisableNotifyToggle");
+    if (autoDisableNotifyToggle) autoDisableNotifyToggle.checked = autoDisableNotify;
+
+    const autoCheckCb = $("autoCheckUpdateCheckbox");
+    if (autoCheckCb) autoCheckCb.checked = Boolean(state.settings.auto_check_update);
+    const versionBadge = $("appVersionBadge");
+    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.00";
+    syncLiveSlotCountUi();
+  }
+
+  function renderUpdateStatusEl(info) {
+    const statusEl = $("updateCheckStatus");
+    if (!statusEl || !info) return;
+    statusEl.innerHTML = "";
+    const version = state.appVersion || "v1.00";
+    if (info.checking) {
+      statusEl.textContent = `업데이트 확인 중... (현재 ${version})`;
+      statusEl.classList.remove("hidden");
+      return;
+    }
+    if (info.ok && info.hasUpdate) {
+      const msg = document.createElement("span");
+      msg.textContent = `새 버전(${info.latestVersion})이 출시되었습니다.`;
+      statusEl.appendChild(msg);
+      const linkBtn = document.createElement("button");
+      linkBtn.type = "button";
+      linkBtn.className = "btn-inline-link update-download-link";
+      linkBtn.textContent = "다운로드 페이지 열기";
+      linkBtn.addEventListener("click", () => {
+        apiCall("open_release_page", info.releaseUrl || "", state.settings.link_open_mode).catch((err) => {
+          showToast(`링크 열기 실패: ${err.message || err}`);
+        });
+      });
+      statusEl.appendChild(linkBtn);
+      statusEl.classList.remove("hidden");
+      return;
+    }
+    if (info.ok) {
+      statusEl.textContent = `현재 최신 버전(${version})입니다.`;
+      statusEl.classList.remove("hidden");
+      return;
+    }
+    statusEl.textContent = `업데이트 확인 실패: ${info.error || "네트워크 오류"}`;
+    statusEl.classList.remove("hidden");
+  }
+
+  async function runUpdateCheck({ silent = false } = {}) {
+    const version = state.appVersion || "v1.00";
+    const btn = $("checkUpdateBtn");
+    if (btn) btn.disabled = true;
+    renderUpdateStatusEl({ checking: true });
+    try {
+      const res = await apiCall("check_for_updates");
+      state.updateInfo = res || null;
+      renderUpdateStatusEl(res);
+      if (res && res.ok && res.hasUpdate) {
+        showToast(`새 버전(${res.latestVersion})이 출시되었습니다! 설정에서 다운로드할 수 있습니다.`);
+      } else if (res && res.ok) {
+        if (!silent) showToast(`현재 최신 버전(${version})입니다.`);
+      } else if (!silent) {
+        showToast(`업데이트 확인 실패: ${res?.error || "네트워크 오류"}`);
+      }
+      return res;
+    } catch (err) {
+      const errInfo = { ok: false, error: String(err?.message || err) };
+      state.updateInfo = errInfo;
+      renderUpdateStatusEl(errInfo);
+      if (!silent) showToast(`업데이트 확인 실패: ${errInfo.error}`);
+      return errInfo;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function openSettingsModal() {
+    const statusEl = $("updateCheckStatus");
+    if (statusEl) {
+      if (state.updateInfo && state.updateInfo.ok && state.updateInfo.hasUpdate) {
+        renderUpdateStatusEl(state.updateInfo);
+      } else {
+        statusEl.textContent = "";
+        statusEl.classList.add("hidden");
+      }
+    }
+    syncSettingsUi();
+    $("settingsModal").classList.remove("hidden");
+  }
+
+  function closeSettingsModal() {
+    $("settingsModal").classList.add("hidden");
+  }
+
+  function saveSettingsPatch(patch) {
+    state.settings = { ...state.settings, ...patch };
+    const seq = ++state.settingsSeq;
+    state.settingsSaveChain = state.settingsSaveChain
+      .then(() => apiCall("update_settings", patch))
+      .then((res) => {
+        if (seq === state.settingsSeq && res && res.settings) {
+          state.settings = { ...state.settings, ...res.settings };
+        }
+      })
+      .catch(() => {});
+  }
+
+  function setLoginStatus(msg, kind = "") {
+    const box = $("loginStatusBox");
+    box.textContent = msg;
+    box.className = `login-status ${kind}`.trim();
+    box.classList.remove("hidden");
+  }
+
+  async function startNaverLoginFlow() {
+    setLoginStatus("네이버 로그인 창을 여는 중입니다...");
+    const res = await apiCall("start_naver_login");
+    setLoginStatus(res.message || "네이버 로그인 창에서 로그인을 완료해주세요.");
+
+    if (state.loginPollTimer) clearInterval(state.loginPollTimer);
+    state.loginPollTimer = setInterval(async () => {
+      try {
+        const flow = await apiCall("get_login_flow_state");
+        if (flow.message) {
+          const kind = flow.status === "success" ? "ok" : flow.status === "error" ? "err" : "";
+          setLoginStatus(flow.message, kind);
+        }
+        if (!flow.inProgress) {
+          clearInterval(state.loginPollTimer);
+          state.loginPollTimer = null;
+          if (flow.status === "success" && flow.user?.loggedIn) {
+            state.user = flow.user;
+            if (Array.isArray(flow.followedChannelIds)) {
+              setFollowedChannelIds(flow.followedChannelIds);
+            } else {
+              refreshFollowedChannelsFromServer().catch(() => {});
+            }
+            renderAuthArea();
+            syncFollowFilterUi();
+            syncCardFollowButtons();
+            refreshAllLiveSlotFollows();
+            closeLoginModal();
+            showToast(`${flow.user.nickname || "네이버 계정"}으로 로그인되었습니다.`);
+            await triggerRefresh(state.filters.talk_only, state.filters.min_viewers, state.filters.max_viewers, state.filters.uptime_max_minutes, state.filters.category_type, state.filters.category_id, state.filters.category_value);
+          }
+        }
+      } catch (err) {
+        clearInterval(state.loginPollTimer);
+        state.loginPollTimer = null;
+      }
+    }, 600);
+  }
+
+  async function resetAllFilters() {
+    const preservedIncludeTags = Array.isArray(state.filters.include_tags) ? [...state.filters.include_tags] : [];
+    const preservedExcludeTags = Array.isArray(state.filters.exclude_tags) ? [...state.filters.exclude_tags] : [];
+    state.filters = {
+      min_viewers: 0,
+      max_viewers: null,
+      include_tags: preservedIncludeTags,
+      exclude_tags: preservedExcludeTags,
+      include_tag_sets: [],
+      exclude_tag_sets: [],
+      include_mode: "or",
+      talk_only: false,
+      category_type: "",
+      category_id: "",
+      category_value: "",
+      follow_filter: "all",
+      sort_by: "popular",
+      first_broadcast_preset: "",
+      first_broadcast_min_preset: "",
+      first_broadcast_max_preset: "",
+      first_broadcast_detail: false,
+      first_broadcast_start: "",
+      first_broadcast_end: "",
+      first_broadcast_end_tracks_today: false,
+      uptime_preset: "",
+      uptime_min_minutes: null,
+      uptime_max_minutes: null,
+      auto_refresh_enabled: Boolean(state.filters.auto_refresh_enabled),
+      auto_refresh_seconds: state.filters.auto_refresh_seconds || 60,
+      auto_refresh_skip_random: Boolean(state.filters.auto_refresh_skip_random),
+      auto_refresh_pause_on_scroll: Boolean(state.filters.auto_refresh_pause_on_scroll),
+    };
+    state.searchQuery = "";
+    $("searchInput").value = "";
+    $("clearSearchBtn").classList.add("hidden");
+    syncSidebarInputsFromState();
+    rescheduleAutoRefresh();
+    await runQuery();
+  }
+
+  function setupInfiniteScroll() {
+    if (state.observer) state.observer.disconnect();
+    state.observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            requestLoadMoreCards();
+          }
+        }
+      },
+      { root: $("mainScrollArea"), rootMargin: `0px 0px ${BOTTOM_SCROLL_THRESHOLD_PX}px 0px`, threshold: 0 }
+    );
+    state.observer.observe($("scrollSentinel"));
+  }
+
+  function bindEvents() {
+    $("brandHome").addEventListener("click", () => {
+      $("mainScrollArea").scrollTo({ top: 0, behavior: "smooth" });
+    });
+
+    $("mainScrollArea").addEventListener(
+      "scroll",
+      () => {
+        if (state.renderedCount < state.allFilteredItems.length && isNearBottom($("mainScrollArea"))) {
+          requestLoadMoreCards();
+        }
+        if (state.pendingAutoRefresh && !isMainScrolledDown()) {
+          handleAutoRefreshDue();
+        }
+      },
+      { passive: true }
+    );
+
+    $("scrollLoadMoreBtn").addEventListener("click", () => {
+      requestLoadMoreCards();
+    });
+
+    window.addEventListener("resize", () => {
+      if (state.liveMode !== "off") {
+        scheduleLiveLayoutSync();
+        if (state.settings.live_layout_mode === "auto") {
+          clearTimeout(state.liveAutoResizeTimer);
+          state.liveAutoResizeTimer = setTimeout(() => {
+            if (state.liveMode !== "off" && state.settings.live_layout_mode === "auto") {
+              const desired = resolveDesiredLiveLayout();
+              if (desired !== state.liveMode) {
+                setLiveModeLayout(desired);
+              }
+            }
+          }, 120);
+        }
+      }
+      if (state.scrollResizeRaf) return;
+      state.scrollResizeRaf = requestAnimationFrame(() => {
+        state.scrollResizeRaf = null;
+        ensureViewportFilled();
+      });
+    });
+
+    if (typeof ResizeObserver === "function") {
+      const ro = new ResizeObserver(() => {
+        if (state.liveMode !== "off") scheduleLiveLayoutSync();
+      });
+      for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
+        const bodyEl = $(`liveSlotBody${idx}`);
+        if (bodyEl) ro.observe(bodyEl);
+      }
+      state.liveResizeObserver = ro;
+    }
+
+    $("liveModeToggleBtn")?.addEventListener("click", () => {
+      closeLiveSlotContextMenu();
+      toggleLiveMode();
+    });
+    $("liveModeToggleBtn")?.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openLiveSlotContextMenu();
+    });
+    document.querySelectorAll("#liveSlotContextMenu .context-menu-item").forEach((item) => {
+      item.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const nextCount = applyLiveSlotCount(item.dataset.slotCount);
+        closeLiveSlotContextMenu();
+        showToast(`라이브 화면 개수가 ${nextCount}개로 변경되었습니다.`);
+      });
+    });
+    document.addEventListener("pointerdown", (ev) => {
+      const menu = $("liveSlotContextMenu");
+      if (!menu || menu.classList.contains("hidden")) return;
+      if (menu.contains(ev.target) || ev.target === $("liveModeToggleBtn") || $("liveModeToggleBtn")?.contains(ev.target)) {
+        return;
+      }
+      closeLiveSlotContextMenu();
+    });
+    window.addEventListener("blur", closeLiveSlotContextMenu);
+
+    [0, 1, 2].forEach((idx) => {
+      $(`liveSlotCatchup${idx}`)?.addEventListener("click", () => {
+        apiCall(
+          "catchup_live_slot",
+          idx,
+          state.settings.latency_correction_mode,
+          state.settings.latency_smooth_speed
+        )
+          .then((res) => {
+            if (!res?.ok) {
+              showToast(res?.error || "실시간 따라잡기에 실패했습니다.");
+            } else if (res.mode === "smooth") {
+              showToast(`부드러운 지연 보정 시작 (${formatLatencySpeed(res.smoothSpeed)})`);
+            }
+          })
+          .catch((err) => {
+            showToast(`지연 보정 실패: ${err.message || err}`);
+          });
+      });
+      $(`liveSlotFollow${idx}`)?.addEventListener("click", () => {
+        handleLiveSlotFollowClick(idx);
+      });
+      $(`liveSlotNotify${idx}`)?.addEventListener("click", () => {
+        handleLiveSlotNotifyClick(idx);
+      });
+      $(`liveSlotReload${idx}`)?.addEventListener("click", () => {
+        reloadLiveSlot(idx);
+      });
+      $(`liveSlotOpen${idx}`)?.addEventListener("click", () => {
+        const info = state.liveSlots[idx];
+        if (!info?.channelId) return;
+        apiCall("open_live", info.channelId, state.settings.link_open_mode).catch((err) => {
+          showToast(`링크 열기 실패: ${err.message}`);
+        });
+      });
+      $(`liveSlotClose${idx}`)?.addEventListener("click", () => {
+        closeLiveSlot(idx);
+      });
+    });
+
+    window.addEventListener("pointermove", (ev) => {
+      const drag = state.liveDrag;
+      if (!drag || ev.pointerId !== drag.pointerId) return;
+      if (!drag.active) {
+        if (Math.hypot(ev.clientX - drag.startX, ev.clientY - drag.startY) < 8) return;
+        drag.active = true;
+        try {
+          drag.cardEl.setPointerCapture(ev.pointerId);
+        } catch {}
+        renderLiveDragGhost(drag.item);
+        $("liveDragGhost")?.classList.remove("hidden");
+        document.body.classList.add("live-dragging");
+        $("liveStage")?.classList.add("live-dragging");
+        apiCall("set_live_drag_active", true).catch(() => {});
+      }
+      positionLiveDragGhost(ev.clientX, ev.clientY);
+      const hover = hitTestLiveSlot(ev.clientX, ev.clientY);
+      if (drag.hoverSlot !== hover) {
+        drag.hoverSlot = hover;
+        for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
+          $(`liveSlot${idx}`)?.classList.toggle("drop-hover", hover === idx);
+        }
+      }
+    });
+
+    const finishLiveDrag = async (ev, cancelled) => {
+      const drag = state.liveDrag;
+      if (!drag || (ev && ev.pointerId !== undefined && ev.pointerId !== drag.pointerId)) return;
+      state.liveDrag = null;
+      if (!drag.active) return;
+
+      state.suppressNextCardClick = true;
+      setTimeout(() => {
+        state.suppressNextCardClick = false;
+      }, 160);
+
+      try {
+        drag.cardEl.releasePointerCapture(drag.pointerId);
+      } catch {}
+
+      const dropSlot = cancelled || !ev ? null : hitTestLiveSlot(ev.clientX, ev.clientY);
+      clearDragVisuals();
+
+      if (dropSlot !== null && dropSlot >= 0 && dropSlot < getLiveSlotCount()) {
+        await loadStreamIntoLiveSlot(dropSlot, drag.item);
+      } else {
+        await apiCall("set_live_drag_active", false).catch(() => {});
+      }
+    };
+
+    window.addEventListener("pointerup", (ev) => {
+      finishLiveDrag(ev, false);
+    });
+    window.addEventListener("pointercancel", (ev) => {
+      finishLiveDrag(ev, true);
+    });
+
+    $("refreshBtn").addEventListener("click", () => {
+      triggerRefresh(
+        state.filters.talk_only,
+        state.filters.min_viewers,
+        state.filters.max_viewers,
+        state.filters.uptime_max_minutes,
+        state.filters.category_type,
+        state.filters.category_id,
+        state.filters.category_value
+      );
+    });
+
+    $("searchInput").addEventListener("input", (ev) => {
+      state.searchQuery = ev.target.value;
+      $("clearSearchBtn").classList.toggle("hidden", !state.searchQuery);
+      clearTimeout(state.searchDebounceTimer);
+      state.searchDebounceTimer = setTimeout(() => {
+        applyLocalSearchAndSort({ preserveScroll: false });
+      }, 120);
+    });
+
+    $("clearSearchBtn").addEventListener("click", () => {
+      clearTimeout(state.searchDebounceTimer);
+      state.searchQuery = "";
+      $("searchInput").value = "";
+      $("clearSearchBtn").classList.add("hidden");
+      applyLocalSearchAndSort({ preserveScroll: false });
+    });
+
+    $("resetAllFiltersBtn").addEventListener("click", promptResetAllFilters);
+
+    $("talkCategoryBtn").addEventListener("click", () => {
+      const isTalk =
+        String(state.filters.category_id || "").toLowerCase() === "talk" &&
+        (!state.filters.category_type || String(state.filters.category_type).toUpperCase() === "ETC");
+      if (isTalk) {
+        clearCategoryFilter();
+      } else {
+        selectCategory({ categoryType: "ETC", categoryId: "talk", categoryValue: "talk" });
+      }
+    });
+
+    $("openCategoryModalBtn").addEventListener("click", openCategoryModal);
+    $("clearCategoryBtn").addEventListener("click", clearCategoryFilter);
+    document.querySelectorAll("#followFilterGroup .category-action-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!state.user || !state.user.loggedIn) return;
+        const target = btn.dataset.followFilter === "not_following" ? "not_following" : "following";
+        const nextVal = state.filters.follow_filter === target ? "all" : target;
+        state.filters.follow_filter = nextVal;
+        syncFollowFilterUi();
+        if (nextVal !== "all" && state.followedChannelIds.size === 0) {
+          await refreshFollowedChannelsFromServer(false);
+        }
+        runQuery({ skipAutoFetch: true });
+      });
+    });
+    $("closeCategoryModalBtn").addEventListener("click", closeCategoryModal);
+    $("categoryModal").addEventListener("click", (ev) => {
+      if (ev.target === $("categoryModal")) closeCategoryModal();
+    });
+    $("categorySearchInput").addEventListener("input", () => {
+      renderCategoryModalList();
+    });
+    document.querySelectorAll("#categorySortGroup .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.categorySort = btn.dataset.sort === "viewers" ? "viewers" : "live_count";
+        document.querySelectorAll("#categorySortGroup .seg-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.sort === state.categorySort);
+        });
+        renderCategoryModalList();
+      });
+    });
+    $("refreshCategoriesBtn").addEventListener("click", () => {
+      loadCategories(true);
+    });
+
+    $("minViewersInput").addEventListener("focus", () => {
+      if ($("minViewersInput").value.trim() === "0") {
+        $("minViewersInput").select();
+      }
+    });
+    $("minViewersInput").addEventListener("input", () => {
+      const cleaned = $("minViewersInput").value.replace(/[^\d]/g, "");
+      if ($("minViewersInput").value !== cleaned) {
+        $("minViewersInput").value = cleaned;
+      }
+      clearTimeout(state.debounceTimer);
+      state.debounceTimer = setTimeout(() => runQuery(), 450);
+    });
+    $("minViewersInput").addEventListener("blur", () => {
+      if ($("minViewersInput").value.trim() === "") {
+        $("minViewersInput").value = "0";
+      }
+      clearTimeout(state.debounceTimer);
+      runQuery();
+    });
+
+    $("maxViewersInput").addEventListener("focus", () => {
+      if ($("maxViewersInput").value.trim() === "무제한") {
+        $("maxViewersInput").value = "";
+      }
+    });
+    $("maxViewersInput").addEventListener("input", () => {
+      const raw = $("maxViewersInput").value;
+      if (raw !== "무제한") {
+        const cleaned = raw.replace(/[^\d]/g, "");
+        if (raw !== cleaned) {
+          $("maxViewersInput").value = cleaned;
+        }
+      }
+      clearTimeout(state.debounceTimer);
+      state.debounceTimer = setTimeout(() => runQuery(), 450);
+    });
+    $("maxViewersInput").addEventListener("blur", () => {
+      if ($("maxViewersInput").value.trim() === "") {
+        $("maxViewersInput").value = "무제한";
+      }
+      clearTimeout(state.debounceTimer);
+      runQuery();
+    });
+
+    document.querySelectorAll("#minViewerPresets .preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextMin = Number.parseInt(btn.dataset.value, 10) || 0;
+        state.filters.min_viewers = nextMin;
+        syncViewerInputsFromState();
+        runQuery();
+      });
+    });
+
+    document.querySelectorAll("#maxViewerPresets .preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const raw = btn.dataset.value;
+        state.filters.max_viewers = raw === "" ? null : Number.parseInt(raw, 10);
+        syncViewerInputsFromState();
+        runQuery();
+      });
+    });
+
+    $("clearMinViewerBtn").addEventListener("click", () => {
+      state.filters.min_viewers = 0;
+      syncViewerInputsFromState();
+      highlightMatchingPreset();
+      runQuery();
+    });
+
+    $("clearMaxViewerBtn").addEventListener("click", () => {
+      state.filters.max_viewers = null;
+      syncViewerInputsFromState();
+      highlightMatchingPreset();
+      runQuery();
+    });
+
+    $("clearViewerRangeBtn").addEventListener("click", () => {
+      state.filters.min_viewers = 0;
+      state.filters.max_viewers = null;
+      syncViewerInputsFromState();
+      highlightMatchingPreset();
+      runQuery();
+    });
+
+    document.querySelectorAll("#minDatePresets .preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const preset = btn.dataset.preset;
+        state.filters.first_broadcast_preset = "";
+        state.filters.first_broadcast_min_preset = preset;
+        state.filters.first_broadcast_start = computePresetDate(preset);
+        syncFirstBroadcastInputs();
+        runQuery({ skipAutoFetch: true });
+      });
+    });
+
+    document.querySelectorAll("#maxDatePresets .preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const preset = btn.dataset.preset;
+        state.filters.first_broadcast_preset = "";
+        state.filters.first_broadcast_max_preset = preset;
+        state.filters.first_broadcast_end = computePresetDate(preset);
+        state.filters.first_broadcast_end_tracks_today = preset === "today";
+        syncFirstBroadcastInputs();
+        runQuery({ skipAutoFetch: true });
+      });
+    });
+
+    $("clearFirstBroadcastMinBtn").addEventListener("click", () => {
+      state.filters.first_broadcast_preset = "";
+      state.filters.first_broadcast_min_preset = "";
+      state.filters.first_broadcast_start = "";
+      syncFirstBroadcastInputs();
+      runQuery({ skipAutoFetch: true });
+    });
+
+    $("clearFirstBroadcastMaxBtn").addEventListener("click", () => {
+      state.filters.first_broadcast_preset = "";
+      state.filters.first_broadcast_max_preset = "";
+      state.filters.first_broadcast_end = "";
+      state.filters.first_broadcast_end_tracks_today = false;
+      syncFirstBroadcastInputs();
+      runQuery({ skipAutoFetch: true });
+    });
+
+    $("clearFirstBroadcastBtn").addEventListener("click", () => {
+      state.filters.first_broadcast_preset = "";
+      state.filters.first_broadcast_min_preset = "";
+      state.filters.first_broadcast_max_preset = "";
+      state.filters.first_broadcast_start = "";
+      state.filters.first_broadcast_end = "";
+      state.filters.first_broadcast_end_tracks_today = false;
+      syncFirstBroadcastInputs();
+      runQuery({ skipAutoFetch: true });
+    });
+
+    const onStartDateInput = () => {
+      const raw = $("firstBroadcastStartInput").value;
+      const parsed = parseDateInputToYmd(raw);
+      if (parsed === null) return;
+      state.filters.first_broadcast_preset = "";
+      state.filters.first_broadcast_min_preset = "";
+      state.filters.first_broadcast_start = parsed;
+      document.querySelectorAll("#minDatePresets .preset-btn").forEach((btn) => btn.classList.remove("active"));
+      const picker = $("firstBroadcastStartPicker");
+      if (picker) picker.value = parsed;
+      syncSectionClearButtons();
+      clearTimeout(state.dateDebounceTimer);
+      state.dateDebounceTimer = setTimeout(() => runQuery({ skipAutoFetch: true }), 120);
+    };
+    const onStartDateCommit = () => {
+      const parsed = parseDateInputToYmd($("firstBroadcastStartInput").value);
+      if (parsed !== null) {
+        state.filters.first_broadcast_preset = "";
+        state.filters.first_broadcast_min_preset = "";
+        state.filters.first_broadcast_start = parsed;
+        syncFirstBroadcastInputs();
+        clearTimeout(state.dateDebounceTimer);
+        state.dateDebounceTimer = setTimeout(() => runQuery({ skipAutoFetch: true }), 120);
+      } else {
+        syncFirstBroadcastInputs();
+      }
+    };
+    const onEndDateInput = () => {
+      const raw = $("firstBroadcastEndInput").value;
+      const parsed = parseDateInputToYmd(raw);
+      if (parsed === null) return;
+      const todayYmd = formatYmd(new Date());
+      state.filters.first_broadcast_preset = "";
+      state.filters.first_broadcast_max_preset = "";
+      state.filters.first_broadcast_end = parsed;
+      state.filters.first_broadcast_end_tracks_today = Boolean(parsed && parsed === todayYmd);
+      document.querySelectorAll("#maxDatePresets .preset-btn").forEach((btn) => btn.classList.remove("active"));
+      const picker = $("firstBroadcastEndPicker");
+      if (picker) picker.value = parsed;
+      syncSectionClearButtons();
+      clearTimeout(state.dateDebounceTimer);
+      state.dateDebounceTimer = setTimeout(() => runQuery({ skipAutoFetch: true }), 120);
+    };
+    const onEndDateCommit = () => {
+      const parsed = parseDateInputToYmd($("firstBroadcastEndInput").value);
+      if (parsed !== null) {
+        const todayYmd = formatYmd(new Date());
+        state.filters.first_broadcast_preset = "";
+        state.filters.first_broadcast_max_preset = "";
+        state.filters.first_broadcast_end = parsed;
+        state.filters.first_broadcast_end_tracks_today = Boolean(parsed && parsed === todayYmd);
+        syncFirstBroadcastInputs();
+        clearTimeout(state.dateDebounceTimer);
+        state.dateDebounceTimer = setTimeout(() => runQuery({ skipAutoFetch: true }), 120);
+      } else {
+        syncFirstBroadcastInputs();
+      }
+    };
+    $("firstBroadcastStartInput").addEventListener("input", onStartDateInput);
+    $("firstBroadcastStartInput").addEventListener("change", onStartDateCommit);
+    $("firstBroadcastEndInput").addEventListener("input", onEndDateInput);
+    $("firstBroadcastEndInput").addEventListener("change", onEndDateCommit);
+    const openNativeDatePicker = (pickerEl) => {
+      if (!pickerEl) return;
+      try {
+        if (typeof pickerEl.showPicker === "function") {
+          pickerEl.showPicker();
+          return;
+        }
+      } catch {}
+      pickerEl.focus();
+      pickerEl.click();
+    };
+    $("firstBroadcastStartPickerBtn")?.addEventListener("click", () => {
+      openNativeDatePicker($("firstBroadcastStartPicker"));
+    });
+    $("firstBroadcastEndPickerBtn")?.addEventListener("click", () => {
+      openNativeDatePicker($("firstBroadcastEndPicker"));
+    });
+    $("firstBroadcastStartPicker")?.addEventListener("change", (ev) => {
+      const val = ev.target.value || "";
+      state.filters.first_broadcast_preset = "";
+      state.filters.first_broadcast_min_preset = "";
+      state.filters.first_broadcast_start = val;
+      syncFirstBroadcastInputs();
+      runQuery({ skipAutoFetch: true });
+    });
+    $("firstBroadcastEndPicker")?.addEventListener("change", (ev) => {
+      const todayYmd = formatYmd(new Date());
+      const val = ev.target.value || "";
+      state.filters.first_broadcast_preset = "";
+      state.filters.first_broadcast_max_preset = "";
+      state.filters.first_broadcast_end = val;
+      state.filters.first_broadcast_end_tracks_today = Boolean(val && val === todayYmd);
+      syncFirstBroadcastInputs();
+      runQuery({ skipAutoFetch: true });
+    });
+
+    document.querySelectorAll("#minUptimePresets .preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mins = Number.parseInt(btn.dataset.minutes, 10) || 0;
+        state.filters.uptime_preset = "";
+        state.filters.uptime_min_minutes = mins > 0 ? mins : null;
+        syncUptimeInputs();
+        runQuery();
+      });
+    });
+
+    document.querySelectorAll("#maxUptimePresets .preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mins = Number.parseInt(btn.dataset.minutes, 10) || 0;
+        state.filters.uptime_max_minutes = mins > 0 ? mins : null;
+        state.filters.uptime_preset = mins > 0 ? (UPTIME_MINUTES_TO_PRESET[mins] || "") : "";
+        syncUptimeInputs();
+        runQuery();
+      });
+    });
+
+    $("clearMinUptimeBtn").addEventListener("click", () => {
+      state.filters.uptime_min_minutes = null;
+      syncUptimeInputs();
+      runQuery();
+    });
+
+    $("clearMaxUptimeBtn").addEventListener("click", () => {
+      state.filters.uptime_preset = "";
+      state.filters.uptime_max_minutes = null;
+      syncUptimeInputs();
+      runQuery();
+    });
+
+    $("clearUptimeBtn").addEventListener("click", () => {
+      state.filters.uptime_preset = "";
+      state.filters.uptime_min_minutes = null;
+      state.filters.uptime_max_minutes = null;
+      syncUptimeInputs();
+      runQuery();
+    });
+
+    $("minUptimeInput").addEventListener("focus", () => {
+      if ($("minUptimeInput").value.trim() === "0분") {
+        $("minUptimeInput").select();
+      }
+    });
+    $("minUptimeInput").addEventListener("input", () => {
+      const parsedMin = parseUptimeText($("minUptimeInput").value, false);
+      state.filters.uptime_min_minutes = parsedMin > 0 ? parsedMin : null;
+      syncUptimeInputs(true);
+      clearTimeout(state.uptimeDebounceTimer);
+      state.uptimeDebounceTimer = setTimeout(() => runQuery(), 350);
+    });
+    $("minUptimeInput").addEventListener("blur", () => {
+      const parsedMin = parseUptimeText($("minUptimeInput").value, false);
+      state.filters.uptime_min_minutes = parsedMin > 0 ? parsedMin : null;
+      syncUptimeInputs(false);
+      clearTimeout(state.uptimeDebounceTimer);
+      runQuery();
+    });
+
+    $("maxUptimeInput").addEventListener("focus", () => {
+      if ($("maxUptimeInput").value.trim() === "무제한") {
+        $("maxUptimeInput").value = "";
+      }
+    });
+    $("maxUptimeInput").addEventListener("input", () => {
+      const parsedMax = parseUptimeText($("maxUptimeInput").value, true);
+      state.filters.uptime_max_minutes = parsedMax;
+      state.filters.uptime_preset = parsedMax != null ? (UPTIME_MINUTES_TO_PRESET[parsedMax] || "") : "";
+      syncUptimeInputs(true);
+      clearTimeout(state.uptimeDebounceTimer);
+      state.uptimeDebounceTimer = setTimeout(() => runQuery(), 350);
+    });
+    $("maxUptimeInput").addEventListener("blur", () => {
+      const parsedMax = parseUptimeText($("maxUptimeInput").value, true);
+      state.filters.uptime_max_minutes = parsedMax;
+      state.filters.uptime_preset = parsedMax != null ? (UPTIME_MINUTES_TO_PRESET[parsedMax] || "") : "";
+      syncUptimeInputs(false);
+      clearTimeout(state.uptimeDebounceTimer);
+      runQuery();
+    });
+
+    bindTagsetHoverPopovers();
+
+    $("addIncludeTagBtn").addEventListener("click", () => {
+      addTagToFilter($("includeTagInput").value, false);
+      $("includeTagInput").value = "";
+    });
+    $("includeTagInput").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === ",") {
+        ev.preventDefault();
+        addTagToFilter($("includeTagInput").value, false);
+        $("includeTagInput").value = "";
+      }
+    });
+
+    $("addExcludeTagBtn").addEventListener("click", () => {
+      addTagToFilter($("excludeTagInput").value, true);
+      $("excludeTagInput").value = "";
+    });
+    $("excludeTagInput").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === ",") {
+        ev.preventDefault();
+        addTagToFilter($("excludeTagInput").value, true);
+        $("excludeTagInput").value = "";
+      }
+    });
+
+    $("toggleIncludeTagsBtn").addEventListener("click", () => {
+      state.includeTagsExpanded = !state.includeTagsExpanded;
+      syncTagVisibility();
+    });
+
+    $("toggleExcludeTagsBtn").addEventListener("click", () => {
+      state.excludeTagsExpanded = !state.excludeTagsExpanded;
+      syncTagVisibility();
+    });
+
+    $("clearIncludeTagsBtn").addEventListener("click", () => {
+      state.filters.include_tag_sets = [];
+      syncTagSetInputs();
+      runQuery({ skipAutoFetch: true });
+    });
+
+    $("clearExcludeTagsBtn").addEventListener("click", () => {
+      state.filters.exclude_tag_sets = [];
+      syncTagSetInputs();
+      runQuery({ skipAutoFetch: true });
+    });
+
+    $("clearIncludeCustomTagsBtn").addEventListener("click", () => {
+      const count = (state.filters.include_tags || []).length;
+      if (count === 0) return;
+      openConfirmModal({
+        title: "포함 커스텀 태그 일괄 삭제",
+        message: `등록된 포함 커스텀 태그 ${count}개를 모두 삭제하시겠습니까?`,
+        confirmLabel: "삭제",
+        onConfirm: () => {
+          closeConfirmModal();
+          state.filters.include_tags = [];
+          state.filters.include_tag_sets = (state.filters.include_tag_sets || []).filter((k) => k !== "custom");
+          syncTagSetInputs();
+          renderTagChips();
+          runQuery({ skipAutoFetch: true });
+          showToast("포함 커스텀 태그가 모두 삭제되었습니다.");
+        },
+      });
+    });
+
+    $("clearExcludeCustomTagsBtn").addEventListener("click", () => {
+      const count = (state.filters.exclude_tags || []).length;
+      if (count === 0) return;
+      openConfirmModal({
+        title: "제외 커스텀 태그 일괄 삭제",
+        message: `등록된 제외 커스텀 태그 ${count}개를 모두 삭제하시겠습니까?`,
+        confirmLabel: "삭제",
+        onConfirm: () => {
+          closeConfirmModal();
+          state.filters.exclude_tags = [];
+          state.filters.exclude_tag_sets = (state.filters.exclude_tag_sets || []).filter((k) => k !== "custom");
+          syncTagSetInputs();
+          renderTagChips();
+          runQuery({ skipAutoFetch: true });
+          showToast("제외 커스텀 태그가 모두 삭제되었습니다.");
+        },
+      });
+    });
+
+    document.querySelectorAll("#includeTagSets input[type='checkbox']").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const key = cb.dataset.tagset;
+        const current = new Set(state.filters.include_tag_sets || []);
+        if (cb.checked) {
+          current.add(key);
+        } else {
+          current.delete(key);
+        }
+        state.filters.include_tag_sets = Array.from(current);
+        syncTagSetInputs();
+        runQuery({ skipAutoFetch: true });
+      });
+    });
+
+    document.querySelectorAll("#excludeTagSets input[type='checkbox']").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const key = cb.dataset.tagset;
+        const current = new Set(state.filters.exclude_tag_sets || []);
+        if (cb.checked) {
+          current.add(key);
+        } else {
+          current.delete(key);
+        }
+        state.filters.exclude_tag_sets = Array.from(current);
+        syncTagSetInputs();
+        runQuery({ skipAutoFetch: true });
+      });
+    });
+
+    document.querySelectorAll("#autoRefreshToggleGroup .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.filters.auto_refresh_enabled = btn.dataset.value === "on";
+        syncAutoRefreshUi();
+        rescheduleAutoRefresh();
+        runQuery({ skipAutoFetch: true, preserveScroll: true });
+      });
+    });
+
+    document.querySelectorAll("#autoRefreshUnitGroup .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextUnit = btn.dataset.unit === "sec" ? "sec" : "min";
+        if (nextUnit === state.autoRefreshUnit) return;
+        state.autoRefreshUnit = nextUnit;
+        const rawVal = Number.parseInt($("autoRefreshValueInput").value, 10);
+        if (!Number.isNaN(rawVal) && rawVal >= 1) {
+          const secs = nextUnit === "sec" ? rawVal : rawVal * 60;
+          state.filters.auto_refresh_seconds = Math.max(15, Math.min(86400, secs));
+        }
+        syncAutoRefreshUi();
+        rescheduleAutoRefresh();
+        runQuery({ skipAutoFetch: true, preserveScroll: true });
+      });
+    });
+
+    $("autoRefreshValueInput").addEventListener("input", () => {
+      const parsed = Number.parseInt($("autoRefreshValueInput").value, 10);
+      if (Number.isNaN(parsed) || parsed < 1) return;
+      const secs = state.autoRefreshUnit === "sec" ? parsed : parsed * 60;
+      if (secs < 15) return;
+      state.filters.auto_refresh_seconds = Math.min(86400, secs);
+      document.querySelectorAll("#autoRefreshPresets .preset-btn").forEach((btn) => {
+        btn.classList.toggle("active", Number.parseInt(btn.dataset.seconds, 10) === state.filters.auto_refresh_seconds);
+      });
+      rescheduleAutoRefresh();
+      clearTimeout(state.debounceTimer);
+      state.debounceTimer = setTimeout(() => runQuery({ skipAutoFetch: true, preserveScroll: true }), 250);
+    });
+
+    $("autoRefreshValueInput").addEventListener("change", () => {
+      const parsed = Number.parseInt($("autoRefreshValueInput").value, 10);
+      if (Number.isNaN(parsed) || parsed < 1) {
+        state.filters.auto_refresh_seconds = state.autoRefreshUnit === "sec" ? 15 : 60;
+      } else {
+        const secs = state.autoRefreshUnit === "sec" ? parsed : parsed * 60;
+        state.filters.auto_refresh_seconds = Math.max(15, Math.min(86400, secs));
+      }
+      syncAutoRefreshUi();
+      rescheduleAutoRefresh();
+      runQuery({ skipAutoFetch: true, preserveScroll: true });
+    });
+
+    document.querySelectorAll("#autoRefreshPresets .preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const secs = Number.parseInt(btn.dataset.seconds, 10) || 60;
+        state.filters.auto_refresh_seconds = secs;
+        state.autoRefreshUnit = preferredUnitForSeconds(secs);
+        syncAutoRefreshUi();
+        rescheduleAutoRefresh();
+        runQuery({ skipAutoFetch: true, preserveScroll: true });
+      });
+    });
+
+    $("autoRefreshSkipRandomCheckbox").addEventListener("change", (ev) => {
+      state.filters.auto_refresh_skip_random = ev.target.checked;
+      syncAutoRefreshUi();
+      rescheduleAutoRefresh();
+      runQuery({ skipAutoFetch: true, preserveScroll: true });
+    });
+
+    $("autoRefreshPauseOnScrollCheckbox").addEventListener("change", (ev) => {
+      state.filters.auto_refresh_pause_on_scroll = ev.target.checked;
+      syncAutoRefreshUi();
+      if (!state.filters.auto_refresh_pause_on_scroll && state.pendingAutoRefresh) {
+        handleAutoRefreshDue();
+      }
+      runQuery({ skipAutoFetch: true, preserveScroll: true });
+    });
+
+    document.querySelectorAll("#sortTabs .sort-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const selected = btn.dataset.sort;
+        const reroll = selected === "random";
+        state.filters.sort_by = selected;
+        syncSidebarInputsFromState();
+        rescheduleAutoRefresh();
+        applyLocalSearchAndSort({ preserveScroll: false, reroll });
+        apiCall("save_sort_by", selected).catch(() => {});
+      });
+    });
+
+    $("reshuffleBtn").addEventListener("click", () => {
+      applyLocalSearchAndSort({ preserveScroll: false, reroll: true });
+    });
+
+    $("emptyResetBtn").addEventListener("click", promptResetAllFilters);
+
+    $("blockedModalBtn").addEventListener("click", openBlockedModal);
+    $("closeBlockedModalBtn").addEventListener("click", closeBlockedModal);
+    $("blockedSearchInput").addEventListener("input", renderBlockedModalList);
+    $("clearAllBlockedBtn").addEventListener("click", () => {
+      const count = Object.keys(state.blockedChannels || {}).length;
+      if (count === 0) return;
+      openConfirmModal({
+        title: "차단 목록 전체 해제",
+        message: `차단된 채널 ${count}개를 모두 해제하시겠습니까?`,
+        confirmLabel: "전체 해제",
+        onConfirm: async () => {
+          closeConfirmModal();
+          const res = await apiCall("clear_blocked_channels");
+          state.blockedChannels = res.blockedChannels || {};
+          updateBlockedBadge();
+          renderBlockedModalList();
+          await runQuery({ skipAutoFetch: true, preserveScroll: true });
+          showToast("차단 채널 목록이 모두 해제되었습니다.");
+        },
+      });
+    });
+
+    $("noticeLoginBtn").addEventListener("click", openLoginModal);
+    $("closeLoginModalBtn").addEventListener("click", closeLoginModal);
+    $("startNaverLoginBtn").addEventListener("click", startNaverLoginFlow);
+
+    $("submitManualCookieBtn").addEventListener("click", async () => {
+      const nidAut = $("manualNidAut").value.trim();
+      const nidSes = $("manualNidSes").value.trim();
+      setLoginStatus("쿠키를 확인하는 중입니다...");
+      const res = await apiCall("submit_manual_cookies", nidAut, nidSes);
+      if (res.ok) {
+        state.user = res.user;
+        if (Array.isArray(res.followedChannelIds)) {
+          setFollowedChannelIds(res.followedChannelIds);
+        } else {
+          refreshFollowedChannelsFromServer().catch(() => {});
+        }
+        renderAuthArea();
+        syncFollowFilterUi();
+        syncCardFollowButtons();
+        refreshAllLiveSlotFollows();
+        closeLoginModal();
+        showToast(res.message || "로그인되었습니다.");
+        await triggerRefresh(state.filters.talk_only, state.filters.min_viewers, state.filters.max_viewers, state.filters.uptime_max_minutes, state.filters.category_type, state.filters.category_id, state.filters.category_value);
+      } else {
+        setLoginStatus(res.message || "쿠키 로그인 실패", "err");
+      }
+    });
+
+    // Close modals on backdrop click / buttons / Escape
+    $("blockedModal").addEventListener("click", (ev) => {
+      if (ev.target === $("blockedModal")) closeBlockedModal();
+    });
+    $("loginModal").addEventListener("click", (ev) => {
+      if (ev.target === $("loginModal")) closeLoginModal();
+    });
+    $("toggleSidebarBtn").addEventListener("click", () => {
+      const nextCollapsed = !state.settings.sidebar_collapsed;
+      state.settings.sidebar_collapsed = nextCollapsed;
+      syncSidebarCollapseUi();
+      saveSettingsPatch({ sidebar_collapsed: nextCollapsed });
+    });
+    $("settingsModalBtn").addEventListener("click", openSettingsModal);
+    $("closeSettingsModalBtn").addEventListener("click", closeSettingsModal);
+    $("settingsModal").addEventListener("click", (ev) => {
+      if (ev.target === $("settingsModal")) closeSettingsModal();
+    });
+    document.querySelectorAll("#themeModeGroup .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextTheme = btn.dataset.value === "light" ? "light" : "dark";
+        state.settings.theme = nextTheme;
+        syncSettingsUi();
+        saveSettingsPatch({ theme: nextTheme });
+      });
+    });
+    document.querySelectorAll("#accentColorGroup .accent-color-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextAccent = btn.dataset.accent || "green";
+        state.settings.accent_color = nextAccent;
+        syncSettingsUi();
+        saveSettingsPatch({ accent_color: nextAccent });
+      });
+    });
+    document.querySelectorAll("#linkOpenModeGroup .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextMode = btn.dataset.value === "new_window" ? "new_window" : "existing";
+        state.settings.link_open_mode = nextMode;
+        syncSettingsUi();
+        saveSettingsPatch({ link_open_mode: nextMode });
+      });
+    });
+    document.querySelectorAll("#liveLayoutModeGroup .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const val = btn.dataset.value;
+        const nextLayoutPref = val === "horizontal" || val === "vertical" ? val : "auto";
+        state.settings.live_layout_mode = nextLayoutPref;
+        syncSettingsUi();
+        saveSettingsPatch({ live_layout_mode: nextLayoutPref });
+        if (state.liveMode !== "off") {
+          setLiveModeLayout(resolveDesiredLiveLayout());
+        }
+      });
+    });
+    document.querySelectorAll("#liveSlotCountGroup .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        applyLiveSlotCount(btn.dataset.value);
+      });
+    });
+    document.querySelectorAll("#latencyCorrectionModeGroup .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextMode = btn.dataset.value === "smooth" ? "smooth" : "instant";
+        state.settings.latency_correction_mode = nextMode;
+        syncSettingsUi();
+        saveSettingsPatch({ latency_correction_mode: nextMode });
+      });
+    });
+    $("latencySmoothSpeedInput")?.addEventListener("input", (ev) => {
+      const val = Number(ev.target.value);
+      const safe = Number.isFinite(val) ? Math.max(1.05, Math.min(1.5, Math.round(val * 20) / 20)) : 1.1;
+      state.settings.latency_smooth_speed = safe;
+      const valEl = $("latencySmoothSpeedValue");
+      if (valEl) valEl.textContent = formatLatencySpeed(safe);
+    });
+    $("latencySmoothSpeedInput")?.addEventListener("change", (ev) => {
+      const val = Number(ev.target.value);
+      const safe = Number.isFinite(val) ? Math.max(1.05, Math.min(1.5, Math.round(val * 20) / 20)) : 1.1;
+      state.settings.latency_smooth_speed = safe;
+      syncSettingsUi();
+      saveSettingsPatch({ latency_smooth_speed: safe });
+    });
+    $("autoLatencyToggle")?.addEventListener("change", (ev) => {
+      const checked = Boolean(ev.target.checked);
+      state.settings.auto_latency_enabled = checked;
+      syncSettingsUi();
+      saveSettingsPatch({ auto_latency_enabled: checked });
+    });
+    $("autoDisableNotifyToggle")?.addEventListener("change", (ev) => {
+      const checked = Boolean(ev.target.checked);
+      state.settings.auto_disable_follow_notification = checked;
+      syncSettingsUi();
+      saveSettingsPatch({ auto_disable_follow_notification: checked });
+    });
+    $("autoLatencyThresholdInput")?.addEventListener("input", (ev) => {
+      const val = Number.parseInt(ev.target.value, 10);
+      const safe = Number.isFinite(val) ? Math.max(5, Math.min(20, val)) : 10;
+      state.settings.auto_latency_threshold = safe;
+      const valEl = $("autoLatencyThresholdValue");
+      if (valEl) valEl.textContent = `${safe}초`;
+    });
+    $("autoLatencyThresholdInput")?.addEventListener("change", (ev) => {
+      const val = Number.parseInt(ev.target.value, 10);
+      const safe = Number.isFinite(val) ? Math.max(5, Math.min(20, val)) : 10;
+      state.settings.auto_latency_threshold = safe;
+      syncSettingsUi();
+      saveSettingsPatch({ auto_latency_threshold: safe });
+    });
+    $("autoCheckUpdateCheckbox").addEventListener("change", (ev) => {
+      const checked = Boolean(ev.target.checked);
+      state.settings.auto_check_update = checked;
+      saveSettingsPatch({ auto_check_update: checked });
+    });
+    $("checkUpdateBtn").addEventListener("click", () => {
+      runUpdateCheck({ silent: false });
+    });
+
+    $("closeConfirmModalBtn").addEventListener("click", closeConfirmModal);
+    $("confirmCancelBtn").addEventListener("click", closeConfirmModal);
+    $("confirmModal").addEventListener("click", (ev) => {
+      if (ev.target === $("confirmModal")) closeConfirmModal();
+    });
+    $("confirmOkBtn").addEventListener("click", () => {
+      const cb = state.confirmCallback;
+      if (cb) {
+        cb();
+      } else {
+        closeConfirmModal();
+      }
+    });
+
+    $("closeAlertModalBtn").addEventListener("click", closeAlertModal);
+    $("alertModalConfirmBtn").addEventListener("click", closeAlertModal);
+    $("alertModal").addEventListener("click", (ev) => {
+      if (ev.target === $("alertModal")) closeAlertModal();
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "F5") {
+        ev.preventDefault();
+        if (!ev.repeat) {
+          if (state.smokeMode) {
+            window.__smokeTestF5Triggered = true;
+          } else {
+            triggerRefresh(
+              state.filters.talk_only,
+              state.filters.min_viewers,
+              state.filters.max_viewers,
+              state.filters.uptime_max_minutes,
+              state.filters.category_type,
+              state.filters.category_id,
+              state.filters.category_value
+            );
+          }
+        }
+        return;
+      }
+      if (ev.key === "Escape" && $("liveSlotContextMenu") && !$("liveSlotContextMenu").classList.contains("hidden")) {
+        ev.preventDefault();
+        closeLiveSlotContextMenu();
+        return;
+      }
+      if (ev.key === "Escape" && !$("confirmModal").classList.contains("hidden")) {
+        ev.preventDefault();
+        closeConfirmModal();
+        return;
+      }
+      if (ev.key === "Escape" && !$("categoryModal").classList.contains("hidden")) {
+        ev.preventDefault();
+        closeCategoryModal();
+        return;
+      }
+      if (ev.key === "Escape" && !$("settingsModal").classList.contains("hidden")) {
+        ev.preventDefault();
+        closeSettingsModal();
+        return;
+      }
+      if (!$("alertModal").classList.contains("hidden") && (ev.key === "Escape" || ev.key === "Enter")) {
+        ev.preventDefault();
+        closeAlertModal();
+      }
+    });
+  }
+
+  async function initApp() {
+    bindEvents();
+    setupInfiniteScroll();
+
+    const initial = await apiCall("get_initial_state");
+    state.smokeMode = Boolean(initial.smokeMode);
+    state.appVersion = initial.appVersion || "v1.00";
+    state.tagSetsMeta = initial.tagSets || {};
+    state.lastKnownYmd = formatYmd(new Date());
+    state.filters = { ...state.filters, ...(initial.filters || {}) };
+    state.settings = { ...state.settings, ...(initial.settings || {}) };
+    state.autoRefreshUnit = preferredUnitForSeconds(
+      Number.parseInt(state.filters.auto_refresh_seconds, 10) || 60
+    );
+    if (state.filters.first_broadcast_min_preset) {
+      state.filters.first_broadcast_start = computePresetDate(state.filters.first_broadcast_min_preset);
+    } else if (state.filters.first_broadcast_preset) {
+      const range = computePresetDateRange(state.filters.first_broadcast_preset);
+      state.filters.first_broadcast_start = range.start;
+    }
+    if (state.filters.first_broadcast_max_preset) {
+      state.filters.first_broadcast_end = computePresetDate(state.filters.first_broadcast_max_preset);
+      state.filters.first_broadcast_end_tracks_today = state.filters.first_broadcast_max_preset === "today";
+    } else if (state.filters.first_broadcast_preset) {
+      const range = computePresetDateRange(state.filters.first_broadcast_preset);
+      state.filters.first_broadcast_end = range.end;
+      state.filters.first_broadcast_end_tracks_today = true;
+    }
+    state.blockedChannels = initial.blockedChannels || {};
+    state.user = initial.user || { loggedIn: false };
+    setFollowedChannelIds(initial.followedChannelIds || []);
+
+    syncSidebarCollapseUi();
+    syncSettingsUi();
+    syncSidebarInputsFromState();
+    updateBlockedBadge();
+    renderAuthArea();
+    rescheduleAutoRefresh();
+
+    if (!state.smokeMode && !state.dateWatcherTimer) {
+      state.dateWatcherTimer = setInterval(() => applyDateRollover(), 30000);
+    }
+
+    window.__chzzkExplorerReady = true;
+    await runQuery({ skipAutoFetch: Boolean(initial.smokeMode) });
+    if (!state.smokeMode && state.settings.auto_check_update) {
+      setTimeout(() => {
+        runUpdateCheck({ silent: true }).catch(() => {});
+      }, 2500);
+    }
+  }
+
+  // Hook for automated --smoke-test-out verification
+  window.__smokeTestApplyTalkAndRender = () => {
+    window.__smokeTestResult = null;
+    state.filters.category_type = "ETC";
+    state.filters.category_id = "talk";
+    state.filters.category_value = "talk";
+    state.filters.talk_only = true;
+    syncSidebarInputsFromState();
+    runQuery({ skipAutoFetch: true })
+      .then((res) => {
+        window.__smokeTestResult = {
+          done: true,
+          totalFiltered: res ? res.totalFiltered : 0,
+          totalCached: res ? res.totalCached : 0,
+          renderedCards: document.querySelectorAll(".stream-card").length,
+        };
+      })
+      .catch((err) => {
+        window.__smokeTestResult = {
+          done: true,
+          error: String(err),
+          renderedCards: 0,
+        };
+      });
+    return true;
+  };
+
+  window.__smokeTestInfiniteScroll = () => {
+    window.__smokeTestScrollResult = null;
+    const waitForLoadMoreDone = async () => {
+      for (let i = 0; i < 40; i++) {
+        await new Promise((r) => setTimeout(r, 30));
+        if (!state.isLoadingMore) break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    };
+    (async () => {
+      if (state.lastQueryPromise) {
+        await state.lastQueryPromise.catch(() => {});
+      }
+      const mainArea = $("mainScrollArea");
+      state.filters.category_type = "";
+      state.filters.category_id = "";
+      state.filters.category_value = "";
+      state.filters.talk_only = false;
+      state.filters.sort_by = "popular";
+      syncSidebarInputsFromState();
+      await runQuery({ skipAutoFetch: true });
+
+      const totalItems = state.allFilteredItems.length;
+      const initialCards = document.querySelectorAll(".stream-card").length;
+      const initialScrollTop = mainArea.scrollTop;
+      const sentinelTextInitial = ($("scrollSentinelText")?.textContent || "").trim();
+      const loadMoreBtnVisibleInitial = !$("scrollLoadMoreBtn").classList.contains("hidden");
+
+      mainArea.scrollTop = mainArea.scrollHeight;
+      mainArea.dispatchEvent(new Event("scroll"));
+      await waitForLoadMoreDone();
+      const cardsAfterScroll1 = document.querySelectorAll(".stream-card").length;
+
+      mainArea.scrollTop = mainArea.scrollHeight;
+      mainArea.dispatchEvent(new Event("scroll"));
+      await waitForLoadMoreDone();
+      const cardsAfterScroll2 = document.querySelectorAll(".stream-card").length;
+
+      mainArea.scrollTop = 350;
+      document.querySelector("#autoRefreshToggleGroup .seg-btn[data-value='on']").click();
+      if (state.lastQueryPromise) await state.lastQueryPromise.catch(() => {});
+      const scrollTopAfterAutoRefreshOn = mainArea.scrollTop;
+      document.querySelector("#autoRefreshToggleGroup .seg-btn[data-value='off']").click();
+      if (state.lastQueryPromise) await state.lastQueryPromise.catch(() => {});
+
+      document.querySelector("#sortTabs .sort-tab[data-sort='latest']").click();
+      if (state.lastQueryPromise) await state.lastQueryPromise.catch(() => {});
+      const scrollTopAfterSort = mainArea.scrollTop;
+      const cardsAfterSort = document.querySelectorAll(".stream-card").length;
+
+      document.querySelector("#sortTabs .sort-tab[data-sort='popular']").click();
+      if (state.lastQueryPromise) await state.lastQueryPromise.catch(() => {});
+
+      window.__smokeTestScrollResult = {
+        done: true,
+        totalItems,
+        initialCards,
+        initialScrollTop,
+        sentinelTextInitial,
+        loadMoreBtnVisibleInitial,
+        cardsAfterScroll1,
+        cardsAfterScroll2,
+        scrollTopAfterAutoRefreshOn,
+        scrollTopAfterSort,
+        cardsAfterSort,
+      };
+    })().catch((err) => {
+      window.__smokeTestScrollResult = {
+        done: true,
+        error: String(err),
+      };
+    });
+    return true;
+  };
+
+  window.__smokeTestCategoryModal = () => {
+    window.__smokeTestCategoryResult = null;
+    (async () => {
+      const titleBefore = ($("currentCategoryTitle")?.textContent || "").replace(/\s+/g, " ").trim();
+      const valueBefore = ($("currentCategoryValue")?.textContent || "").trim();
+      const clearHiddenBefore = $("clearCategoryBtn").classList.contains("hidden");
+      const talkBtnLabel = ($("talkCategoryBtn")?.textContent || "").trim();
+      const findBtnLabel = ($("openCategoryModalBtn")?.textContent || "").trim();
+
+      $("talkCategoryBtn").click();
+      if (state.lastQueryPromise) await state.lastQueryPromise.catch(() => {});
+      const afterTalkClick = {
+        categoryId: state.filters.category_id,
+        categoryValue: ($("currentCategoryValue")?.textContent || "").trim(),
+        clearHidden: $("clearCategoryBtn").classList.contains("hidden"),
+        talkBtnActive: $("talkCategoryBtn").classList.contains("active"),
+      };
+
+      $("clearCategoryBtn").click();
+      if (state.lastQueryPromise) await state.lastQueryPromise.catch(() => {});
+      const afterClearBeforeModal = {
+        categoryId: state.filters.category_id,
+        categoryValue: ($("currentCategoryValue")?.textContent || "").trim(),
+        clearHidden: $("clearCategoryBtn").classList.contains("hidden"),
+      };
+
+      $("openCategoryModalBtn").click();
+      const modalOpened = !$("categoryModal").classList.contains("hidden");
+      for (let i = 0; i < 80; i++) {
+        await new Promise((r) => setTimeout(r, 150));
+        if (!state.categoriesLoading && (state.categories || []).length > 0) break;
+      }
+
+      const categoryCount = (state.categories || []).length;
+      const domItemsCount = document.querySelectorAll("#categoryListContainer .category-item").length;
+      const isSortedByLiveCountDesc = (state.categories || []).every((item, idx, arr) => {
+        if (idx === 0) return true;
+        return (arr[idx - 1].openLiveCount || 0) >= (item.openLiveCount || 0);
+      });
+
+      const viewersSortBtn = document.querySelector("#categorySortGroup .seg-btn[data-sort='viewers']");
+      const liveSortBtn = document.querySelector("#categorySortGroup .seg-btn[data-sort='live_count']");
+      viewersSortBtn.click();
+      const sortAfterViewerClick = state.categorySort;
+      const domCounts = Array.from(document.querySelectorAll("#categoryListContainer .category-item")).slice(0, 5);
+      liveSortBtn.click();
+      const sortAfterLiveClick = state.categorySort;
+
+      const targetCat =
+        (state.categories || []).find(
+          (c) => String(c.categoryId || "").toLowerCase() !== "talk" && Number(c.openLiveCount || 0) > 0
+        ) || (state.categories || [])[0];
+      const searchInput = $("categorySearchInput");
+      searchInput.value = targetCat ? String(targetCat.categoryValue || targetCat.categoryId || "").slice(0, 4) : "";
+      searchInput.dispatchEvent(new Event("input"));
+      const filteredDomCount = document.querySelectorAll("#categoryListContainer .category-item").length;
+
+      const itemBtn = targetCat
+        ? Array.from(document.querySelectorAll("#categoryListContainer .category-item")).find(
+            (el) => el.dataset.categoryId === String(targetCat.categoryId)
+          ) || document.querySelector("#categoryListContainer .category-item")
+        : null;
+      const pickedCategoryId = itemBtn ? itemBtn.dataset.categoryId : "";
+      const pickedCategoryValue = itemBtn ? itemBtn.dataset.categoryValue : "";
+      if (itemBtn) itemBtn.click();
+      if (state.lastQueryPromise) await state.lastQueryPromise.catch(() => {});
+
+      const modalClosedAfterSelect = $("categoryModal").classList.contains("hidden");
+      const activeCategoryIdAfterSelect = state.filters.category_id;
+      const activeCategoryLabelAfterSelect = ($("currentCategoryValue")?.textContent || "").trim();
+      const clearHiddenAfterSelect = $("clearCategoryBtn").classList.contains("hidden");
+      const renderedCardsForCat = document.querySelectorAll(".stream-card").length;
+      const firstCardAvatarBtnExists = Boolean(document.querySelector(".stream-card .channel-avatar-btn"));
+      const catBadgeEl = document.querySelector(".stream-card .cat-badge");
+      const catBadgeText = (catBadgeEl?.textContent || "").trim();
+      const catBadgeBg = catBadgeEl ? getComputedStyle(catBadgeEl).backgroundColor : "";
+
+      if (catBadgeEl) {
+        catBadgeEl.click();
+        if (state.lastQueryPromise) await state.lastQueryPromise.catch(() => {});
+      }
+      const badgeClickMatchedCat = Boolean(
+        catBadgeEl && state.filters.category_id && ($("currentCategoryValue")?.textContent || "").trim()
+      );
+
+      $("clearCategoryBtn").click();
+      if (state.lastQueryPromise) await state.lastQueryPromise.catch(() => {});
+
+      window.__smokeTestCategoryResult = {
+        done: true,
+        titleBefore,
+        valueBefore,
+        clearHiddenBefore,
+        talkBtnLabel,
+        findBtnLabel,
+        afterTalkClick,
+        afterClearBeforeModal,
+        modalOpened,
+        categoryCount,
+        domItemsCount,
+        isSortedByLiveCountDesc,
+        sortAfterViewerClick,
+        viewerTopCountChecked: domCounts.length > 0,
+        sortAfterLiveClick,
+        filteredDomCount,
+        pickedCategoryId,
+        pickedCategoryValue,
+        modalClosedAfterSelect,
+        activeCategoryIdAfterSelect,
+        activeCategoryLabelAfterSelect,
+        clearHiddenAfterSelect,
+        renderedCardsForCat,
+        firstCardAvatarBtnExists,
+        catBadgeText,
+        catBadgeHasBg: Boolean(catBadgeBg && catBadgeBg !== "rgba(0, 0, 0, 0)" && catBadgeBg !== "transparent"),
+        badgeClickMatchedCat,
+        restoredCategoryId: state.filters.category_id,
+        restoredCategoryLabel: ($("currentCategoryValue")?.textContent || "").trim(),
+        restoredClearHidden: $("clearCategoryBtn").classList.contains("hidden"),
+      };
+    })().catch((err) => {
+      window.__smokeTestCategoryResult = {
+        done: true,
+        error: String(err),
+      };
+    });
+    return true;
+  };
+
+  window.__smokeTestLiveMode = () => {
+    window.__smokeTestLiveModeResult = null;
+    (async () => {
+      if (state.lastQueryPromise) await state.lastQueryPromise.catch(() => {});
+      const sidebar = $("filterSidebar");
+      const toggleSidebarBtn = $("toggleSidebarBtn");
+      const settingsBtn = $("settingsModalBtn");
+      const liveBtn = $("liveModeToggleBtn");
+
+      if (sidebar.classList.contains("collapsed")) {
+        toggleSidebarBtn.click();
+      }
+      const gearExpanded = settingsBtn.getBoundingClientRect();
+      const liveExpanded = liveBtn.getBoundingClientRect();
+      const expandedButtonRightOfSettings =
+        liveExpanded.width > 0 && gearExpanded.width > 0 && liveExpanded.left >= gearExpanded.right - 2;
+      const liveBtnLabel = (liveBtn.querySelector(".sidebar-live-mode-label")?.textContent || "").trim();
+
+      toggleSidebarBtn.click();
+      const gearCollapsed = settingsBtn.getBoundingClientRect();
+      const liveCollapsed = liveBtn.getBoundingClientRect();
+      const collapsedButtonAboveSettings =
+        liveCollapsed.width > 0 && gearCollapsed.width > 0 && liveCollapsed.bottom <= gearCollapsed.top + 4;
+      toggleSidebarBtn.click();
+
+      const aspectRatio12Checks = {
+        atExact12: resolveAutoLiveLayout(1200, 1000) === "horizontal",
+        below12: resolveAutoLiveLayout(1199, 1000) === "vertical",
+        wide1360x880: resolveAutoLiveLayout(1360, 880) === "horizontal",
+        tall960x1000: resolveAutoLiveLayout(960, 1000) === "vertical",
+      };
+
+      liveBtn.click();
+      await new Promise((r) => setTimeout(r, 200));
+      const slot2HiddenAtDefaultCount2 = $("liveSlot2").classList.contains("hidden");
+
+      const liveStageVisible = !$("liveStage").classList.contains("hidden");
+      const explorerRect = $("explorerPane").getBoundingClientRect();
+      const stageRect = $("liveStage").getBoundingClientRect();
+      const slot0Rect = $("liveSlot0").getBoundingClientRect();
+      const slot1Rect = $("liveSlot1").getBoundingClientRect();
+
+      const cards = Array.from(document.querySelectorAll(".stream-card"));
+      const nonAdultCards = cards.filter((c) => !c.querySelector(".badge-adult"));
+      const card1 = nonAdultCards[0] || cards[0];
+      const card2 = nonAdultCards[1] || cards[1];
+      if (!card1 || !card2) {
+        throw new Error("Need at least 2 stream cards for live mode smoke test");
+      }
+      const cid1 = card1.dataset.channelId;
+      const cid2 = card2.dataset.channelId;
+
+      // Verify hover block button sits below left LIVE/viewer badges & heart follow button exists bottom-left
+      const badgesLeftRect = card1.querySelector(".thumb-badges-left")?.getBoundingClientRect();
+      const blockBtnRect = card1.querySelector(".card-block-btn")?.getBoundingClientRect();
+      const heartBtn1 = card1.querySelector(".card-follow-btn");
+      const heartBtnRect = heartBtn1?.getBoundingClientRect();
+      const cardButtonsLayoutOk = Boolean(
+        badgesLeftRect &&
+        blockBtnRect &&
+        heartBtnRect &&
+        blockBtnRect.top >= badgesLeftRect.bottom - 1 &&
+        heartBtnRect.left < badgesLeftRect.left + 30 &&
+        heartBtnRect.bottom > badgesLeftRect.bottom
+      );
+
+      const waitForSlotAutoPlayer = async (slotIdx, minAutoCount) => {
+        let player = {};
+        for (let i = 0; i < 70; i++) {
+          await new Promise((r) => setTimeout(r, 250));
+          const st = await apiCall("get_live_pane_state");
+          const slot = st?.slots?.[slotIdx];
+          if (slot && (slot.autoSetupCount || 0) >= minAutoCount && slot.ready) {
+            player = await apiCall("inspect_live_slot_player", slotIdx);
+            if (player?.auto?.stoppedReason === "completed") break;
+          }
+        }
+        return player;
+      };
+
+      const dragCardToSlot = async (cardEl, targetSlotIdx, testClickSuppression = false) => {
+        const cRect = cardEl.getBoundingClientRect();
+        const tRect = $(`liveSlotBody${targetSlotIdx}`).getBoundingClientRect();
+        const sx = cRect.left + Math.min(40, cRect.width / 2);
+        const sy = cRect.top + Math.min(30, cRect.height / 2);
+        const ex = tRect.left + tRect.width / 2;
+        const ey = tRect.top + tRect.height / 2;
+
+        cardEl.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerId: 101, clientX: sx, clientY: sy }));
+        window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerId: 101, clientX: sx + 20, clientY: sy }));
+        const ghostVisibleDuringDrag = !$("liveDragGhost").classList.contains("hidden");
+        window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerId: 101, clientX: ex, clientY: ey }));
+        const hoverClassApplied = $(`liveSlot${targetSlotIdx}`).classList.contains("drop-hover");
+        window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 101, clientX: ex, clientY: ey }));
+        if (testClickSuppression) {
+          cardEl.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+        }
+        await new Promise((r) => setTimeout(r, 450));
+        return { ghostVisibleDuringDrag, hoverClassApplied };
+      };
+
+      window.__smokeTestDragSuppressedClickCount = 0;
+      const drag1 = await dragCardToSlot(card1, 0, true);
+      const clickSuppressedAfterDrag = (window.__smokeTestDragSuppressedClickCount || 0) === 1;
+      const stateAfterFirstDrop = await apiCall("get_live_pane_state");
+
+      const drag2 = await dragCardToSlot(card2, 0);
+      const afterReplacePlayer = await waitForSlotAutoPlayer(0, 1);
+      const stateAfterReplaceDrop = await apiCall("get_live_pane_state");
+      const autoCountBeforeReload = stateAfterReplaceDrop?.slots?.[0]?.autoSetupCount || 1;
+
+      $("liveSlotReload0").click();
+      const afterReloadPlayer = await waitForSlotAutoPlayer(0, autoCountBeforeReload + 1);
+      const stateAfterReloadSlot0 = await apiCall("get_live_pane_state");
+
+      await dragCardToSlot(card1, 1);
+      const stateAfterBothSlots = await apiCall("get_live_pane_state");
+
+      // Follow & Latency UI checks on slot 0
+      const latEl0 = $("liveSlotLatency0");
+      const catchBtn0 = $("liveSlotCatchup0");
+      const followBtn0 = $("liveSlotFollow0");
+      const reloadBtn0 = $("liveSlotReload0");
+      const latencyLeftOfCatchup = Boolean(
+        latEl0 &&
+        catchBtn0 &&
+        followBtn0 &&
+        !latEl0.classList.contains("hidden") &&
+        !catchBtn0.classList.contains("hidden") &&
+        latEl0.getBoundingClientRect().right <= catchBtn0.getBoundingClientRect().left + 2 &&
+        catchBtn0.getBoundingClientRect().right <= followBtn0.getBoundingClientRect().left + 2
+      );
+      const latStyleBase = latEl0 ? getComputedStyle(latEl0) : null;
+      const latencyNoBoxStyle = Boolean(
+        latStyleBase &&
+        (latStyleBase.backgroundColor === "rgba(0, 0, 0, 0)" || latStyleBase.backgroundColor === "transparent") &&
+        latStyleBase.borderTopWidth === "0px"
+      );
+      const catchBtnLabel = (catchBtn0?.textContent || "").trim();
+      const savedLatStats = state.liveSlots[0]?.latencyStats || null;
+      window.__onLiveSlotLatency(0, cid2, { latencySec: 3.3, source: "liveInfo" });
+      const latTextAt33 = (latEl0?.textContent || "").trim();
+      const latNormalHasClass = Boolean(latEl0?.classList.contains("latency-normal"));
+      const colorNormal = latEl0 ? getComputedStyle(latEl0).color : "";
+      const catchColorNormal = catchBtn0 ? getComputedStyle(catchBtn0).color : "";
+      const catchBorderNormal = catchBtn0 ? getComputedStyle(catchBtn0).borderColor : "";
+
+      window.__onLiveSlotLatency(0, cid2, { latencySec: 7.5, source: "liveInfo" });
+      const latWarnHasClass = Boolean(latEl0?.classList.contains("latency-warn"));
+      const colorWarn = latEl0 ? getComputedStyle(latEl0).color : "";
+      const catchColorWarn = catchBtn0 ? getComputedStyle(catchBtn0).color : "";
+
+      window.__onLiveSlotLatency(0, cid2, { latencySec: 12.8, source: "liveInfo" });
+      const latDangerHasClass = Boolean(latEl0?.classList.contains("latency-danger"));
+      const colorDanger = latEl0 ? getComputedStyle(latEl0).color : "";
+      const catchColorDanger = catchBtn0 ? getComputedStyle(catchBtn0).color : "";
+      const catchBorderDanger = catchBtn0 ? getComputedStyle(catchBtn0).borderColor : "";
+
+      const latencyTierColorsDistinct = Boolean(
+        colorNormal && colorWarn && colorDanger &&
+        colorNormal !== colorWarn && colorWarn !== colorDanger && colorNormal !== colorDanger
+      );
+      const catchupColorStatic = Boolean(
+        catchColorNormal &&
+        catchColorNormal === catchColorWarn &&
+        catchColorNormal === catchColorDanger &&
+        catchBorderNormal === catchBorderDanger
+      );
+      const catchupApiRes = await apiCall("catchup_live_slot", 0);
+      const smoothCatchupRes = await apiCall("catchup_live_slot", 0, "smooth", 1.3);
+      await new Promise((r) => setTimeout(r, 500));
+      const smoothPlayer = await apiCall("inspect_live_slot_player", 0);
+      const smoothCatchupActiveOrLive = Boolean(
+        smoothCatchupRes?.ok &&
+        (
+          (Number(smoothPlayer?.video?.playbackRate || 1) >= 1.25 && smoothPlayer?.latency?.catchingUp === true) ||
+          (typeof smoothPlayer?.latency?.latencySec === "number" && smoothPlayer.latency.latencySec <= 1.35)
+        )
+      );
+      await apiCall("catchup_live_slot", 0, "instant", 1.1).catch(() => {});
+      if (state.liveSlots[0]) {
+        state.liveSlots[0].latencyStats = savedLatStats;
+        renderLiveSlotLatencyUi(0);
+      }
+
+      const notifyBtn0 = $("liveSlotNotify0");
+      const notifyHiddenAtDefault = Boolean(notifyBtn0 && notifyBtn0.classList.contains("hidden"));
+      const followVisibleLeftOfReload = Boolean(
+        followBtn0 &&
+        reloadBtn0 &&
+        !followBtn0.classList.contains("hidden") &&
+        followBtn0.getBoundingClientRect().right <= reloadBtn0.getBoundingClientRect().left + 2
+      );
+      const followLabelDefault = (followBtn0?.textContent || "").trim();
+      const savedUser = state.user;
+      const savedFollowState = state.liveSlots[0]?.followState;
+      const savedNotifyState = state.liveSlots[0]?.notifyState;
+      state.user = { ...(savedUser || {}), loggedIn: true };
+      if (state.liveSlots[0]) {
+        state.liveSlots[0].followState = "following";
+        state.liveSlots[0].notifyState = true;
+      }
+      renderLiveSlotUi(0);
+      const followLabelFollowing = (followBtn0?.textContent || "").trim();
+      const followHasAccentClass = Boolean(followBtn0?.classList.contains("following"));
+      const notifyRightOfFollowLeftOfReload = Boolean(
+        followBtn0 &&
+        notifyBtn0 &&
+        reloadBtn0 &&
+        !notifyBtn0.classList.contains("hidden") &&
+        followBtn0.getBoundingClientRect().right <= notifyBtn0.getBoundingClientRect().left + 2 &&
+        notifyBtn0.getBoundingClientRect().right <= reloadBtn0.getBoundingClientRect().left + 2
+      );
+      const notifyOnHasClass = Boolean(
+        notifyBtn0?.classList.contains("notifying") && notifyBtn0?.getAttribute("aria-pressed") === "true"
+      );
+      window.__onLiveSlotFollowDetected(0, cid2, true, false);
+      const notifyOffClearsClass = Boolean(
+        notifyBtn0 &&
+        !notifyBtn0.classList.contains("hidden") &&
+        !notifyBtn0.classList.contains("notifying") &&
+        notifyBtn0.getAttribute("aria-pressed") === "false"
+      );
+      followBtn0.click();
+      const unfollowConfirmOpened = !$("confirmModal").classList.contains("hidden");
+      $("confirmCancelBtn").click();
+      const unfollowConfirmClosed = $("confirmModal").classList.contains("hidden");
+      state.user = savedUser;
+      if (state.liveSlots[0]) {
+        state.liveSlots[0].followState = savedFollowState || "not_following";
+        state.liveSlots[0].notifyState = savedNotifyState ?? false;
+      }
+      renderLiveSlotUi(0);
+
+      // Long title truncation check in live slot header
+      const savedLiveTitle = state.liveSlots[0]?.liveTitle || "";
+      if (state.liveSlots[0]) {
+        state.liveSlots[0].liveTitle = "아주 긴 방송 제목 테스트 ".repeat(14);
+        renderLiveSlotUi(0);
+      }
+      const titleEl0 = $("liveSlotTitle0");
+      const headerEl0 = $("liveSlot0")?.querySelector(".live-slot-header");
+      const actionsEl0 = $("liveSlot0")?.querySelector(".live-slot-actions");
+      const titleTruncated = Boolean(titleEl0 && titleEl0.scrollWidth > titleEl0.clientWidth);
+      const actionsFitInHeader = Boolean(
+        headerEl0 &&
+        actionsEl0 &&
+        actionsEl0.getBoundingClientRect().right <= headerEl0.getBoundingClientRect().right + 1 &&
+        actionsEl0.getBoundingClientRect().width > 0
+      );
+      if (state.liveSlots[0]) {
+        state.liveSlots[0].liveTitle = savedLiveTitle;
+        renderLiveSlotUi(0);
+      }
+
+      // Seamless layout mode switch via Settings (auto/horizontal -> vertical fixed) preserves active slots
+      document.querySelector("#liveLayoutModeGroup .seg-btn[data-value='vertical']").click();
+      await new Promise((r) => setTimeout(r, 220));
+      const explorerVerticalRect = $("explorerPane").getBoundingClientRect();
+      const stageVerticalRect = $("liveStage").getBoundingClientRect();
+      const slot0VerticalRect = $("liveSlot0").getBoundingClientRect();
+      const slot1VerticalRect = $("liveSlot1").getBoundingClientRect();
+      const stateAfterSwitchToVertical = await apiCall("get_live_pane_state");
+      const verticalPreservedNoReload = Boolean(
+        stateAfterSwitchToVertical?.layoutMode === "vertical" &&
+        stateAfterSwitchToVertical?.slots?.[0]?.channelId === cid2 &&
+        stateAfterSwitchToVertical?.slots?.[1]?.channelId === cid1 &&
+        stateAfterSwitchToVertical?.slots?.[0]?.loadCount === stateAfterBothSlots?.slots?.[0]?.loadCount &&
+        stateAfterSwitchToVertical?.slots?.[1]?.loadCount === stateAfterBothSlots?.slots?.[1]?.loadCount &&
+        stateAfterSwitchToVertical?.slots?.[0]?.createdWebviewCount === stateAfterBothSlots?.slots?.[0]?.createdWebviewCount &&
+        stateAfterSwitchToVertical?.slots?.[1]?.createdWebviewCount === stateAfterBothSlots?.slots?.[1]?.createdWebviewCount
+      );
+
+      // Switch live slot count 2 -> 3 in Settings, load slot 2 without interrupting slots 0 & 1
+      document.querySelector("#liveSlotCountGroup .seg-btn[data-value='3']").click();
+      await new Promise((r) => setTimeout(r, 220));
+      const slot2VisibleAtCount3 = !$("liveSlot2").classList.contains("hidden");
+      const slot2RectVertical3 = $("liveSlot2").getBoundingClientRect();
+      const card3 = nonAdultCards[2] || cards[2] || card1;
+      await dragCardToSlot(card3, 2);
+      const stateAfterThreeSlots = await apiCall("get_live_pane_state");
+      const threeSlotsPreservedExisting = Boolean(
+        stateAfterThreeSlots?.slotCount === 3 &&
+        stateAfterThreeSlots?.slots?.[0]?.loadCount === stateAfterSwitchToVertical?.slots?.[0]?.loadCount &&
+        stateAfterThreeSlots?.slots?.[1]?.loadCount === stateAfterSwitchToVertical?.slots?.[1]?.loadCount &&
+        stateAfterThreeSlots?.slots?.[2]?.active === true &&
+        stateAfterThreeSlots?.slots?.[2]?.webviewCreated === true
+      );
+
+      // Switch live slot count 3 -> 1 -> keeps slot 0 playing without reload, closes slots 1 & 2
+      document.querySelector("#liveSlotCountGroup .seg-btn[data-value='1']").click();
+      await new Promise((r) => setTimeout(r, 220));
+      const stateAfterOneSlot = await apiCall("get_live_pane_state");
+      const oneSlotTrimmedCleanly = Boolean(
+        stateAfterOneSlot?.slotCount === 1 &&
+        $("liveSlot1").classList.contains("hidden") &&
+        $("liveSlot2").classList.contains("hidden") &&
+        stateAfterOneSlot?.slots?.[0]?.active === true &&
+        stateAfterOneSlot?.slots?.[0]?.loadCount === stateAfterThreeSlots?.slots?.[0]?.loadCount &&
+        stateAfterOneSlot?.slots?.[1]?.active === false &&
+        stateAfterOneSlot?.slots?.[2]?.active === false
+      );
+
+      // Restore defaults ("auto" & 2 slots) before testing right-click context menu & closing
+      document.querySelector("#liveSlotCountGroup .seg-btn[data-value='2']").click();
+      document.querySelector("#liveLayoutModeGroup .seg-btn[data-value='auto']").click();
+      await new Promise((r) => setTimeout(r, 200));
+
+      // Right-click liveModeToggleBtn fixed-position context menu test
+      const liveBtnRectForMenu = liveBtn.getBoundingClientRect();
+      liveBtn.dispatchEvent(
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          button: 2,
+          clientX: liveBtnRectForMenu.left + 4,
+          clientY: liveBtnRectForMenu.top + 4,
+        })
+      );
+      const contextMenuEl = $("liveSlotContextMenu");
+      const contextMenuOpened = Boolean(contextMenuEl && !contextMenuEl.classList.contains("hidden"));
+      const menuRectPosA = contextMenuEl?.getBoundingClientRect();
+      liveBtn.dispatchEvent(
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          button: 2,
+          clientX: liveBtnRectForMenu.right - 4,
+          clientY: liveBtnRectForMenu.bottom - 4,
+        })
+      );
+      const menuRectPosB = contextMenuEl?.getBoundingClientRect();
+      const contextMenuFixedPosition = Boolean(
+        menuRectPosA &&
+        menuRectPosB &&
+        Math.abs(menuRectPosA.left - menuRectPosB.left) < 1 &&
+        Math.abs(menuRectPosA.top - menuRectPosB.top) < 1
+      );
+      const contextMenuRightOfButtonNoOverlap = Boolean(
+        menuRectPosB &&
+        menuRectPosB.left >= liveBtnRectForMenu.right + 4
+      );
+      contextMenuEl?.querySelector(".context-menu-item[data-slot-count='3']")?.click();
+      await new Promise((r) => setTimeout(r, 150));
+      const contextMenuSelected3 = Boolean(
+        state.settings.live_slot_count === 3 &&
+        contextMenuEl?.classList.contains("hidden") &&
+        !$("liveSlot2").classList.contains("hidden")
+      );
+      liveBtn.dispatchEvent(
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          button: 2,
+          clientX: liveBtnRectForMenu.left + 8,
+          clientY: liveBtnRectForMenu.top + 8,
+        })
+      );
+      contextMenuEl?.querySelector(".context-menu-item[data-slot-count='2']")?.click();
+      await new Promise((r) => setTimeout(r, 150));
+      const contextMenuRestored2 = Boolean(
+        state.settings.live_slot_count === 2 &&
+        $("liveSlot2").classList.contains("hidden")
+      );
+
+      // Verify WebView2 follow-detect sync updates both live slot button and card heart button
+      const savedUserLiveSync = state.user;
+      const savedFollowedLiveSync = new Set(state.followedChannelIds);
+      const savedSlot0State = state.liveSlots[0]?.followState;
+      state.user = { ...(savedUserLiveSync || {}), loggedIn: true };
+      window.__onLiveSlotFollowDetected(0, cid2, true);
+      const liveDetectSyncSlotFollowing = Boolean(
+        $("liveSlotFollow0")?.classList.contains("following") &&
+        $("liveSlotFollow0")?.textContent?.trim() === "언팔로우"
+      );
+      const card2ForSync = document.querySelector(`.stream-card[data-channel-id="${cid2}"]`);
+      const liveDetectSyncCardHeartFollowing = Boolean(
+        card2ForSync?.querySelector(".card-follow-btn")?.classList.contains("following")
+      );
+      state.user = savedUserLiveSync;
+      state.followedChannelIds = savedFollowedLiveSync;
+      if (state.liveSlots[0]) state.liveSlots[0].followState = savedSlot0State || "not_following";
+      renderLiveSlotUi(0);
+      syncCardFollowButtons(cid2);
+
+      $("liveSlotClose0").click();
+      await new Promise((r) => setTimeout(r, 200));
+      const stateAfterCloseSlot0 = await apiCall("get_live_pane_state");
+
+      liveBtn.click();
+      await new Promise((r) => setTimeout(r, 200));
+      const stateAfterExit = await apiCall("get_live_pane_state");
+      const explorerRectAfterExit = $("explorerPane").getBoundingClientRect();
+
+      // Blocked channels bulk clear confirmation popup check
+      const blkRes = await apiCall("block_channel", {
+        channelId: cid1,
+        channelName: "테스트차단",
+        channelImageUrl: "",
+      });
+      state.blockedChannels = blkRes.blockedChannels || state.blockedChannels;
+      updateBlockedBadge();
+      openBlockedModal();
+      $("clearAllBlockedBtn").click();
+      const blockedConfirmOpened = !$("confirmModal").classList.contains("hidden");
+      $("confirmCancelBtn").click();
+      const blockedPreservedOnCancel = Boolean(state.blockedChannels && state.blockedChannels[cid1]);
+      $("clearAllBlockedBtn").click();
+      $("confirmOkBtn").click();
+      await new Promise((r) => setTimeout(r, 150));
+      const blockedClearedOnConfirm = Object.keys(state.blockedChannels || {}).length === 0;
+      closeBlockedModal();
+
+      window.__smokeTestLiveModeResult = {
+        done: true,
+        expandedButtonRightOfSettings,
+        collapsedButtonAboveSettings,
+        liveBtnLabel,
+        aspectRatio12Checks,
+        slot2HiddenAtDefaultCount2,
+        liveStageVisible,
+        explorerWidthRatio: explorerRect.width / (window.innerWidth || 1),
+        stageWidthRatio: stageRect.width / (window.innerWidth || 1),
+        slotsStackedVertically: slot0Rect.bottom <= slot1Rect.top + 4 && Math.abs(slot0Rect.left - slot1Rect.left) < 4,
+        explorerHeightRatioVertical: explorerVerticalRect.height / (window.innerHeight || 1),
+        stageHeightRatioVertical: stageVerticalRect.height / (window.innerHeight || 1),
+        slotsSideBySideInVertical:
+          slot0VerticalRect.right <= slot1VerticalRect.left + 4 &&
+          Math.abs(slot0VerticalRect.top - slot1VerticalRect.top) < 4,
+        verticalPreservedNoReload,
+        slot2VisibleAtCount3,
+        slot2WidthInVertical3: slot2RectVertical3.width,
+        threeSlotsPreservedExisting,
+        oneSlotTrimmedCleanly,
+        cardButtonsLayoutOk,
+        contextMenuChecks: {
+          contextMenuOpened,
+          contextMenuFixedPosition,
+          contextMenuRightOfButtonNoOverlap,
+          contextMenuSelected3,
+          contextMenuRestored2,
+        },
+        liveFollowDetectSyncChecks: {
+          liveDetectSyncSlotFollowing,
+          liveDetectSyncCardHeartFollowing,
+        },
+        latencyUiChecks: {
+          latencyLeftOfCatchup,
+          latencyNoBoxStyle,
+          catchBtnLabel,
+          latTextAt33,
+          latNormalHasClass,
+          latWarnHasClass,
+          latDangerHasClass,
+          latencyTierColorsDistinct,
+          catchupColorStatic,
+          catchupApiOk: Boolean(catchupApiRes && catchupApiRes.ok),
+          smoothCatchupActiveOrLive,
+        },
+        blockedConfirmChecks: {
+          blockedConfirmOpened,
+          blockedPreservedOnCancel,
+          blockedClearedOnConfirm,
+        },
+        followUiChecks: {
+          notifyHiddenAtDefault,
+          followVisibleLeftOfReload,
+          notifyRightOfFollowLeftOfReload,
+          notifyOnHasClass,
+          notifyOffClearsClass,
+          followLabelDefault,
+          followLabelFollowing,
+          followHasAccentClass,
+          unfollowConfirmOpened,
+          unfollowConfirmClosed,
+        },
+        titleTruncationChecks: {
+          titleTruncated,
+          actionsFitInHeader,
+        },
+        cid1,
+        cid2,
+        drag1,
+        clickSuppressedAfterDrag,
+        drag2,
+        stateAfterFirstDrop,
+        stateAfterReplaceDrop,
+        afterReplacePlayer,
+        stateAfterReloadSlot0,
+        afterReloadPlayer,
+        stateAfterBothSlots,
+        stateAfterSwitchToVertical,
+        stateAfterThreeSlots,
+        stateAfterOneSlot,
+        stateAfterCloseSlot0,
+        liveStageHiddenAfterExit: $("liveStage").classList.contains("hidden"),
+        explorerWidthRatioAfterExit: explorerRectAfterExit.width / (window.innerWidth || 1),
+        stateAfterExit,
+      };
+    })().catch((err) => {
+      window.__smokeTestLiveModeResult = {
+        done: true,
+        error: String(err),
+      };
+    });
+    return true;
+  };
+
+  window.__smokeTestDateFilterInteraction = () => {
+    const minDateBtns = Array.from(document.querySelectorAll("#minDatePresets .preset-btn"));
+    const maxDateBtns = Array.from(document.querySelectorAll("#maxDatePresets .preset-btn"));
+    const minPresetLabels = minDateBtns.map((b) => b.textContent.trim());
+    const maxPresetLabels = maxDateBtns.map((b) => b.textContent.trim());
+    const minTwoMonthsBtn = document.querySelector("#minDatePresets .preset-btn[data-preset='2months']");
+    const maxTodayBtn = document.querySelector("#maxDatePresets .preset-btn[data-preset='today']");
+    const maxTwoYearsBtn = document.querySelector("#maxDatePresets .preset-btn[data-preset='2years']");
+    const startInput = $("firstBroadcastStartInput");
+    const endInput = $("firstBroadcastEndInput");
+    const clearDateMinBtn = $("clearFirstBroadcastMinBtn");
+    const clearDateMaxBtn = $("clearFirstBroadcastMaxBtn");
+    const clearDateBtn = $("clearFirstBroadcastBtn");
+
+    const now = new Date();
+    const todayYmd = formatYmd(now);
+    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+    const tomorrowYmd = formatYmd(tomorrow);
+    const dayAfter = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 2);
+    const dayAfterYmd = formatYmd(dayAfter);
+
+    // Measure fixed row heights before any clear buttons become visible
+    const viewerSecTitleH0 = $("clearViewerRangeBtn")?.closest(".section-title-row")?.getBoundingClientRect().height || 0;
+    const minViewerLabelH0 = $("clearMinViewerBtn")?.closest(".preset-group-label-row")?.getBoundingClientRect().height || 0;
+    const dateSecTitleH0 = $("clearFirstBroadcastBtn")?.closest(".section-title-row")?.getBoundingClientRect().height || 0;
+    const dateMinLabelH0 = $("clearFirstBroadcastMinBtn")?.closest(".preset-group-label-row")?.getBoundingClientRect().height || 0;
+
+    // 1. Click lower "2개월" -> lower active & end remains empty & only min delete visible
+    state.lastKnownYmd = todayYmd;
+    minTwoMonthsBtn.click();
+    const minStartFullYmd = state.filters.first_broadcast_start;
+    const afterMinPreset = {
+      minPresetCount: minDateBtns.length,
+      maxPresetCount: maxDateBtns.length,
+      minPresetLabels,
+      maxPresetLabels,
+      twoMonthsActive: minTwoMonthsBtn.classList.contains("active"),
+      minPresetValue: state.filters.first_broadcast_min_preset,
+      maxPresetValue: state.filters.first_broadcast_max_preset,
+      startValue: startInput.value,
+      startFullYmd: minStartFullYmd,
+      startShortFormatted: startInput.value === formatShortYmd(minStartFullYmd) && /^\d{2}-\d{2}-\d{2}$/.test(startInput.value),
+      endValue: endInput.value,
+      clearMinVisible: !clearDateMinBtn.classList.contains("hidden"),
+      clearMaxHidden: clearDateMaxBtn.classList.contains("hidden"),
+    };
+
+    const dateSecTitleH1 = $("clearFirstBroadcastBtn")?.closest(".section-title-row")?.getBoundingClientRect().height || 0;
+    const dateMinLabelH1 = $("clearFirstBroadcastMinBtn")?.closest(".preset-group-label-row")?.getBoundingClientRect().height || 0;
+    const viewerMinBtnTmp = document.querySelector("#minViewerPresets .preset-btn[data-value='30']");
+    viewerMinBtnTmp?.click();
+    const viewerSecTitleH1 = $("clearViewerRangeBtn")?.closest(".section-title-row")?.getBoundingClientRect().height || 0;
+    const minViewerLabelH1 = $("clearMinViewerBtn")?.closest(".preset-group-label-row")?.getBoundingClientRect().height || 0;
+    $("clearViewerRangeBtn")?.click();
+    const equalRowHeightsOk =
+      Math.abs(viewerSecTitleH0 - viewerSecTitleH1) < 0.5 &&
+      Math.abs(minViewerLabelH0 - minViewerLabelH1) < 0.5 &&
+      Math.abs(dateSecTitleH0 - dateSecTitleH1) < 0.5 &&
+      Math.abs(dateMinLabelH0 - dateMinLabelH1) < 0.5;
+
+    // 2. Click upper "2년" then "오늘" -> upper bound works independently + clearDateMaxBtn visible
+    maxTwoYearsBtn.click();
+    const twoYearsEndValue = endInput.value;
+    maxTodayBtn.click();
+    const afterBothDatePresets = {
+      twoYearsEndValue,
+      todayActive: maxTodayBtn.classList.contains("active"),
+      minStillActive: minTwoMonthsBtn.classList.contains("active"),
+      startValue: startInput.value,
+      endValue: endInput.value,
+      endShortFormatted: endInput.value === formatShortYmd(todayYmd),
+      tracksToday: state.filters.first_broadcast_end_tracks_today,
+      clearMaxVisible: !clearDateMaxBtn.classList.contains("hidden"),
+    };
+
+    // 3. Simulate midnight rollover while both min & max presets are active -> both move +1 day
+    applyDateRollover(tomorrow, false);
+    const afterPresetRollover = {
+      startAfterRollover: state.filters.first_broadcast_start,
+      endAfterRollover: state.filters.first_broadcast_end,
+      movedOneDay:
+        state.filters.first_broadcast_start !== minStartFullYmd &&
+        state.filters.first_broadcast_end === tomorrowYmd,
+    };
+
+    // 4. Edit custom start date -> min preset cleared, custom end == today tracks rollover, then clear
+    state.lastKnownYmd = todayYmd;
+    startInput.value = "25-01-01";
+    startInput.dispatchEvent(new Event("change"));
+    endInput.value = formatShortYmd(todayYmd);
+    endInput.dispatchEvent(new Event("change"));
+    const beforeCustomRollover = {
+      minActiveAfterCustom: minTwoMonthsBtn.classList.contains("active"),
+      minPresetAfterCustom: state.filters.first_broadcast_min_preset,
+      startAfterCustom: state.filters.first_broadcast_start,
+      startDisplayShort: startInput.value,
+      tracksToday: state.filters.first_broadcast_end_tracks_today,
+    };
+    applyDateRollover(dayAfter, false);
+    const afterCustomRollover = {
+      startFixed: state.filters.first_broadcast_start === "2025-01-01",
+      endMovedToDayAfter: state.filters.first_broadcast_end === dayAfterYmd,
+    };
+    clearDateBtn.click();
+
+    // 4b. Follow filter section visibility + thumbnail card heart follow/unfollow confirm check
+    const savedUserForFollow = state.user;
+    const savedFollowedForTest = new Set(state.followedChannelIds);
+    state.user = { loggedIn: false, nickname: "", profileImageUrl: "" };
+    syncFollowFilterUi();
+    syncCardFollowButtons();
+    const followSection = $("followFilterSection");
+    const firstSidebarSection = document.querySelector(".sidebar-scroll > .filter-section");
+    const followSectionFirstBeforeCategory = Boolean(
+      followSection &&
+      firstSidebarSection === followSection &&
+      followSection.nextElementSibling === $("categoryFilterSection")
+    );
+    const followSectionHasNoTitle = Boolean(followSection && !followSection.querySelector("h3"));
+    const followSectionClearBtnRemoved = !$("clearFollowFilterBtn");
+    const followSectionHiddenLoggedOut = Boolean(followSection && followSection.classList.contains("hidden"));
+    const firstCardForHeart = document.querySelector(".stream-card");
+    const firstCardCid = firstCardForHeart?.dataset.channelId || "";
+    state.user = { loggedIn: true, nickname: "테스터", profileImageUrl: "" };
+    setFollowedChannelIds(firstCardCid ? [firstCardCid] : []);
+    syncFollowFilterUi();
+    syncCardFollowButtons();
+    const followSectionVisibleLoggedIn = Boolean(followSection && !followSection.classList.contains("hidden"));
+    const followBtnLabels = Array.from(
+      document.querySelectorAll("#followFilterGroup .category-action-btn")
+    ).map((b) => b.textContent.trim());
+    const followBtnInGroup = document.querySelector("#followFilterGroup .category-action-btn[data-follow-filter='following']");
+    const cardHeartBtn = firstCardForHeart?.querySelector(".card-follow-btn");
+    const cardHeartHasFollowingClass = Boolean(cardHeartBtn?.classList.contains("following"));
+    const heartColorStr = cardHeartBtn ? getComputedStyle(cardHeartBtn).color : "";
+    const heartColorMatch = heartColorStr.match(/\d+/g);
+    const cardHeartRedColor = Boolean(
+      heartColorMatch &&
+      Number(heartColorMatch[0]) > 200 &&
+      Number(heartColorMatch[1]) < 110 &&
+      Number(heartColorMatch[2]) < 110
+    );
+    cardHeartBtn?.click();
+    const cardUnfollowConfirmOpened = !$("confirmModal").classList.contains("hidden");
+    $("confirmCancelBtn").click();
+    const cardUnfollowConfirmClosed = $("confirmModal").classList.contains("hidden");
+    state.user = savedUserForFollow;
+    state.followedChannelIds = savedFollowedForTest;
+    syncFollowFilterUi();
+    syncCardFollowButtons();
+
+    // 4c. Zero-IPC local search & instant sort check
+    const rpcBeforeLocal = state.queryLivesRpcCount;
+    state.searchQuery = "없는검색어_zzz_999";
+    applyLocalSearchAndSort({ preserveScroll: false });
+    const filteredZeroCount = state.allFilteredItems.length;
+    state.searchQuery = "";
+    applyLocalSearchAndSort({ preserveScroll: false });
+    document.querySelector("#sortTabs .sort-tab[data-sort='viewers_asc']")?.click();
+    document.querySelector("#sortTabs .sort-tab[data-sort='popular']")?.click();
+    const rpcAfterLocal = state.queryLivesRpcCount;
+    const localSearchSortZeroRpcOk = rpcBeforeLocal === rpcAfterLocal && filteredZeroCount === 0 && state.allFilteredItems.length > 0;
+
+    // 5. Auto refresh UI check: lives in #settingsModal between accentColorGroup and linkOpenModeGroup, no collapsed detail toggle
+    const arGroup = $("settingsAutoRefreshGroup");
+    const accentGroupCard = $("accentColorGroup")?.closest(".setting-group");
+    const linkGroupCard = $("linkOpenModeGroup")?.closest(".setting-group");
+    const arInsideSettings = Boolean(arGroup && $("settingsModal")?.contains(arGroup));
+    const arNotInSidebar = Boolean(arGroup && !$("filterSidebar")?.contains(arGroup));
+    const arBetweenAccentAndLink = Boolean(
+      arGroup &&
+      accentGroupCard &&
+      linkGroupCard &&
+      accentGroupCard.nextElementSibling === arGroup &&
+      arGroup.nextElementSibling === linkGroupCard
+    );
+    const arDetailBtnRemoved = !$("toggleAutoRefreshDetailBtn");
+    const onAreaBeforeOn = !$("autoRefreshOnArea").classList.contains("hidden");
+    const onBtn = document.querySelector("#autoRefreshToggleGroup .seg-btn[data-value='on']");
+    const offBtn = document.querySelector("#autoRefreshToggleGroup .seg-btn[data-value='off']");
+    onBtn.click();
+    const onAreaAfterOn = !$("autoRefreshOnArea").classList.contains("hidden");
+    const configVisibleImmediately = !$("autoRefreshConfigWrap").classList.contains("hidden");
+    const defaultSecondsAtInit = state.filters.auto_refresh_seconds;
+    const defaultSkipRandomAtInit = state.filters.auto_refresh_skip_random;
+    const arPresets = Array.from(document.querySelectorAll("#autoRefreshPresets .preset-btn")).map((b) =>
+      b.textContent.trim()
+    );
+    document.querySelector("#autoRefreshPresets .preset-btn[data-seconds='15']").click();
+    const skipRandomCb = $("autoRefreshSkipRandomCheckbox");
+    const skipRandomLabel = skipRandomCb?.closest("label")?.querySelector("span")?.textContent.trim() || "";
+    const pauseOnScrollCb = $("autoRefreshPauseOnScrollCheckbox");
+    const pauseOnScrollLabel = pauseOnScrollCb?.closest("label")?.querySelector("span")?.textContent.trim() || "";
+    const pauseOnScrollDefault = state.filters.auto_refresh_pause_on_scroll;
+    const pauseOnScrollChecked = Boolean(pauseOnScrollCb?.checked);
+
+    const scrollAreaForAr = $("mainScrollArea");
+    scrollAreaForAr.scrollTop = 300;
+    window.__smokeTestAutoRefreshFiredCount = 0;
+    const firedWhileScrolled = handleAutoRefreshDue();
+    const pendingWhileScrolled = state.pendingAutoRefresh;
+    const pendingCountdownText = $("autoRefreshCountdown").textContent.trim();
+    const firedCountBeforeScrollTop = window.__smokeTestAutoRefreshFiredCount || 0;
+    scrollAreaForAr.scrollTop = 0;
+    scrollAreaForAr.dispatchEvent(new Event("scroll"));
+    const pendingAfterScrollTop = state.pendingAutoRefresh;
+    const firedCountAfterScrollTop = window.__smokeTestAutoRefreshFiredCount || 0;
+
+    document.querySelector("#sortTabs .sort-tab[data-sort='random']").click();
+    const pausedOnRandom = isAutoRefreshPausedByRandom();
+    const pausedCountdownText = $("autoRefreshCountdown").textContent.trim();
+    const timerNullWhenPaused = state.autoRefreshTimer === null;
+    document.querySelector("#sortTabs .sort-tab[data-sort='popular']").click();
+    const resumedOnPopular = !isAutoRefreshPausedByRandom();
+    offBtn.click();
+    const onAreaHiddenAfterOff = $("autoRefreshOnArea").classList.contains("hidden");
+    const autoRefresh = {
+      arInsideSettings,
+      arNotInSidebar,
+      arBetweenAccentAndLink,
+      arDetailBtnRemoved,
+      onAreaBeforeOn,
+      onAreaAfterOn,
+      configVisibleImmediately,
+      onAreaHiddenAfterOff,
+      defaultSecondsAtInit,
+      defaultSkipRandomAtInit,
+      enabledAfterOff: state.filters.auto_refresh_enabled,
+      presets: arPresets,
+      secondsAfterClick: state.filters.auto_refresh_seconds,
+      unitAfterClick: state.autoRefreshUnit,
+      skipRandomLabel,
+      skipRandomChecked: state.filters.auto_refresh_skip_random,
+      pauseOnScrollLabel,
+      pauseOnScrollDefault,
+      pauseOnScrollChecked,
+      firedWhileScrolled,
+      pendingWhileScrolled,
+      pendingCountdownText,
+      firedCountBeforeScrollTop,
+      pendingAfterScrollTop,
+      firedCountAfterScrollTop,
+      pausedOnRandom,
+      pausedCountdownText,
+      timerNullWhenPaused,
+      resumedOnPopular,
+    };
+
+    // 6. Collapsible custom tag drawers ("▼ 커스텀 태그 설정"), 5 shared tagsets, and non-destructive/bulk delete
+    const incBtn = $("toggleIncludeTagsBtn");
+    const excBtn = $("toggleExcludeTagsBtn");
+    const incDrawer = $("includeTagsDrawer");
+    const excDrawer = $("excludeTagsDrawer");
+    const clearIncTagsBtn = $("clearIncludeTagsBtn");
+    const clearExcTagsBtn = $("clearExcludeTagsBtn");
+    const clearIncCustomBtn = $("clearIncludeCustomTagsBtn");
+    const clearExcCustomBtn = $("clearExcludeCustomTagsBtn");
+    const tagToggleBefore = {
+      incHidden: incDrawer.classList.contains("hidden"),
+      excHidden: excDrawer.classList.contains("hidden"),
+      incLabel: incBtn.querySelector(".tag-toggle-label").textContent.trim(),
+      excLabel: excBtn.querySelector(".tag-toggle-label").textContent.trim(),
+      incBulkClearHidden: clearIncCustomBtn.classList.contains("hidden"),
+      excBulkClearHidden: clearExcCustomBtn.classList.contains("hidden"),
+    };
+    incBtn.click();
+    excBtn.click();
+    const tagToggleExpanded = {
+      incHidden: incDrawer.classList.contains("hidden"),
+      excHidden: excDrawer.classList.contains("hidden"),
+      incLabel: incBtn.querySelector(".tag-toggle-label").textContent.trim(),
+      excLabel: excBtn.querySelector(".tag-toggle-label").textContent.trim(),
+      incBulkClearHidden: clearIncCustomBtn.classList.contains("hidden"),
+      excBulkClearHidden: clearExcCustomBtn.classList.contains("hidden"),
+    };
+    incBtn.click();
+    excBtn.click();
+    const tagToggleCollapsedAgain = {
+      incHidden: incDrawer.classList.contains("hidden"),
+      excHidden: excDrawer.classList.contains("hidden"),
+      incBulkClearHidden: clearIncCustomBtn.classList.contains("hidden"),
+      excBulkClearHidden: clearExcCustomBtn.classList.contains("hidden"),
+    };
+
+    const incTagSetWrap = $("includeTagSets");
+    const excTagSetWrap = $("excludeTagSets");
+    const virtualCb = incTagSetWrap.querySelector("input[data-tagset='virtual']");
+    const maleCb = excTagSetWrap.querySelector("input[data-tagset='male']");
+    addTagToFilter("버튜버", false);
+    addTagToFilter("남자", true);
+    virtualCb.checked = true;
+    virtualCb.dispatchEvent(new Event("change"));
+    maleCb.checked = true;
+    maleCb.dispatchEvent(new Event("change"));
+    const incSetsWhenOn = [...state.filters.include_tag_sets];
+    const excSetsWhenOn = [...state.filters.exclude_tag_sets];
+    const manualIncCountWhileOn = state.filters.include_tags.length;
+    const manualExcCountWhileOn = state.filters.exclude_tags.length;
+
+    clearIncTagsBtn.click();
+    clearExcTagsBtn.click();
+    const incSetsAfterSectionClear = [...state.filters.include_tag_sets];
+    const excSetsAfterSectionClear = [...state.filters.exclude_tag_sets];
+    const manualIncPreservedAfterOff = [...state.filters.include_tags];
+    const manualExcPreservedAfterOff = [...state.filters.exclude_tags];
+
+    incBtn.click();
+    excBtn.click();
+    const incBulkClearVisibleWhenPopulated = !clearIncCustomBtn.classList.contains("hidden");
+    const excBulkClearVisibleWhenPopulated = !clearExcCustomBtn.classList.contains("hidden");
+
+    clearIncCustomBtn.click();
+    const incBulkConfirmOpened = !$("confirmModal").classList.contains("hidden");
+    $("confirmCancelBtn").click();
+    const incBulkCancelPreserved = state.filters.include_tags.length === 1;
+    clearIncCustomBtn.click();
+    $("confirmOkBtn").click();
+
+    clearExcCustomBtn.click();
+    const excBulkConfirmOpened = !$("confirmModal").classList.contains("hidden");
+    $("confirmCancelBtn").click();
+    const excBulkCancelPreserved = state.filters.exclude_tags.length === 1;
+    clearExcCustomBtn.click();
+    $("confirmOkBtn").click();
+
+    const manualIncAfterBulkDelete = [...state.filters.include_tags];
+    const manualExcAfterBulkDelete = [...state.filters.exclude_tags];
+    incBtn.click();
+    excBtn.click();
+
+    const tagSetChecks = {
+      incBulkClearVisibleWhenPopulated,
+      excBulkClearVisibleWhenPopulated,
+      incBulkConfirmOpened,
+      incBulkCancelPreserved,
+      excBulkConfirmOpened,
+      excBulkCancelPreserved,
+      matchModeUiRemoved: !$("tagMatchModeGroup") && !$("includeTagMatchModeGroup") && !$("excludeTagMatchModeGroup"),
+      modeAndBadgeRemoved: !$("includeModeGroup") && !document.querySelector(".hint-badge"),
+      tagsetLabelRemoved: document.querySelectorAll(".tagset-label").length === 0,
+      incHeading: incTagSetWrap.closest(".filter-section")?.querySelector("h3")?.textContent.trim(),
+      excHeading: excTagSetWrap.closest(".filter-section")?.querySelector("h3")?.textContent.trim(),
+      incTagSetLabels: Array.from(incTagSetWrap.querySelectorAll(".check-tile span")).map((s) => s.textContent.trim()),
+      excTagSetLabels: Array.from(excTagSetWrap.querySelectorAll(".check-tile span")).map((s) => s.textContent.trim()),
+      incBetweenTitleAndToggle: Boolean(
+        incTagSetWrap.previousElementSibling?.classList.contains("section-title-row") &&
+        incTagSetWrap.nextElementSibling?.classList.contains("tag-toggle-row") &&
+        incTagSetWrap.nextElementSibling?.contains(incBtn)
+      ),
+      excBetweenTitleAndToggle: Boolean(
+        excTagSetWrap.previousElementSibling?.classList.contains("section-title-row") &&
+        excTagSetWrap.nextElementSibling?.classList.contains("tag-toggle-row") &&
+        excTagSetWrap.nextElementSibling?.contains(excBtn)
+      ),
+      incDrawerOrder: Array.from(incDrawer.children).map((el) => el.className.split(" ")[0]),
+      excDrawerOrder: Array.from(excDrawer.children).map((el) => el.className.split(" ")[0]),
+      incSetsWhenOn,
+      excSetsWhenOn,
+      manualIncCountWhileOn,
+      manualExcCountWhileOn,
+      manualIncPreservedAfterOff,
+      manualExcPreservedAfterOff,
+      incSetsAfterOff: incSetsAfterSectionClear,
+      excSetsAfterOff: excSetsAfterSectionClear,
+      manualIncAfterBulkDelete,
+      manualExcAfterBulkDelete,
+    };
+
+    const firstBadgeEl = document.querySelector(".badge-first-broadcast");
+    const sortAndBadgeChecks = {
+      sortLabels: Array.from(document.querySelectorAll("#sortTabs .sort-tab")).map((b) => b.textContent.trim()),
+      sortValues: Array.from(document.querySelectorAll("#sortTabs .sort-tab")).map((b) => b.dataset.sort),
+      firstBadgeChildClasses: firstBadgeEl ? Array.from(firstBadgeEl.children).map((c) => c.className) : [],
+    };
+
+    const progressEl = $("progressBanner");
+    const mainArea = $("mainScrollArea");
+    const layoutChecks = {
+      progressAfterMain: Boolean(
+        progressEl && mainArea && progressEl.parentElement === mainArea.parentElement &&
+        mainArea.nextElementSibling === progressEl
+      ),
+      includePlaceholder: $("includeTagInput").placeholder,
+      talkDescRemoved: !document.querySelector(".toggle-card-desc"),
+      sidebarResetBtnRemoved: !$("resetFiltersBtn"),
+      allResetBtnText: ($("resetAllFiltersBtn")?.textContent || "").trim(),
+      settingsResetRemoved: !$("settingsResetFiltersBtn"),
+      settingsDescRemoved:
+        document.querySelectorAll("#settingsModal .modal-sub, #settingsModal .setting-item-desc, #settingsModal .hint-text:not(#updateCheckStatus):not(#autoRefreshCountdown)").length === 0,
+    };
+
+    // 7. Split 5x2 viewer presets (no 0/무제한), default text ("0", "무제한"), per-bound delete, and inverted preset allowed
+    const initialViewerDefaults = {
+      minText: $("minViewersInput").value,
+      maxText: $("maxViewersInput").value,
+      minPresetLabels: Array.from(document.querySelectorAll("#minViewerPresets .preset-btn")).map((b) =>
+        b.textContent.trim()
+      ),
+      maxPresetLabels: Array.from(document.querySelectorAll("#maxViewerPresets .preset-btn")).map((b) =>
+        b.textContent.trim()
+      ),
+    };
+    document.querySelector("#minViewerPresets .preset-btn[data-value='30']").click();
+    document.querySelector("#maxViewerPresets .preset-btn[data-value='10']").click();
+    const clearMinViewerVisible = !$("clearMinViewerBtn").classList.contains("hidden");
+    const clearMaxViewerVisible = !$("clearMaxViewerBtn").classList.contains("hidden");
+    const invertedPresetCheck = {
+      alertHidden: $("alertModal").classList.contains("hidden"),
+      minVal: state.filters.min_viewers,
+      maxVal: state.filters.max_viewers,
+      maxInputText: $("maxViewersInput").value,
+      clearMinViewerVisible,
+      clearMaxViewerVisible,
+    };
+    $("clearMinViewerBtn").click();
+    $("clearMaxViewerBtn").click();
+
+    // 8. Uptime 5x2 lower/upper presets & formatted inputs & independent clears
+    const minUpLabels = Array.from(document.querySelectorAll("#minUptimePresets .preset-btn")).map((b) =>
+      b.textContent.trim()
+    );
+    const maxUpLabels = Array.from(document.querySelectorAll("#maxUptimePresets .preset-btn")).map((b) =>
+      b.textContent.trim()
+    );
+    const defaultMinUptimeText = $("minUptimeInput").value;
+    const defaultMaxUptimeText = $("maxUptimeInput").value;
+    document.querySelector("#maxUptimePresets .preset-btn[data-minutes='30']").click();
+    const maxTextWhen30m = $("maxUptimeInput").value;
+    const minWhen30mMax = state.filters.uptime_min_minutes;
+    const maxWhen30mMax = state.filters.uptime_max_minutes;
+    const clearMaxUpVisibleWhenSet = !$("clearMaxUptimeBtn").classList.contains("hidden");
+    const clearMinUpHiddenWhenOnlyMax = $("clearMinUptimeBtn").classList.contains("hidden");
+
+    document.querySelector("#minUptimePresets .preset-btn[data-minutes='1440']").click();
+    const minTextWhen1d = $("minUptimeInput").value;
+    const minValWhen1d = state.filters.uptime_min_minutes;
+    document.querySelector("#maxUptimePresets .preset-btn[data-minutes='2880']").click();
+    const maxTextWhen2d = $("maxUptimeInput").value;
+    document.querySelector("#maxUptimePresets .preset-btn[data-minutes='720']").click();
+    const maxTextWhen12h = $("maxUptimeInput").value;
+    $("clearMinUptimeBtn").click();
+    const minClearedIndependently = state.filters.uptime_min_minutes == null && state.filters.uptime_max_minutes === 720;
+    $("clearMaxUptimeBtn").click();
+    const uptimeChecks = {
+      minPresetLabels: minUpLabels,
+      maxPresetLabels: maxUpLabels,
+      defaultMinUptimeText,
+      defaultMaxUptimeText,
+      maxTextWhen30m,
+      minWhen30mMax,
+      maxWhen30mMax,
+      clearMaxUpVisibleWhenSet,
+      clearMinUpHiddenWhenOnlyMax,
+      minTextWhen1d,
+      minValWhen1d,
+      maxTextWhen2d,
+      maxTextWhen12h,
+      minClearedIndependently,
+      minAfterClear: state.filters.uptime_min_minutes,
+      maxAfterClear: state.filters.uptime_max_minutes,
+    };
+
+    // 9. F5 key refresh interception check
+    window.__smokeTestF5Triggered = false;
+    const f5Ev = new KeyboardEvent("keydown", { key: "F5", cancelable: true });
+    const f5NotCancelled = document.dispatchEvent(f5Ev);
+    const f5Check = {
+      defaultPrevented: !f5NotCancelled && f5Ev.defaultPrevented,
+      triggered: Boolean(window.__smokeTestF5Triggered),
+    };
+
+    // 10. Tagset hover popover check (4 presets + dynamic include/exclude custom tagsets)
+    state.filters.include_tags = ["테스트포함"];
+    state.filters.exclude_tags = ["테스트제외"];
+    renderTagChips();
+    const popCounts = {};
+    const popTitles = {};
+    let popHasDesc = false;
+    for (const [knd, key] of [
+      ["include", "virtual"],
+      ["include", "cam"],
+      ["exclude", "male"],
+      ["exclude", "female"],
+      ["include", "custom"],
+    ]) {
+      const anchor = document.querySelector(`#${knd}TagSets input[data-tagset='${key}']`)?.closest(".check-tile");
+      showTagsetPopover(knd, key, anchor);
+      popTitles[key] = $("tagsetPopover").querySelector(".tagset-popover-title")?.textContent.trim() || "";
+      popCounts[key] = $("tagsetPopover").querySelectorAll(".tagset-popover-chip").length;
+      if (($("tagsetPopover").querySelector(".tagset-popover-desc")?.textContent.trim() || "").length > 0) {
+        popHasDesc = true;
+      }
+    }
+    const excCustomAnchor = document.querySelector("#excludeTagSets input[data-tagset='custom']")?.closest(".check-tile");
+    showTagsetPopover("exclude", "custom", excCustomAnchor);
+    const excCustomPopoverTitle = $("tagsetPopover").querySelector(".tagset-popover-title")?.textContent.trim() || "";
+    const excCustomPopoverCount = $("tagsetPopover").querySelectorAll(".tagset-popover-chip").length;
+    const popVisibleBeforeHide = !$("tagsetPopover").classList.contains("hidden");
+    hideTagsetPopover();
+    const popHiddenAfterHide = $("tagsetPopover").classList.contains("hidden");
+    const popoverCheck = {
+      visibleBeforeHide: popVisibleBeforeHide,
+      hiddenAfterHide: popHiddenAfterHide,
+      hasDesc: popHasDesc,
+      titles: popTitles,
+      counts: popCounts,
+      excCustomPopoverTitle,
+      excCustomPopoverCount,
+    };
+
+    // 11. Reset via sidebar "전체 삭제" confirmation modal (preserves custom tags & Settings auto-refresh)
+    state.filters.auto_refresh_enabled = true;
+    state.filters.auto_refresh_seconds = 15;
+    state.filters.auto_refresh_skip_random = false;
+    state.filters.auto_refresh_pause_on_scroll = false;
+    state.filters.include_tag_sets = ["custom"];
+    state.filters.category_type = "ETC";
+    state.filters.category_id = "talk";
+    state.filters.category_value = "talk";
+    state.filters.talk_only = true;
+    syncCategoryUi();
+    state.autoRefreshUnit = "sec";
+    syncAutoRefreshUi();
+
+    $("resetAllFiltersBtn").click();
+    const confirmOpened = !$("confirmModal").classList.contains("hidden");
+    $("confirmCancelBtn").click();
+    const confirmClosedOnCancel = $("confirmModal").classList.contains("hidden");
+    const talkStillTrueAfterCancel = state.filters.category_id === "talk";
+    $("resetAllFiltersBtn").click();
+    $("confirmOkBtn").click();
+    const confirmClosedOnOk = $("confirmModal").classList.contains("hidden");
+    const customTagsPreservedAfterReset =
+      state.filters.include_tags.length === 1 && state.filters.exclude_tags.length === 1;
+    state.filters.include_tags = [];
+    state.filters.exclude_tags = [];
+    renderTagChips();
+
+    const resetDefaultsCheck = {
+      confirmOpened,
+      confirmClosedOnCancel,
+      talkStillTrueAfterCancel,
+      confirmClosedOnOk,
+      customTagsPreservedAfterReset,
+      enabledPreserved: state.filters.auto_refresh_enabled,
+      secondsPreserved: state.filters.auto_refresh_seconds,
+      unitPreserved: state.autoRefreshUnit,
+      skipRandomPreserved: state.filters.auto_refresh_skip_random,
+      pauseOnScrollPreserved: state.filters.auto_refresh_pause_on_scroll,
+      categoryIdAfterReset: state.filters.category_id,
+      arValueInput: $("autoRefreshValueInput").value,
+      arSkipRandomCb: $("autoRefreshSkipRandomCheckbox").checked,
+      arPauseOnScrollCb: $("autoRefreshPauseOnScrollCheckbox").checked,
+      incSetsAfterReset: [...state.filters.include_tag_sets],
+    };
+
+    // Restore auto-refresh defaults before continuing smoke checks
+    state.filters.auto_refresh_enabled = false;
+    state.filters.auto_refresh_seconds = 60;
+    state.filters.auto_refresh_skip_random = true;
+    state.filters.auto_refresh_pause_on_scroll = true;
+    state.autoRefreshUnit = "min";
+    state.pendingAutoRefresh = false;
+    syncAutoRefreshUi();
+    rescheduleAutoRefresh();
+
+    // 12. Collapsible filter sidebar & expanded Settings modal check (theme, 5 accents, version, update)
+    const sidebar = $("filterSidebar");
+    const toggleSidebarBtn = $("toggleSidebarBtn");
+    const settingsBtn = $("settingsModalBtn");
+    const sidebarInitiallyExpanded = !sidebar.classList.contains("collapsed");
+    toggleSidebarBtn.click();
+    const collapsedClassApplied = sidebar.classList.contains("collapsed");
+    const gearRect = settingsBtn.getBoundingClientRect();
+    const gearVisibleWhenCollapsed = gearRect.width > 0 && gearRect.height > 0;
+    const footerInBottomLeft = gearRect.left < 60 && gearRect.top > 300;
+    settingsBtn.click();
+    const settingsOpenedWhileCollapsed = !$("settingsModal").classList.contains("hidden");
+    const defaultTheme = state.settings.theme;
+    const defaultAccent = state.settings.accent_color;
+    const accentCount = document.querySelectorAll("#accentColorGroup .accent-color-btn").length;
+    const accentKeys = Array.from(document.querySelectorAll("#accentColorGroup .accent-color-btn")).map(
+      (b) => b.dataset.accent
+    );
+    document.querySelector("#themeModeGroup .seg-btn[data-value='light']").click();
+    const lightThemeApplied = document.documentElement.dataset.theme === "light";
+    document.querySelector("#accentColorGroup .accent-color-btn[data-accent='blue']").click();
+    const blueAccentApplied = document.documentElement.dataset.accent === "blue";
+    document.querySelector("#accentColorGroup .accent-color-btn[data-accent='green']").click();
+    document.querySelector("#themeModeGroup .seg-btn[data-value='dark']").click();
+
+    const versionText = $("appVersionBadge")?.textContent.trim() || "";
+    const updateStatusHiddenBefore = $("updateCheckStatus").classList.contains("hidden");
+    $("checkUpdateBtn").click();
+    const updateStatusVisibleAfter = !$("updateCheckStatus").classList.contains("hidden");
+    const updateStatusText = $("updateCheckStatus").textContent.trim();
+    const autoUpdateCb = $("autoCheckUpdateCheckbox");
+    const autoUpdateDefault = autoUpdateCb.checked;
+    autoUpdateCb.checked = true;
+    autoUpdateCb.dispatchEvent(new Event("change"));
+    const autoUpdateAfterToggle = state.settings.auto_check_update;
+    autoUpdateCb.checked = false;
+    autoUpdateCb.dispatchEvent(new Event("change"));
+
+    const linkOpenModeLabels = Array.from(document.querySelectorAll("#linkOpenModeGroup .seg-btn")).map((b) =>
+      b.textContent.trim()
+    );
+    const defaultLinkMode = state.settings.link_open_mode;
+    document.querySelector("#linkOpenModeGroup .seg-btn[data-value='new_window']").click();
+    const modeAfterNewWindowClick = state.settings.link_open_mode;
+    document.querySelector("#linkOpenModeGroup .seg-btn[data-value='existing']").click();
+    const modeAfterExistingClick = state.settings.link_open_mode;
+
+    const liveLayoutModeLabels = Array.from(document.querySelectorAll("#liveLayoutModeGroup .seg-btn")).map((b) =>
+      b.textContent.trim()
+    );
+    const defaultLiveLayoutMode = state.settings.live_layout_mode;
+    document.querySelector("#liveLayoutModeGroup .seg-btn[data-value='vertical']").click();
+    const liveLayoutAfterVerticalClick = state.settings.live_layout_mode;
+    document.querySelector("#liveLayoutModeGroup .seg-btn[data-value='auto']").click();
+
+    const liveSlotCountLabels = Array.from(document.querySelectorAll("#liveSlotCountGroup .seg-btn")).map((b) =>
+      b.textContent.trim()
+    );
+    const defaultLiveSlotCount = state.settings.live_slot_count;
+    document.querySelector("#liveSlotCountGroup .seg-btn[data-value='3']").click();
+    const liveSlotCountAfterThreeClick = state.settings.live_slot_count;
+    document.querySelector("#liveSlotCountGroup .seg-btn[data-value='2']").click();
+
+    // Latency correction settings checks
+    const slotCountCard = $("liveSlotCountGroup")?.closest(".setting-group");
+    const latencyGroup = $("settingsLatencyGroup");
+    const latencyAfterSlotCount = Boolean(slotCountCard && latencyGroup && slotCountCard.nextElementSibling === latencyGroup);
+    const defaultLatencyMode = state.settings.latency_correction_mode;
+    const smoothSpeedHiddenAtDefault = $("latencySmoothSpeedRow")?.classList.contains("hidden");
+    document.querySelector("#latencyCorrectionModeGroup .seg-btn[data-value='smooth']")?.click();
+    const smoothSpeedVisibleWhenSmooth = !$("latencySmoothSpeedRow")?.classList.contains("hidden");
+    const smoothSpeedDefaultText = ($("latencySmoothSpeedValue")?.textContent || "").trim();
+    const speedSliderEl = $("latencySmoothSpeedInput");
+    const speedSliderBoundsOk = Boolean(speedSliderEl && speedSliderEl.min === "1.05" && speedSliderEl.max === "1.5");
+    if (speedSliderEl) {
+      speedSliderEl.value = "1.25";
+      speedSliderEl.dispatchEvent(new Event("change"));
+    }
+    const smoothSpeedUpdated = state.settings.latency_smooth_speed === 1.25 && ($("latencySmoothSpeedValue")?.textContent || "").trim() === "1.25x";
+
+    const autoLatToggleEl = $("autoLatencyToggle");
+    const autoLatencyDefaultOff = Boolean(autoLatToggleEl && !autoLatToggleEl.checked && $("autoLatencyThresholdRow")?.classList.contains("hidden"));
+    if (autoLatToggleEl) {
+      autoLatToggleEl.checked = true;
+      autoLatToggleEl.dispatchEvent(new Event("change"));
+    }
+    const autoThreshVisibleWhenOn = !$("autoLatencyThresholdRow")?.classList.contains("hidden");
+    const autoThreshDefaultText = ($("autoLatencyThresholdValue")?.textContent || "").trim();
+    const threshSliderEl = $("autoLatencyThresholdInput");
+    const threshSliderBoundsOk = Boolean(threshSliderEl && threshSliderEl.min === "5" && threshSliderEl.max === "20");
+    if (threshSliderEl) {
+      threshSliderEl.value = "15";
+      threshSliderEl.dispatchEvent(new Event("change"));
+    }
+    const autoThreshUpdated = state.settings.auto_latency_threshold === 15 && ($("autoLatencyThresholdValue")?.textContent || "").trim() === "15초";
+
+    // Toggle knob visibility check when ON (dark and light themes)
+    const autoLatSliderEl = autoLatToggleEl?.nextElementSibling;
+    const readToggleKnobColors = () => {
+      if (!autoLatSliderEl) return null;
+      const trackBg = getComputedStyle(autoLatSliderEl).backgroundColor;
+      const knobBg = getComputedStyle(autoLatSliderEl, "::before").backgroundColor;
+      return {
+        trackBg,
+        knobBg,
+        distinct: Boolean(
+          knobBg &&
+          knobBg !== "rgba(0, 0, 0, 0)" &&
+          knobBg !== "transparent" &&
+          knobBg !== trackBg
+        ),
+      };
+    };
+    const toggleKnobDark = readToggleKnobColors();
+    document.querySelector("#themeModeGroup .seg-btn[data-value='light']")?.click();
+    const toggleKnobLight = readToggleKnobColors();
+    document.querySelector("#themeModeGroup .seg-btn[data-value='dark']")?.click();
+    const toggleKnobVisibleDark = Boolean(toggleKnobDark?.distinct);
+    const toggleKnobVisibleLight = Boolean(toggleKnobLight?.distinct);
+
+    // Follow auto-disable notification setting check
+    const followGroupEl = $("settingsFollowGroup");
+    const followGroupAfterLatency = Boolean(latencyGroup && followGroupEl && latencyGroup.nextElementSibling === followGroupEl);
+    const autoDisableNotifyEl = $("autoDisableNotifyToggle");
+    const autoDisableNotifyDefaultOff = Boolean(autoDisableNotifyEl && !autoDisableNotifyEl.checked);
+    if (autoDisableNotifyEl) {
+      autoDisableNotifyEl.checked = true;
+      autoDisableNotifyEl.dispatchEvent(new Event("change"));
+    }
+    const autoDisableNotifyAfterOn = Boolean(
+      state.settings.auto_disable_follow_notification === true && autoDisableNotifyEl?.checked
+    );
+    if (autoDisableNotifyEl) {
+      autoDisableNotifyEl.checked = false;
+      autoDisableNotifyEl.dispatchEvent(new Event("change"));
+    }
+    const autoDisableNotifyRestored = state.settings.auto_disable_follow_notification === false;
+
+    // Restore latency defaults cleanly
+    document.querySelector("#latencyCorrectionModeGroup .seg-btn[data-value='instant']")?.click();
+    if (speedSliderEl) {
+      speedSliderEl.value = "1.1";
+      speedSliderEl.dispatchEvent(new Event("change"));
+    }
+    if (autoLatToggleEl) {
+      autoLatToggleEl.checked = false;
+      autoLatToggleEl.dispatchEvent(new Event("change"));
+    }
+    if (threshSliderEl) {
+      threshSliderEl.value = "10";
+      threshSliderEl.dispatchEvent(new Event("change"));
+    }
+
+    $("closeSettingsModalBtn").click();
+    const settingsClosedAfterBtn = $("settingsModal").classList.contains("hidden");
+    toggleSidebarBtn.click();
+    const expandedBackAfterSecondClick = !sidebar.classList.contains("collapsed");
+    const sidebarAndSettingsChecks = {
+      sidebarInitiallyExpanded,
+      collapsedClassApplied,
+      gearVisibleWhenCollapsed,
+      footerInBottomLeft,
+      settingsOpenedWhileCollapsed,
+      defaultTheme,
+      defaultAccent,
+      accentCount,
+      accentKeys,
+      lightThemeApplied,
+      blueAccentApplied,
+      themeRestoredDark: document.documentElement.dataset.theme === "dark",
+      accentRestoredGreen: document.documentElement.dataset.accent === "green",
+      versionText,
+      updateStatusHiddenBefore,
+      updateStatusVisibleAfter,
+      updateStatusHasVersion: updateStatusText.includes("v1.00"),
+      autoUpdateDefault,
+      autoUpdateAfterToggle,
+      linkOpenModeLabels,
+      defaultLinkMode,
+      modeAfterNewWindowClick,
+      modeAfterExistingClick,
+      liveLayoutModeLabels,
+      defaultLiveLayoutMode,
+      liveLayoutAfterVerticalClick,
+      liveSlotCountLabels,
+      defaultLiveSlotCount,
+      liveSlotCountAfterThreeClick,
+      latencyAfterSlotCount,
+      defaultLatencyMode,
+      smoothSpeedHiddenAtDefault,
+      smoothSpeedVisibleWhenSmooth,
+      smoothSpeedDefaultText,
+      speedSliderBoundsOk,
+      smoothSpeedUpdated,
+      autoLatencyDefaultOff,
+      autoThreshVisibleWhenOn,
+      autoThreshDefaultText,
+      threshSliderBoundsOk,
+      autoThreshUpdated,
+      toggleKnobVisibleDark,
+      toggleKnobVisibleLight,
+      followGroupAfterLatency,
+      autoDisableNotifyDefaultOff,
+      autoDisableNotifyAfterOn,
+      autoDisableNotifyRestored,
+      settingsClosedAfterBtn,
+      expandedBackAfterSecondClick,
+    };
+
+    // 13. Section & per-bound clear buttons ("삭제") are hidden when default, red, and clear each section independently
+    const clearCatBtn = $("clearCategoryBtn");
+    const clearViewerBtn = $("clearViewerRangeBtn");
+    const clearMinVBtn = $("clearMinViewerBtn");
+    const clearMaxVBtn = $("clearMaxViewerBtn");
+    const clearDateSecBtn = $("clearFirstBroadcastBtn");
+    const clearUptimeBtn = $("clearUptimeBtn");
+    const clearMinUpBtn = $("clearMinUptimeBtn");
+    const clearMaxUpBtn = $("clearMaxUptimeBtn");
+    const resetAllBtn = $("resetAllFiltersBtn");
+    syncSectionClearButtons();
+    const clearBtnsHiddenAtDefault = [
+      clearCatBtn,
+      clearViewerBtn,
+      clearMinVBtn,
+      clearMaxVBtn,
+      clearDateSecBtn,
+      clearDateMinBtn,
+      clearDateMaxBtn,
+      clearUptimeBtn,
+      clearMinUpBtn,
+      clearMaxUpBtn,
+      clearIncTagsBtn,
+      clearExcTagsBtn,
+    ].every((el) => el && el.classList.contains("hidden"));
+    const isRedComputed = (el) => {
+      if (!el) return false;
+      el.classList.remove("hidden");
+      const m = getComputedStyle(el).color.match(/\d+/g);
+      if (!m || m.length < 3) return false;
+      const [r, g, b] = m.map(Number);
+      return r > g + 30 && r > b + 30;
+    };
+    const clearBtnsAreRed = [
+      resetAllBtn,
+      clearCatBtn,
+      clearViewerBtn,
+      clearMinVBtn,
+      clearMaxVBtn,
+      clearDateSecBtn,
+      clearDateMinBtn,
+      clearDateMaxBtn,
+      clearUptimeBtn,
+      clearMinUpBtn,
+      clearMaxUpBtn,
+      clearIncTagsBtn,
+      clearExcTagsBtn,
+      clearIncCustomBtn,
+      clearExcCustomBtn,
+    ].every(isRedComputed);
+    syncSectionClearButtons();
+    syncTagVisibility();
+
+    const unitLabelsRemaining = document.querySelectorAll(".sidebar-scroll .unit-label").length;
+    document.querySelector("#minViewerPresets .preset-btn[data-value='30']").click();
+    document.querySelector("#maxViewerPresets .preset-btn[data-value='100']").click();
+    document.querySelector("#minDatePresets .preset-btn[data-preset='week']").click();
+    document.querySelector("#maxUptimePresets .preset-btn[data-minutes='30']").click();
+    const clearBtnsVisibleWhenSet = [
+      clearViewerBtn,
+      clearMinVBtn,
+      clearMaxVBtn,
+      clearDateSecBtn,
+      clearDateMinBtn,
+      clearUptimeBtn,
+      clearMaxUpBtn,
+    ].every((el) => el && !el.classList.contains("hidden"));
+
+    clearViewerBtn.click();
+    const afterClearViewers = {
+      minVal: state.filters.min_viewers,
+      maxVal: state.filters.max_viewers,
+      minInput: $("minViewersInput").value,
+      maxInput: $("maxViewersInput").value,
+      clearHidden: clearViewerBtn.classList.contains("hidden"),
+      dateStillSet: state.filters.first_broadcast_min_preset === "week",
+      uptimeStillSet: state.filters.uptime_preset === "30m",
+    };
+    clearDateSecBtn.click();
+    const afterClearDate = {
+      minPreset: state.filters.first_broadcast_min_preset,
+      maxPreset: state.filters.first_broadcast_max_preset,
+      start: state.filters.first_broadcast_start,
+      end: state.filters.first_broadcast_end,
+      clearHidden: clearDateSecBtn.classList.contains("hidden"),
+      uptimeStillSet: state.filters.uptime_preset === "30m",
+    };
+    clearUptimeBtn.click();
+    const afterClearUptime = {
+      preset: state.filters.uptime_preset,
+      minMins: state.filters.uptime_min_minutes,
+      maxMins: state.filters.uptime_max_minutes,
+      clearHidden: clearUptimeBtn.classList.contains("hidden"),
+    };
+    const sectionClearChecks = {
+      unitLabelsRemaining,
+      clearBtnsHiddenAtDefault,
+      clearBtnsVisibleWhenSet,
+      clearBtnsAreRed,
+      clearBtnLabels: [
+        clearCatBtn.textContent.trim(),
+        clearViewerBtn.textContent.trim(),
+        clearDateSecBtn.textContent.trim(),
+        clearUptimeBtn.textContent.trim(),
+        clearIncTagsBtn.textContent.trim(),
+        clearExcTagsBtn.textContent.trim(),
+      ],
+      afterClearViewers,
+      afterClearDate,
+      afterClearUptime,
+    };
+
+    return {
+      afterMinPreset,
+      afterBothDatePresets,
+      afterPresetRollover,
+      beforeCustomRollover,
+      afterCustomRollover,
+      equalRowHeightsOk,
+      followUiAndHeartChecks: {
+        followSectionFirstBeforeCategory,
+        followSectionHasNoTitle,
+        followSectionClearBtnRemoved,
+        followBtnLabels,
+        followSectionHiddenLoggedOut,
+        followSectionVisibleLoggedIn,
+        hasFollowFilterBtn: Boolean(followBtnInGroup),
+        cardHeartHasFollowingClass,
+        cardHeartRedColor,
+        cardHeartColorValue: heartColorStr,
+        cardUnfollowConfirmOpened,
+        cardUnfollowConfirmClosed,
+      },
+      localSearchSortZeroRpcOk,
+      autoRefresh,
+      tagToggleBefore,
+      tagToggleExpanded,
+      tagToggleCollapsedAgain,
+      tagSetChecks,
+      sortAndBadgeChecks,
+      layoutChecks,
+      initialViewerDefaults,
+      invertedPresetCheck,
+      uptimeChecks,
+      f5Check,
+      popoverCheck,
+      resetDefaultsCheck,
+      sidebarAndSettingsChecks,
+      sectionClearChecks,
+    };
+  };
+
+  window.addEventListener("pywebviewready", () => {
+    initApp().catch((err) => {
+      $("errorBanner").textContent = `초기화 실패: ${err.message || err}`;
+      $("errorBanner").classList.remove("hidden");
+    });
+  });
+})();

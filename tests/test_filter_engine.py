@@ -1,0 +1,1996 @@
+"""Unit and API smoke tests for ChzzkExplorer."""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+from http.cookies import SimpleCookie
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from app.chzzk_api import (
+    KST,
+    POPULAR_BELOW_MIN_STOP_COUNT,
+    POPULAR_MAX_JUMP_BUFFER,
+    UPTIME_FETCH_BUFFER_MINUTES,
+    ChzzkApiClient,
+    _compute_parallel_buckets,
+    _parse_open_timestamp as api_parse_open_timestamp,
+    choose_fetch_strategy,
+    normalize_live,
+)
+from app.filter_engine import (
+    EXCLUDE_TAG_SETS,
+    INCLUDE_TAG_SETS,
+    _parse_open_timestamp as filter_parse_open_timestamp,
+    apply_filters_and_sort,
+)
+from app.live_pane_manager import LIVE_AUTO_SETUP_JS, LIVE_INIT_DOCUMENT_JS, LIVE_LATENCY_MONITOR_JS, LivePaneManager, compute_physical_bounds, validate_slot_index
+from app.login_manager import extract_naver_cookies
+from app.main import (
+    APP_VERSION,
+    GITHUB_RELEASES_PAGE_URL,
+    Api,
+    CACHE_SOFT_TTL_SECONDS,
+    _extract_exe_from_command,
+    _query_assoc_executable,
+    _resolve_windows_default_browser_exe,
+    build_new_window_command,
+    cache_covers,
+    is_newer_version,
+    merge_popular_cache_entries,
+    parse_version_tuple,
+)
+from app.storage import (
+    AppStorage,
+    compute_preset_date,
+    compute_preset_date_range,
+    rollover_first_broadcast_filters,
+)
+
+
+def _make_sample_streams() -> list[dict]:
+    return [
+        {
+            "liveId": 101,
+            "liveTitle": "아침 저챗 소통방송",
+            "concurrentUserCount": 120,
+            "openDate": "2026-12-05 10:00:00",
+            "adult": False,
+            "tags": ["버튜버", "소통", "노래"],
+            "liveCategory": "talk",
+            "liveCategoryValue": "talk",
+            "channelId": "ch_a",
+            "channelName": "스트리머A",
+            "firstBroadcastDate": "2026-12-05 10:00:00",
+        },
+        {
+            "liveId": 102,
+            "liveTitle": "롤 솔랭 달립니다",
+            "concurrentUserCount": 1500,
+            "openDate": "2026-12-05 12:30:00",
+            "adult": False,
+            "tags": ["리그오브레전드", "솔랭"],
+            "liveCategory": "League_of_Legends",
+            "liveCategoryValue": "리그 오브 레전드",
+            "channelId": "ch_b",
+            "channelName": "스트리머B",
+            "firstBroadcastDate": "2024-06-15 18:00:00",
+        },
+        {
+            "liveId": 103,
+            "liveTitle": "심야 라디오 토크",
+            "concurrentUserCount": 50,
+            "openDate": "2026-12-05 14:00:00",
+            "adult": True,
+            "tags": ["ASMR", "버튜버_신입", "라디오"],
+            "liveCategory": "talk",
+            "liveCategoryValue": "talk",
+            "channelId": "ch_c",
+            "channelName": "스트리머C",
+            "firstBroadcastDate": "2026-11-20 20:00:00",
+        },
+        {
+            "liveId": 104,
+            "liveTitle": "공포게임 도전",
+            "concurrentUserCount": 300,
+            "openDate": "2026-12-05 11:00:00",
+            "adult": False,
+            "tags": ["종합게임", "버튜버", "공포"],
+            "liveCategory": "various_games",
+            "liveCategoryValue": "종합 게임",
+            "channelId": "ch_d",
+            "channelName": "스트리머D",
+            "firstBroadcastDate": "",
+        },
+    ]
+
+
+class FilterEngineTests(unittest.TestCase):
+    def test_viewer_bounds_inclusive_and_invalid_range(self) -> None:
+        streams = _make_sample_streams()
+        res = apply_filters_and_sort(streams, min_viewers=50, max_viewers=300)
+        self.assertEqual([s["liveId"] for s in res], [104, 101, 103])
+
+        only_min = apply_filters_and_sort(streams, min_viewers=300)
+        self.assertEqual([s["liveId"] for s in only_min], [102, 104])
+
+        only_max = apply_filters_and_sort(streams, max_viewers=120)
+        self.assertEqual([s["liveId"] for s in only_max], [101, 103])
+
+        invalid = apply_filters_and_sort(streams, min_viewers=500, max_viewers=100)
+        self.assertEqual(invalid, [])
+
+    def test_include_and_exclude_tags_modes(self) -> None:
+        streams = _make_sample_streams()
+
+        # Saved custom tags are inactive unless "custom" is active in include_tag_sets / exclude_tag_sets
+        inactive_saved = apply_filters_and_sort(
+            streams,
+            include_tags=["버튜버"],
+            exclude_tags=["노래"],
+        )
+        self.assertEqual({s["liveId"] for s in inactive_saved}, {101, 102, 103, 104})
+
+        # Active custom include tagset: strict exact match + hash normalization (does NOT match "버튜버_신입")
+        res_exact_custom = apply_filters_and_sort(
+            streams,
+            include_tags=["#버튜버", "솔랭"],
+            include_tag_sets=["custom"],
+        )
+        self.assertEqual({s["liveId"] for s in res_exact_custom}, {101, 102, 104})
+
+        # Exact match excludes "버튜버_신입"
+        res_exact = apply_filters_and_sort(
+            streams,
+            include_tags=["버튜버"],
+            include_tag_sets=["custom"],
+        )
+        self.assertEqual({s["liveId"] for s in res_exact}, {101, 104})
+
+        # Exclude custom tagset takes precedence over include custom tagset (exact match)
+        res_exclude = apply_filters_and_sort(
+            streams,
+            include_tags=["버튜버"],
+            include_tag_sets=["custom"],
+            exclude_tags=["노래"],
+            exclude_tag_sets=["custom"],
+        )
+        self.assertEqual([s["liveId"] for s in res_exclude], [104])
+
+        # Exclude exact: excluding "버튜버" leaves "버튜버_신입" untouched
+        res_exclude_exact = apply_filters_and_sort(
+            streams,
+            exclude_tags=["버튜버"],
+            exclude_tag_sets=["custom"],
+        )
+        self.assertEqual({s["liveId"] for s in res_exclude_exact}, {102, 103})
+
+    def test_tag_sets_counts_exclusions_and_filtering(self) -> None:
+        self.assertEqual(len(INCLUDE_TAG_SETS["virtual"]), 26)
+        self.assertEqual(len(INCLUDE_TAG_SETS["cam"]), 15)
+        self.assertEqual(len(EXCLUDE_TAG_SETS["male"]), 34)
+        self.assertEqual(len(EXCLUDE_TAG_SETS["female"]), 27)
+
+        for t in ("반버튜버", "캠츄얼", "버캠버"):
+            self.assertNotIn(t, INCLUDE_TAG_SETS["virtual"])
+        for t in ("반캠", "손캠", "가끔반캠", "캠츄얼", "버캠버"):
+            self.assertNotIn(t, INCLUDE_TAG_SETS["cam"])
+        for t in ("보첸아님", "ts당함"):
+            self.assertNotIn(t, EXCLUDE_TAG_SETS["male"])
+        for t in ("여목소리잘냄", "애기여목", "톰보이"):
+            self.assertNotIn(t, EXCLUDE_TAG_SETS["female"])
+
+        custom_streams = [
+            {"liveId": 1, "concurrentUserCount": 10, "tags": ["버튜버", "공포"]},
+            {"liveId": 2, "concurrentUserCount": 10, "tags": ["VTuber", "노래"]},
+            {"liveId": 3, "concurrentUserCount": 10, "tags": ["반버튜버", "반캠", "손캠"]},
+            {"liveId": 4, "concurrentUserCount": 10, "tags": ["캠방", "보라"]},
+            {"liveId": 5, "concurrentUserCount": 10, "tags": ["버미육", "VTuber"]},
+            {"liveId": 6, "concurrentUserCount": 10, "tags": ["여캠", "유부녀"]},
+            {"liveId": 7, "concurrentUserCount": 10, "tags": ["보첸아님", "ts당함", "톰보이", "여목소리잘냄", "애기여목"]},
+        ]
+
+        # Include virtual tagset matches 1, 2, 5 (and NOT 3 because 반버튜버 is excluded)
+        res_v = apply_filters_and_sort(custom_streams, include_tag_sets=["virtual"])
+        self.assertEqual({s["liveId"] for s in res_v}, {1, 2, 5})
+
+        # Include cam tagset matches 4, 6 (and NOT 3 because 반캠/손캠 are excluded)
+        res_c = apply_filters_and_sort(custom_streams, include_tag_sets=["cam"])
+        self.assertEqual({s["liveId"] for s in res_c}, {4, 6})
+
+        # All 4 preset tagsets also work in BOTH directions (e.g. include male + exclude virtual)
+        res_inc_m = apply_filters_and_sort(custom_streams, include_tag_sets=["male"])
+        self.assertEqual([s["liveId"] for s in res_inc_m], [5])
+        res_exc_v = apply_filters_and_sort(custom_streams, exclude_tag_sets=["virtual"])
+        self.assertEqual({s["liveId"] for s in res_exc_v}, {3, 4, 6, 7})
+
+        # Custom tagset combined with preset tagset (OR semantics across tagsets)
+        res_or = apply_filters_and_sort(
+            custom_streams,
+            include_tag_sets=["virtual", "custom"],
+            include_tags=["보라"],
+        )
+        self.assertEqual({s["liveId"] for s in res_or}, {1, 2, 4, 5})
+
+        # Empty custom tagset active does not block streams
+        res_empty_custom = apply_filters_and_sort(custom_streams, include_tag_sets=["custom"], include_tags=[])
+        self.assertEqual({s["liveId"] for s in res_empty_custom}, {1, 2, 3, 4, 5, 6, 7})
+
+        # Separate include vs exclude custom tags: exclude custom takes strict precedence
+        res_sep = apply_filters_and_sort(
+            custom_streams,
+            include_tag_sets=["custom"],
+            include_tags=["버튜버", "VTuber"],
+            exclude_tag_sets=["custom"],
+            exclude_tags=["버미육"],
+        )
+        self.assertEqual({s["liveId"] for s in res_sep}, {1, 2})
+
+        # Exclude male tagset removes 5 (버미육), leaves 7 (보첸아님/ts당함 not in set)
+        res_exc_m = apply_filters_and_sort(
+            custom_streams,
+            include_tag_sets=["virtual"],
+            exclude_tag_sets=["male"],
+        )
+        self.assertEqual({s["liveId"] for s in res_exc_m}, {1, 2})
+
+        # Exclude female tagset removes 6 (여캠/유부녀), leaves 7 (톰보이/여목소리잘냄/애기여목 not in set)
+        res_exc_f = apply_filters_and_sort(custom_streams, exclude_tag_sets=["female"])
+        self.assertEqual({s["liveId"] for s in res_exc_f}, {1, 2, 3, 4, 5, 7})
+
+    def test_talk_only_and_blocked_channels(self) -> None:
+        streams = _make_sample_streams()
+        res = apply_filters_and_sort(
+            streams,
+            talk_only=True,
+            blocked_channel_ids={"ch_c"},
+        )
+        self.assertEqual([s["liveId"] for s in res], [101])
+
+    def test_sort_modes(self) -> None:
+        streams = _make_sample_streams()
+        pop = apply_filters_and_sort(streams, sort_by="popular")
+        self.assertEqual([s["liveId"] for s in pop], [102, 104, 101, 103])
+
+        asc = apply_filters_and_sort(streams, sort_by="viewers_asc")
+        self.assertEqual([s["liveId"] for s in asc], [103, 101, 104, 102])
+
+        latest = apply_filters_and_sort(streams, sort_by="latest")
+        self.assertEqual([s["liveId"] for s in latest], [103, 102, 104, 101])
+
+        oldest = apply_filters_and_sort(streams, sort_by="oldest")
+        self.assertEqual([s["liveId"] for s in oldest], [101, 104, 102, 103])
+
+        streams_with_missing = streams + [
+            {
+                "liveId": 105,
+                "liveTitle": "시작시간 없음",
+                "concurrentUserCount": 10,
+                "openDate": "",
+                "adult": False,
+                "tags": [],
+                "liveCategory": "talk",
+                "liveCategoryValue": "talk",
+                "channelId": "ch_e",
+                "channelName": "스트리머E",
+                "firstBroadcastDate": "",
+            }
+        ]
+        oldest_missing_last = apply_filters_and_sort(streams_with_missing, sort_by="oldest")
+        self.assertEqual([s["liveId"] for s in oldest_missing_last], [101, 104, 102, 103, 105])
+
+        r1 = apply_filters_and_sort(streams, sort_by="random", random_seed=42)
+        r2 = apply_filters_and_sort(streams, sort_by="random", random_seed=42)
+        self.assertEqual([s["liveId"] for s in r1], [s["liveId"] for s in r2])
+        self.assertEqual({s["liveId"] for s in r1}, {101, 102, 103, 104})
+
+    def test_first_broadcast_date_filter(self) -> None:
+        streams = _make_sample_streams()
+
+        # Start only (excludes missing firstBroadcastDate)
+        from_nov = apply_filters_and_sort(streams, first_broadcast_start="2026-11-20")
+        self.assertEqual({s["liveId"] for s in from_nov}, {101, 103})
+
+        # End only (inclusive boundary)
+        until_nov = apply_filters_and_sort(streams, first_broadcast_end="2026-11-20")
+        self.assertEqual({s["liveId"] for s in until_nov}, {102, 103})
+
+        # Both start and end
+        exact_day = apply_filters_and_sort(
+            streams,
+            first_broadcast_start="2026-12-05",
+            first_broadcast_end="2026-12-05",
+        )
+        self.assertEqual([s["liveId"] for s in exact_day], [101])
+
+        # Inverted range returns empty
+        inverted = apply_filters_and_sort(
+            streams,
+            first_broadcast_start="2026-12-10",
+            first_broadcast_end="2026-12-01",
+        )
+        self.assertEqual(inverted, [])
+
+    def test_uptime_filter(self) -> None:
+        from datetime import datetime
+
+        now_ts = datetime.strptime("2026-12-05 14:30:00", "%Y-%m-%d %H:%M:%S").timestamp()
+        streams = _make_sample_streams()
+        # Uptimes at 14:30:00 -> 103(14:00)=30m, 102(12:30)=120m, 104(11:00)=210m, 101(10:00)=270m
+        max_30 = apply_filters_and_sort(streams, uptime_max_minutes=30, now_ts=now_ts)
+        self.assertEqual([s["liveId"] for s in max_30], [103])
+
+        windowed = apply_filters_and_sort(
+            streams,
+            uptime_min_minutes=120,
+            uptime_max_minutes=210,
+            now_ts=now_ts,
+        )
+        self.assertEqual({s["liveId"] for s in windowed}, {102, 104})
+
+        inverted = apply_filters_and_sort(
+            streams,
+            uptime_min_minutes=60,
+            uptime_max_minutes=30,
+            now_ts=now_ts,
+        )
+        self.assertEqual(inverted, [])
+
+        missing_open = streams + [
+            {
+                "liveId": 106,
+                "concurrentUserCount": 10,
+                "openDate": "",
+                "channelId": "ch_f",
+            }
+        ]
+        excluded_missing = apply_filters_and_sort(missing_open, uptime_min_minutes=0, now_ts=now_ts)
+        self.assertNotIn(106, {s["liveId"] for s in excluded_missing})
+
+
+class NormalizeAndStorageTests(unittest.TestCase):
+    def test_normalize_live_thumbnails_and_adult(self) -> None:
+        adult_item = {
+            "liveId": 201,
+            "liveTitle": "성인 방송",
+            "liveImageUrl": None,
+            "defaultThumbnailImageUrl": None,
+            "concurrentUserCount": 77,
+            "openDate": "2026-12-05 13:00:00",
+            "adult": True,
+            "tags": ["19"],
+            "liveCategory": "talk",
+            "liveCategoryValue": "talk",
+            "channel": {
+                "channelId": "abc123",
+                "channelName": "테스트",
+                "firstBroadcastDate": "2025-01-27 18:30:28",
+            },
+        }
+        norm_adult = normalize_live(adult_item)
+        self.assertTrue(norm_adult["adultThumbnailHidden"])
+        self.assertEqual(norm_adult["thumbnailUrl"], "")
+        self.assertEqual(norm_adult["firstBroadcastDate"], "2025-01-27 18:30:28")
+        self.assertEqual(norm_adult["liveUrl"], "https://chzzk.naver.com/live/abc123")
+
+        normal_item = {
+            "liveId": 202,
+            "liveTitle": "일반 방송",
+            "liveImageUrl": "https://example.com/image_{type}.jpg",
+            "defaultThumbnailImageUrl": "https://example.com/default.jpg",
+            "concurrentUserCount": 10,
+            "adult": False,
+            "channel": {"channelId": "xyz789", "channelName": "유저"},
+        }
+        norm_normal = normalize_live(normal_item)
+        self.assertFalse(norm_normal["adultThumbnailHidden"])
+        self.assertEqual(norm_normal["thumbnailUrl"], "https://example.com/image_480.jpg")
+
+    def test_storage_persistence_and_dpapi_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = Path(tmpdir) / "config.json"
+            s0 = AppStorage(config_path=cfg)
+            self.assertEqual(s0.get_filters()["include_tag_sets"], [])
+            self.assertEqual(s0.get_filters()["exclude_tag_sets"], [])
+            self.assertEqual(s0.get_filters()["uptime_preset"], "")
+            self.assertIsNone(s0.get_filters()["uptime_min_minutes"])
+            self.assertIsNone(s0.get_filters()["uptime_max_minutes"])
+            self.assertEqual(s0.get_filters()["auto_refresh_seconds"], 60)
+            self.assertTrue(s0.get_filters()["auto_refresh_skip_random"])
+            self.assertNotIn("tag_match_mode", s0.get_filters())
+            self.assertNotIn("include_tag_match_mode", s0.get_filters())
+            self.assertNotIn("exclude_tag_match_mode", s0.get_filters())
+
+            s1 = AppStorage(config_path=cfg)
+            s1.set_filters(
+                {
+                    "min_viewers": 10,
+                    "max_viewers": 500,
+                    "talk_only": True,
+                    "include_tags": ["버튜버"],
+                    "include_tag_sets": ["virtual", "male", "custom", "invalid_key", "cam", "virtual"],
+                    "exclude_tag_sets": ["virtual", "male", "female", "custom", "unknown"],
+                    "sort_by": "oldest",
+                    "first_broadcast_preset": "week",
+                    "first_broadcast_detail": True,
+                    "first_broadcast_start": "2026-11-28",
+                    "first_broadcast_end": "2026-12-05",
+                    "first_broadcast_end_tracks_today": True,
+                    "uptime_preset": "30m",
+                    "uptime_min_minutes": 0,
+                    "uptime_max_minutes": 30,
+                    "auto_refresh_enabled": True,
+                    "auto_refresh_seconds": 15,
+                    "auto_refresh_skip_random": False,
+                }
+            )
+            s1.add_blocked_channel({"channelId": "ch_x", "channelName": "차단채널", "blockedAt": "2026-12-05 14:00"})
+            s1.save_auth_cookies("secret_aut_val", "secret_ses_val")
+
+            raw_text = cfg.read_text(encoding="utf-8")
+            self.assertNotIn("secret_aut_val", raw_text)
+            self.assertNotIn("secret_ses_val", raw_text)
+
+            s2 = AppStorage(config_path=cfg)
+            self.assertTrue(s2.get_filters()["talk_only"])
+            self.assertEqual(s2.get_filters()["min_viewers"], 10)
+            self.assertEqual(s2.get_filters()["include_tag_sets"], ["virtual", "male", "custom", "cam"])
+            self.assertEqual(s2.get_filters()["exclude_tag_sets"], ["virtual", "male", "female", "custom"])
+            self.assertEqual(s2.get_filters()["sort_by"], "oldest")
+            self.assertEqual(s2.get_filters()["first_broadcast_preset"], "week")
+            self.assertTrue(s2.get_filters()["first_broadcast_detail"])
+            self.assertEqual(s2.get_filters()["first_broadcast_start"], "2026-11-28")
+            self.assertEqual(s2.get_filters()["first_broadcast_end"], "2026-12-05")
+            self.assertTrue(s2.get_filters()["first_broadcast_end_tracks_today"])
+            self.assertEqual(s2.get_filters()["uptime_preset"], "30m")
+            self.assertEqual(s2.get_filters()["uptime_min_minutes"], 0)
+            self.assertEqual(s2.get_filters()["uptime_max_minutes"], 30)
+            self.assertTrue(s2.get_filters()["auto_refresh_enabled"])
+            self.assertEqual(s2.get_filters()["auto_refresh_seconds"], 15)
+            self.assertFalse(s2.get_filters()["auto_refresh_skip_random"])
+
+            # Verify legacy auto_refresh_minutes migrates to auto_refresh_seconds
+            s2.set_filters({"auto_refresh_minutes": 10})
+            self.assertEqual(s2.get_filters()["auto_refresh_seconds"], 600)
+            self.assertIn("ch_x", s2.get_blocked_channels())
+            self.assertEqual(
+                s2.load_auth_cookies(),
+                {"NID_AUT": "secret_aut_val", "NID_SES": "secret_ses_val"},
+            )
+
+    def test_storage_concurrent_saves_thread_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = Path(tmpdir) / "config.json"
+            storage = AppStorage(config_path=cfg)
+            errors: list[Exception] = []
+            barrier = threading.Barrier(10)
+
+            def _worker(tid: int) -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    for step in range(20):
+                        storage.set_filters(
+                            {
+                                "min_viewers": tid * 10 + step,
+                                "max_viewers": 1000,
+                                "talk_only": bool((tid + step) % 2),
+                            }
+                        )
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_worker, args=(i,)) for i in range(10)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            self.assertEqual(errors, [])
+            reloaded = AppStorage(config_path=cfg)
+            self.assertEqual(reloaded.get_filters()["max_viewers"], 1000)
+
+    def test_rollover_first_broadcast_filters(self) -> None:
+        day1 = date(2026, 12, 5)
+        day2 = date(2026, 12, 6)
+
+        # 1. Preset ON (even with detail toggle ON) advances both start and end by 1 day
+        for preset in ("today", "3days", "week", "2weeks", "month", "3months", "6months", "year"):
+            start1, end1 = compute_preset_date_range(preset, day1)
+            f1 = {
+                "first_broadcast_preset": preset,
+                "first_broadcast_detail": True,
+                "first_broadcast_start": start1,
+                "first_broadcast_end": end1,
+                "first_broadcast_end_tracks_today": True,
+            }
+            rolled, changed = rollover_first_broadcast_filters(f1, day2, prev_today=day1)
+            exp_start2, exp_end2 = compute_preset_date_range(preset, day2)
+            self.assertTrue(changed)
+            self.assertEqual(rolled["first_broadcast_start"], exp_start2)
+            self.assertEqual(rolled["first_broadcast_end"], exp_end2)
+
+        # 2. Custom detail filter with end == today keeps start fixed and moves end to day2
+        custom_tracking = {
+            "first_broadcast_preset": "",
+            "first_broadcast_detail": True,
+            "first_broadcast_start": "2026-01-01",
+            "first_broadcast_end": "2026-12-05",
+            "first_broadcast_end_tracks_today": True,
+        }
+        rolled_custom, changed_custom = rollover_first_broadcast_filters(custom_tracking, day2, prev_today=day1)
+        self.assertTrue(changed_custom)
+        self.assertEqual(rolled_custom["first_broadcast_start"], "2026-01-01")
+        self.assertEqual(rolled_custom["first_broadcast_end"], "2026-12-06")
+
+        # 3. Custom detail filter with fixed past end date does not move on day change
+        custom_fixed = {
+            "first_broadcast_preset": "",
+            "first_broadcast_detail": True,
+            "first_broadcast_start": "2026-01-01",
+            "first_broadcast_end": "2026-11-30",
+            "first_broadcast_end_tracks_today": False,
+        }
+        rolled_fixed, changed_fixed = rollover_first_broadcast_filters(custom_fixed, day2, prev_today=day1)
+        self.assertFalse(changed_fixed)
+        self.assertEqual(rolled_fixed["first_broadcast_start"], "2026-01-01")
+        self.assertEqual(rolled_fixed["first_broadcast_end"], "2026-11-30")
+
+    def test_extract_naver_cookies_from_simple_cookie(self) -> None:
+        c1 = SimpleCookie()
+        c1["NID_AUT"] = "aut_token_123"
+        c1["NID_AUT"]["httponly"] = True
+        c2 = SimpleCookie()
+        c2["NID_SES"] = "ses_token_456"
+        c2["NID_SES"]["httponly"] = True
+        c3 = SimpleCookie()
+        c3["OTHER"] = "ignored"
+
+        extracted = extract_naver_cookies([c1, c2, c3])
+        self.assertEqual(extracted, {"NID_AUT": "aut_token_123", "NID_SES": "ses_token_456"})
+
+    def test_cache_covers_ranges(self) -> None:
+        self.assertFalse(cache_covers({"fetched": False, "covered_min": None, "covered_max": None}, None, None))
+
+        full = {"fetched": True, "covered_min": None, "covered_max": None}
+        self.assertTrue(cache_covers(full, None, None))
+        self.assertTrue(cache_covers(full, 3, 10))
+
+        zero_to_fifty = {"fetched": True, "covered_min": 0, "covered_max": 50}
+        self.assertTrue(cache_covers(zero_to_fifty, None, 50))
+        self.assertTrue(cache_covers(zero_to_fifty, 3, 10))
+        self.assertFalse(cache_covers(zero_to_fifty, 3, 100))
+        self.assertFalse(cache_covers(zero_to_fifty, 3, None))
+
+        sliced = {"fetched": True, "covered_min": 10, "covered_max": 100}
+        self.assertTrue(cache_covers(sliced, 10, 100))
+        self.assertTrue(cache_covers(sliced, 20, 50))
+        self.assertFalse(cache_covers(sliced, 5, 50))
+        self.assertFalse(cache_covers(sliced, None, 50))
+        self.assertFalse(cache_covers(sliced, 20, 120))
+        self.assertFalse(cache_covers(sliced, 20, None))
+
+        uptime_sliced = {"fetched": True, "covered_min": None, "covered_max": None, "covered_max_uptime": 30}
+        self.assertTrue(cache_covers(uptime_sliced, 0, None, 5))
+        self.assertTrue(cache_covers(uptime_sliced, 10, 50, 30))
+        self.assertFalse(cache_covers(uptime_sliced, 0, None, 60))
+        self.assertFalse(cache_covers(uptime_sliced, 0, None, None))
+        self.assertTrue(cache_covers(full, 0, None, 30))
+        self.assertTrue(cache_covers(full, 0, None, None))
+
+    def test_choose_fetch_strategy_and_latest_uptime_early_stop(self) -> None:
+        self.assertEqual(choose_fetch_strategy(None, None, None), "popular")
+        self.assertEqual(choose_fetch_strategy(0, None, 30), "latest")
+        self.assertEqual(choose_fetch_strategy(50, 100, 15), "latest")
+        self.assertEqual(choose_fetch_strategy(100, None, 30), "popular")
+        self.assertEqual(choose_fetch_strategy(100, None, 10), "latest")
+        self.assertEqual(choose_fetch_strategy(30, None, 240), "popular")
+        self.assertEqual(choose_fetch_strategy(0, 50, 240), "popular")
+        self.assertEqual(choose_fetch_strategy(0, None, 240), "latest")
+
+        now_dt = datetime(2026, 12, 5, 20, 0, 0)
+        now_ts = now_dt.timestamp()
+
+        def _raw_item(lid: int, minutes_ago: int, viewers: int, cat: str = "GAME") -> dict:
+            opened = (now_dt - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%d %H:%M:%S")
+            return {
+                "liveId": lid,
+                "liveTitle": f"live-{lid}",
+                "concurrentUserCount": viewers,
+                "openDate": opened,
+                "adult": False,
+                "tags": [],
+                "categoryType": "GAME" if cat != "talk" else "ETC",
+                "liveCategory": cat,
+                "liveCategoryValue": cat,
+                "channel": {"channelId": f"ch_{lid}", "channelName": f"st_{lid}", "firstBroadcastDate": "2026-01-01 00:00:00"},
+            }
+
+        pages = {
+            None: {
+                "code": 200,
+                "content": {
+                    "data": [
+                        _raw_item(1, 2, 5),
+                        _raw_item(2, 8, 2000),
+                        _raw_item(3, 12, 50),
+                    ],
+                    "page": {"next": {"liveId": 3, "concurrentUserCount": 50}},
+                },
+            },
+            3: {
+                "code": 200,
+                "content": {
+                    "data": [
+                        _raw_item(4, 13, 12),
+                        _raw_item(5, 10 + UPTIME_FETCH_BUFFER_MINUTES + 1, 8),
+                        _raw_item(6, 10 + UPTIME_FETCH_BUFFER_MINUTES + 2, 9),
+                        _raw_item(7, 10 + UPTIME_FETCH_BUFFER_MINUTES + 5, 1),
+                    ],
+                    "page": {"next": {"liveId": 7, "concurrentUserCount": 1}},
+                },
+            },
+            7: {
+                "code": 200,
+                "content": {
+                    "data": [_raw_item(8, 30, 100)],
+                    "page": {"next": None},
+                },
+            },
+        }
+
+        for talk_flag in (False, True):
+            client = ChzzkApiClient(timeout=5.0)
+            recorded_calls: list[tuple[str, dict]] = []
+
+            def _mock_req(_sess, url, params, _cookies, cancel_event=None):
+                recorded_calls.append((url, dict(params)))
+                cursor_lid = params.get("liveId")
+                return pages[cursor_lid]
+
+            client._request_page_with_retry = _mock_req  # type: ignore[method-assign]
+            fetched = client.fetch_lives(
+                talk_only=talk_flag,
+                min_viewers=10,
+                max_viewers=100,
+                max_uptime_minutes=10,
+                now_ts=now_ts,
+            )
+
+            # Stops after page 2 because >=3 items crossed max_uptime + buffer; page 3 is never fetched
+            self.assertEqual(len(recorded_calls), 2)
+            self.assertEqual(recorded_calls[0][1].get("sortType"), "LATEST")
+            self.assertNotIn("liveId", recorded_calls[0][1])
+            self.assertEqual(recorded_calls[1][1].get("liveId"), 3)
+            # Preserves streams across all viewer counts within the cutoff window (liveId 1..4)
+            self.assertEqual([x["liveId"] for x in fetched], [1, 2, 3, 4])
+
+    def test_settings_persistence_and_browser_launch_helpers(self) -> None:
+        self.assertEqual(APP_VERSION, "v1.00")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = Path(tmpdir) / "config.json"
+            s = AppStorage(config_path=cfg)
+            self.assertEqual(
+                s.get_settings(),
+                {
+                    "link_open_mode": "existing",
+                    "sidebar_collapsed": False,
+                    "theme": "dark",
+                    "accent_color": "green",
+                    "auto_check_update": False,
+                    "live_layout_mode": "auto",
+                    "live_slot_count": 2,
+                    "latency_correction_mode": "instant",
+                    "latency_smooth_speed": 1.1,
+                    "auto_latency_enabled": False,
+                    "auto_latency_threshold": 10,
+                    "auto_disable_follow_notification": False,
+                },
+            )
+
+            updated = s.set_settings(
+                {
+                    "link_open_mode": "new_window",
+                    "sidebar_collapsed": True,
+                    "theme": "light",
+                    "accent_color": "violet",
+                    "auto_check_update": True,
+                    "live_layout_mode": "vertical",
+                    "live_slot_count": 3,
+                    "latency_correction_mode": "smooth",
+                    "latency_smooth_speed": 1.35,
+                    "auto_latency_enabled": True,
+                    "auto_latency_threshold": 15,
+                    "auto_disable_follow_notification": True,
+                }
+            )
+            self.assertEqual(
+                updated,
+                {
+                    "link_open_mode": "new_window",
+                    "sidebar_collapsed": True,
+                    "theme": "light",
+                    "accent_color": "violet",
+                    "auto_check_update": True,
+                    "live_layout_mode": "vertical",
+                    "live_slot_count": 3,
+                    "latency_correction_mode": "smooth",
+                    "latency_smooth_speed": 1.35,
+                    "auto_latency_enabled": True,
+                    "auto_latency_threshold": 15,
+                    "auto_disable_follow_notification": True,
+                },
+            )
+
+            # Partial update normalizes invalid values back to defaults/clamped bounds while preserving other keys
+            partial = s.set_settings(
+                {
+                    "link_open_mode": "invalid_value",
+                    "theme": "sepia",
+                    "accent_color": "neon",
+                    "latency_correction_mode": "turbo",
+                    "latency_smooth_speed": 3.0,
+                    "auto_latency_threshold": 2,
+                }
+            )
+            self.assertEqual(
+                partial,
+                {
+                    "link_open_mode": "existing",
+                    "sidebar_collapsed": True,
+                    "theme": "dark",
+                    "accent_color": "green",
+                    "auto_check_update": True,
+                    "live_layout_mode": "vertical",
+                    "live_slot_count": 3,
+                    "latency_correction_mode": "instant",
+                    "latency_smooth_speed": 1.5,
+                    "auto_latency_enabled": True,
+                    "auto_latency_threshold": 5,
+                    "auto_disable_follow_notification": True,
+                },
+            )
+
+            s.set_settings({"link_open_mode": "new_window", "theme": "light", "accent_color": "blue"})
+            # Resetting filters must not alter settings
+            s.set_filters({"min_viewers": 0})
+            s_reloaded = AppStorage(config_path=cfg)
+            self.assertEqual(
+                s_reloaded.get_settings(),
+                {
+                    "link_open_mode": "new_window",
+                    "sidebar_collapsed": True,
+                    "theme": "light",
+                    "accent_color": "blue",
+                    "auto_check_update": True,
+                    "live_layout_mode": "vertical",
+                    "live_slot_count": 3,
+                    "latency_correction_mode": "instant",
+                    "latency_smooth_speed": 1.5,
+                    "auto_latency_enabled": True,
+                    "auto_latency_threshold": 5,
+                    "auto_disable_follow_notification": True,
+                },
+            )
+
+        edge_cmd = '"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" --single-argument %1'
+        self.assertEqual(
+            _extract_exe_from_command(edge_cmd),
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        )
+        unquoted_cmd = r"C:\Apps\Browser\chrome.exe -- %1"
+        self.assertEqual(_extract_exe_from_command(unquoted_cmd), r"C:\Apps\Browser\chrome.exe")
+        self.assertIsNone(_extract_exe_from_command(""))
+
+        self.assertEqual(
+            build_new_window_command(r"C:\Program Files\Google\Chrome\Application\chrome.exe", "https://example.com"),
+            [r"C:\Program Files\Google\Chrome\Application\chrome.exe", "--new-window", "https://example.com"],
+        )
+        self.assertEqual(
+            build_new_window_command(r"C:\Program Files\Mozilla Firefox\firefox.exe", "https://example.com"),
+            [r"C:\Program Files\Mozilla Firefox\firefox.exe", "-new-window", "https://example.com"],
+        )
+
+        if sys.platform == "win32":
+            resolved = _resolve_windows_default_browser_exe()
+            self.assertIsNotNone(resolved)
+            self.assertTrue(Path(resolved).is_file())
+            assoc_https = _query_assoc_executable("https")
+            if assoc_https:
+                self.assertEqual(Path(resolved), Path(assoc_https))
+
+    def test_category_filter_storage_and_url_encoding(self) -> None:
+        streams = [
+            {
+                "liveId": 1,
+                "channelId": "c1",
+                "channelName": "스트리머1",
+                "liveTitle": "게임 방송",
+                "categoryType": "GAME",
+                "liveCategory": "GrandChase Classic",
+                "liveCategoryValue": "그랜드체이스 클래식",
+                "tags": [],
+                "concurrentUserCount": 25,
+                "openDateTs": 1000,
+                "channelCreatedTs": None,
+            },
+            {
+                "liveId": 2,
+                "channelId": "c2",
+                "channelName": "스트리머2",
+                "liveTitle": "수다",
+                "categoryType": "ETC",
+                "liveCategory": "talk",
+                "liveCategoryValue": "talk",
+                "tags": [],
+                "concurrentUserCount": 50,
+                "openDateTs": 2000,
+                "channelCreatedTs": None,
+            },
+            {
+                "liveId": 3,
+                "channelId": "c3",
+                "channelName": "스트리머3",
+                "liveTitle": "리썰",
+                "categoryType": "GAME",
+                "liveCategory": "Lethal_Company",
+                "liveCategoryValue": "리썰 컴퍼니",
+                "tags": [],
+                "concurrentUserCount": 15,
+                "openDateTs": 3000,
+                "channelCreatedTs": None,
+            },
+        ]
+        gc_only = apply_filters_and_sort(
+            streams,
+            category_type="GAME",
+            category_id="GrandChase Classic",
+            sort_by="popular",
+        )
+        self.assertEqual([s["liveId"] for s in gc_only], [1])
+
+        id_only = apply_filters_and_sort(
+            streams,
+            category_type="",
+            category_id="lethal_company",
+            sort_by="popular",
+        )
+        self.assertEqual([s["liveId"] for s in id_only], [3])
+
+        talk_filtered = apply_filters_and_sort(streams, talk_only=True, sort_by="popular")
+        self.assertEqual([s["liveId"] for s in talk_filtered], [2])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = Path(tmpdir) / "config.json"
+            s = AppStorage(config_path=cfg)
+            defaults = s.get_filters()
+            self.assertEqual(defaults["category_type"], "")
+            self.assertEqual(defaults["category_id"], "")
+            self.assertEqual(defaults["category_value"], "")
+            self.assertIs(defaults["auto_refresh_pause_on_scroll"], True)
+
+            for preset in ("120m", "180m", "360m"):
+                saved = s.set_filters(
+                    {
+                        "category_type": "GAME",
+                        "category_id": "Lethal_Company",
+                        "category_value": "리썰 컴퍼니",
+                        "talk_only": False,
+                        "auto_refresh_pause_on_scroll": False,
+                        "uptime_preset": preset,
+                    }
+                )
+                self.assertEqual(saved["uptime_preset"], preset)
+                self.assertEqual(saved["category_type"], "GAME")
+                self.assertEqual(saved["category_id"], "Lethal_Company")
+                self.assertEqual(saved["category_value"], "리썰 컴퍼니")
+                self.assertIs(saved["auto_refresh_pause_on_scroll"], False)
+
+            legacy_cfg = Path(tmpdir) / "legacy.json"
+            legacy_cfg.write_text(
+                json.dumps({"filters": {"talk_only": True}}),
+                encoding="utf-8",
+            )
+            migrated = AppStorage(config_path=legacy_cfg).get_filters()
+            self.assertTrue(migrated["talk_only"])
+            self.assertEqual(migrated["category_type"], "ETC")
+            self.assertEqual(migrated["category_id"], "talk")
+            self.assertEqual(migrated["category_value"], "talk")
+
+        client = ChzzkApiClient(timeout=5.0)
+        recorded_urls: list[str] = []
+
+        def _mock_cat_lives(_sess, url, params, _cookies, cancel_event=None):
+            recorded_urls.append(url)
+            return {
+                "code": 200,
+                "content": {
+                    "data": [
+                        {
+                            "liveId": 99,
+                            "liveTitle": "그체 방송",
+                            "concurrentUserCount": 12,
+                            "categoryType": "GAME",
+                            "liveCategory": "GrandChase Classic",
+                            "liveCategoryValue": "그랜드체이스 클래식",
+                            "tags": [],
+                            "openDate": "2026-12-05 12:00:00",
+                            "channel": {"channelId": "ch_gc", "channelName": "유저"},
+                        }
+                    ],
+                    "page": {"next": None},
+                },
+            }
+
+        client._request_page_with_retry = _mock_cat_lives  # type: ignore[method-assign]
+        res = client.fetch_lives(category_type="GAME", category_id="GrandChase Classic", max_pages=1)
+        self.assertEqual(len(res), 1)
+        self.assertTrue(recorded_urls[0].endswith("/categories/GAME/GrandChase%20Classic/lives"))
+
+        cat_pages = {
+            None: {
+                "code": 200,
+                "content": {
+                    "data": [
+                        {
+                            "categoryType": "GAME",
+                            "categoryId": "CatA",
+                            "categoryValue": "게임 A",
+                            "posterImageUrl": "https://example.com/a.jpg",
+                            "openLiveCount": 5,
+                            "concurrentUserCount": 500,
+                        },
+                        {
+                            "categoryType": "ETC",
+                            "categoryId": "talk",
+                            "categoryValue": "talk",
+                            "posterImageUrl": "https://example.com/talk.jpg",
+                            "openLiveCount": 200,
+                            "concurrentUserCount": 3000,
+                        },
+                    ],
+                    "page": {"next": {"concurrentUserCount": 500, "openLiveCount": 5, "categoryId": "CatA"}},
+                },
+            },
+            "CatA": {
+                "code": 200,
+                "content": {
+                    "data": [
+                        {
+                            "categoryType": "GAME",
+                            "categoryId": "CatB",
+                            "categoryValue": "게임 B",
+                            "posterImageUrl": "",
+                            "openLiveCount": 5,
+                            "concurrentUserCount": 900,
+                        },
+                        {
+                            "categoryType": "ETC",
+                            "categoryId": "talk",
+                            "categoryValue": "talk",
+                            "posterImageUrl": "https://example.com/talk.jpg",
+                            "openLiveCount": 200,
+                            "concurrentUserCount": 3000,
+                        },
+                    ],
+                    "page": {"next": None},
+                },
+            },
+        }
+
+        def _mock_categories(_sess, _url, params, _cookies, cancel_event=None):
+            return cat_pages[params.get("categoryId")]
+
+        client._request_page_with_retry = _mock_categories  # type: ignore[method-assign]
+        cats = client.fetch_live_categories(max_pages=5)
+        self.assertEqual([c["categoryId"] for c in cats], ["talk", "CatB", "CatA"])
+
+    def test_live_pane_manager_bounds_and_state(self) -> None:
+        # 100% scale (1200x800 CSS -> 1200x800 physical)
+        self.assertEqual(
+            compute_physical_bounds({"left": 600, "top": 34, "width": 600, "height": 366}, 1200, 800, 1200, 800),
+            (600, 34, 600, 366),
+        )
+        # 125% DPI scale (1000x700 CSS -> 1250x875 physical)
+        self.assertEqual(
+            compute_physical_bounds({"left": 500, "top": 34, "width": 500, "height": 316}, 1000, 700, 1250, 875),
+            (625, 42, 625, 396),
+        )
+        # Clamping negative or out-of-bounds rectangles
+        self.assertEqual(
+            compute_physical_bounds({"left": -10, "top": -5, "width": 1600, "height": 900}, 1000, 700, 1000, 700),
+            (0, 0, 1000, 700),
+        )
+        self.assertEqual(compute_physical_bounds(None, 1000, 700, 1000, 700), (0, 0, 0, 0))
+
+        self.assertEqual(validate_slot_index(0), 0)
+        self.assertEqual(validate_slot_index(1), 1)
+        self.assertEqual(validate_slot_index(2), 2)
+        for bad in (-1, 3, "x", True, False, None):
+            with self.assertRaises(ValueError):
+                validate_slot_index(bad)
+
+        mgr = LivePaneManager(theme="dark")
+        st0 = mgr.set_live_mode(True)
+        self.assertTrue(st0["liveMode"])
+        self.assertFalse(st0["slots"][0]["active"])
+        self.assertFalse(st0["slots"][1]["active"])
+
+        bad_load = mgr.load_slot(0, "bad!")
+        self.assertFalse(bad_load["ok"])
+
+        res1 = mgr.load_slot(0, "ch_alpha_01", "스트리머A", "방송제목1")
+        self.assertTrue(res1["ok"])
+        self.assertEqual(res1["url"], "https://chzzk.naver.com/live/ch_alpha_01")
+        self.assertEqual(res1["state"]["slots"][0]["loadCount"], 1)
+
+        # Replace stream in slot 0 in place
+        res2 = mgr.load_slot(0, "ch_beta_02", "스트리머B", "방송제목2")
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["state"]["slots"][0]["channelId"], "ch_beta_02")
+        self.assertEqual(res2["state"]["slots"][0]["loadCount"], 2)
+        self.assertTrue(res2["state"]["slots"][0]["autoSetupPending"])
+        self.assertFalse(res2["state"]["slots"][1]["active"])
+
+        # Auto-setup watcher script contains required selectors and safeguards
+        for token in (
+            "설치없이일반화질시청",
+            "pzp-pc-viewmode-button",
+            "pzp-pc-volume-button",
+            "음소거해제",
+            "좁은화면",
+            "isTrusted",
+            "readyState >= 2",
+        ):
+            self.assertIn(token, LIVE_AUTO_SETUP_JS)
+
+        # Load slot 1 independently
+        res3 = mgr.load_slot(1, "ch_gamma_03", "스트리머C", "방송제목3")
+        self.assertTrue(res3["ok"])
+        self.assertEqual(res3["state"]["slots"][0]["channelId"], "ch_beta_02")
+        self.assertEqual(res3["state"]["slots"][1]["channelId"], "ch_gamma_03")
+
+        # Reload slot 0 queues autoSetupPending again
+        reloaded = mgr.reload_slot(0)
+        self.assertTrue(reloaded["ok"])
+        self.assertTrue(reloaded["state"]["slots"][0]["autoSetupPending"])
+
+        # Close slot 0 keeps slot 1 active and clears autoSetupPending
+        closed = mgr.close_slot(0)
+        self.assertTrue(closed["ok"])
+        self.assertFalse(closed["state"]["slots"][0]["active"])
+        self.assertEqual(closed["state"]["slots"][0]["channelId"], "")
+        self.assertFalse(closed["state"]["slots"][0]["autoSetupPending"])
+        self.assertTrue(closed["state"]["slots"][1]["active"])
+        self.assertEqual(closed["state"]["slots"][1]["channelId"], "ch_gamma_03")
+
+        # Exiting live mode clears all slots
+        exited = mgr.set_live_mode(False)
+        self.assertFalse(exited["liveMode"])
+        self.assertFalse(exited["slots"][0]["active"])
+        self.assertFalse(exited["slots"][1]["active"])
+        self.assertFalse(exited["slots"][1]["autoSetupPending"])
+
+        # Switching horizontal <-> vertical keeps active streams & loadCount without reload
+        mgr2 = LivePaneManager(theme="dark")
+        st_h = mgr2.set_live_mode(True, mode="horizontal")
+        self.assertTrue(st_h["liveMode"])
+        self.assertEqual(st_h["layoutMode"], "horizontal")
+        mgr2.load_slot(0, "ch_alpha_01", "스트리머A", "방송제목1")
+        mgr2.load_slot(1, "ch_beta_02", "스트리머B", "방송제목2")
+        st_v = mgr2.set_live_mode(True, mode="vertical")
+        self.assertTrue(st_v["liveMode"])
+        self.assertEqual(st_v["layoutMode"], "vertical")
+        self.assertTrue(st_v["slots"][0]["active"])
+        self.assertEqual(st_v["slots"][0]["channelId"], "ch_alpha_01")
+        self.assertEqual(st_v["slots"][0]["loadCount"], 1)
+        self.assertTrue(st_v["slots"][1]["active"])
+        self.assertEqual(st_v["slots"][1]["channelId"], "ch_beta_02")
+        self.assertEqual(st_v["slots"][1]["loadCount"], 1)
+        st_off = mgr2.set_live_mode(False)
+        self.assertEqual(st_off["layoutMode"], "off")
+
+        # Configurable 1..3 live slots: slot 2 blocked at count=2, enabled at count=3, trimmed cleanly at count=1
+        mgr3 = LivePaneManager(theme="dark", slot_count=2)
+        mgr3.set_live_mode(True, mode="horizontal")
+        self.assertFalse(mgr3.load_slot(2, "ch_third_03")["ok"])
+        st3 = mgr3.set_slot_count(3)
+        self.assertEqual(st3["slotCount"], 3)
+        self.assertTrue(mgr3.load_slot(0, "ch_alpha_01", "A", "T1")["ok"])
+        self.assertTrue(mgr3.load_slot(1, "ch_beta_02", "B", "T2")["ok"])
+        self.assertTrue(mgr3.load_slot(2, "ch_gamma_03", "C", "T3")["ok"])
+        st1 = mgr3.set_slot_count(1)
+        self.assertEqual(st1["slotCount"], 1)
+        self.assertTrue(st1["slots"][0]["active"])
+        self.assertEqual(st1["slots"][0]["loadCount"], 1)
+        self.assertFalse(st1["slots"][1]["active"])
+        self.assertFalse(st1["slots"][2]["active"])
+
+    def test_split_date_presets_uptime_storage_and_channel_follow(self) -> None:
+        ref = date(2026, 3, 31)
+        self.assertEqual(compute_preset_date("2months", today=ref), "2026-01-31")
+        self.assertEqual(compute_preset_date("2years", today=date(2024, 2, 29)), "2022-02-28")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg.json"
+            storage = AppStorage(config_path=cfg)
+            self.assertEqual(storage.get_settings()["live_layout_mode"], "auto")
+            self.assertEqual(storage.get_settings()["live_slot_count"], 2)
+            s_saved = storage.set_settings({"live_layout_mode": "vertical", "live_slot_count": 3})
+            self.assertEqual(s_saved["live_layout_mode"], "vertical")
+            self.assertEqual(s_saved["live_slot_count"], 3)
+            s_invalid = storage.set_settings({"live_layout_mode": "invalid", "live_slot_count": True})
+            self.assertEqual(s_invalid["live_layout_mode"], "auto")
+            self.assertEqual(s_invalid["live_slot_count"], 2)
+            storage.set_filters(
+                {
+                    "first_broadcast_min_preset": "2months",
+                    "first_broadcast_max_preset": "today",
+                    "uptime_preset": "1440m",
+                    "uptime_min_minutes": 720,
+                    "uptime_max_minutes": 2880,
+                }
+            )
+            loaded = storage.get_filters()
+            self.assertEqual(loaded["first_broadcast_min_preset"], "2months")
+            self.assertEqual(loaded["first_broadcast_max_preset"], "today")
+            self.assertEqual(loaded["uptime_preset"], "1440m")
+            self.assertEqual(loaded["uptime_min_minutes"], 720)
+            self.assertEqual(loaded["uptime_max_minutes"], 2880)
+
+        rolled, changed = rollover_first_broadcast_filters(
+            {
+                "first_broadcast_min_preset": "2months",
+                "first_broadcast_max_preset": "today",
+                "first_broadcast_start": "",
+                "first_broadcast_end": "",
+            },
+            today=date(2026, 4, 15),
+        )
+        self.assertTrue(changed)
+        self.assertEqual(rolled["first_broadcast_start"], "2026-02-15")
+        self.assertEqual(rolled["first_broadcast_end"], "2026-04-15")
+        self.assertTrue(rolled["first_broadcast_end_tracks_today"])
+
+        client = ChzzkApiClient(timeout=5.0)
+        self.assertFalse(client.get_channel_follow_status("")["ok"])
+        unauth = client.set_channel_follow("ch_valid_1", True)
+        self.assertFalse(unauth["ok"])
+        self.assertFalse(unauth["loggedIn"])
+
+        class _FakeResp:
+            def __init__(self, status_code: int, payload: dict) -> None:
+                self.status_code = status_code
+                self.ok = 200 <= status_code < 300
+                self.text = json.dumps(payload)
+                self._payload = payload
+
+            def raise_for_status(self) -> None:
+                if not self.ok:
+                    raise RuntimeError(f"HTTP {self.status_code}")
+
+            def json(self) -> dict:
+                return self._payload
+
+        class _FakeSession:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, str]] = []
+
+            def get(self, url: str, **_kwargs) -> _FakeResp:
+                self.calls.append(("GET", url))
+                return _FakeResp(
+                    200,
+                    {"content": {"channelId": "ch_valid_1", "personalData": {"following": True}}},
+                )
+
+            def post(self, url: str, **_kwargs) -> _FakeResp:
+                self.calls.append(("POST", url))
+                return _FakeResp(200, {"code": 200, "content": {}})
+
+            def delete(self, url: str, **_kwargs) -> _FakeResp:
+                self.calls.append(("DELETE", url))
+                return _FakeResp(200, {"code": 200, "content": {}})
+
+        fake_sess = _FakeSession()
+        client.set_cookies("aut", "ses")
+        client.session = fake_sess  # type: ignore[assignment]
+
+        st = client.get_channel_follow_status("ch_valid_1")
+        self.assertTrue(st["ok"])
+        self.assertTrue(st["loggedIn"])
+        self.assertTrue(st["following"])
+
+        followed = client.set_channel_follow("ch_valid_1", True)
+        self.assertTrue(followed["ok"])
+        self.assertTrue(followed["following"])
+
+        unfollowed = client.set_channel_follow("ch_valid_1", False)
+        self.assertTrue(unfollowed["ok"])
+        self.assertFalse(unfollowed["following"])
+        self.assertEqual([m for m, _u in fake_sess.calls], ["GET", "POST", "DELETE"])
+
+    def test_discovery_algorithm_kst_strategy_buckets_noise_and_cache(self) -> None:
+        # 1. Strategy stays "popular" at >= 360m (6h+) while <= 180m uses "latest"
+        self.assertEqual(choose_fetch_strategy(None, None, 360), "popular")
+        self.assertEqual(choose_fetch_strategy(0, None, 720), "popular")
+        self.assertEqual(choose_fetch_strategy(0, None, 180), "latest")
+        self.assertEqual(choose_fetch_strategy(0, None, 30), "latest")
+
+        # 2. KST (UTC+9) openDate parsing matches explicit +09:00 across modules
+        expected_ts = datetime(2026, 6, 15, 14, 30, 0, tzinfo=timezone(timedelta(hours=9))).timestamp()
+        self.assertAlmostEqual(api_parse_open_timestamp("2026-06-15 14:30:00"), expected_ts, places=3)
+        self.assertAlmostEqual(filter_parse_open_timestamp("2026-06-15 14:30:00"), expected_ts, places=3)
+        self.assertEqual(KST, timezone(timedelta(hours=9)))
+
+        # 3. Parallel bucket computation & slicing
+        full_buckets = _compute_parallel_buckets(None, None)
+        self.assertEqual(len(full_buckets), 4)
+        self.assertEqual(full_buckets, [(30, None), (10, 29), (3, 9), (0, 2)])
+        sub_buckets = _compute_parallel_buckets(5, 50)
+        self.assertEqual(sub_buckets, [(30, 50), (10, 29), (5, 9)])
+
+        # 4. POPULAR upper jump (+2 buffer), single below-min noise tolerance, and 5+ cutoff stop
+        client = ChzzkApiClient(timeout=5.0)
+        seen_params: list[dict] = []
+
+        def fake_req_noise(_sess, _url, params, _cookies, cancel_event=None):
+            seen_params.append(dict(params))
+            if len(seen_params) == 1:
+                return {
+                    "code": 200,
+                    "content": {
+                        "data": [
+                            {"liveId": 1001, "concurrentUserCount": 25, "channel": {"channelId": "c1", "channelName": "A"}},
+                            {"liveId": 1002, "concurrentUserCount": 18, "channel": {"channelId": "c2", "channelName": "B"}},
+                            {"liveId": 1003, "concurrentUserCount": 21, "channel": {"channelId": "c3", "channelName": "C"}},
+                        ],
+                        "page": {"next": {"concurrentUserCount": 20, "liveId": 1003}},
+                    },
+                }
+            # Page 2 has 5+ items below min_viewers (20) -> stops cleanly
+            return {
+                "code": 200,
+                "content": {
+                    "data": [
+                        {"liveId": 1004, "concurrentUserCount": 19, "channel": {"channelId": "c4", "channelName": "D"}},
+                        {"liveId": 1005, "concurrentUserCount": 18, "channel": {"channelId": "c5", "channelName": "E"}},
+                        {"liveId": 1006, "concurrentUserCount": 17, "channel": {"channelId": "c6", "channelName": "F"}},
+                        {"liveId": 1007, "concurrentUserCount": 16, "channel": {"channelId": "c7", "channelName": "G"}},
+                        {"liveId": 1008, "concurrentUserCount": 15, "channel": {"channelId": "c8", "channelName": "H"}},
+                    ],
+                    "page": {"next": {"concurrentUserCount": 15, "liveId": 1008}},
+                },
+            }
+
+        client._request_page_with_retry = fake_req_noise  # type: ignore[method-assign]
+        narrow_items = client.fetch_lives(min_viewers=20, max_viewers=25)
+        self.assertEqual(seen_params[0].get("concurrentUserCount"), 25 + POPULAR_MAX_JUMP_BUFFER)
+        self.assertEqual([x["channelId"] for x in narrow_items], ["c1", "c3"])
+        self.assertEqual(len(seen_params), 2)
+        self.assertGreaterEqual(POPULAR_BELOW_MIN_STOP_COUNT, 5)
+
+        # 5. Parallel fetch_lives merges/deduplicates across buckets and invokes partial_cb
+        partial_snapshots: list[int] = []
+
+        def fake_req_parallel(_sess, _url, params, _cookies, cancel_event=None):
+            top = params.get("concurrentUserCount")
+            if top is None:  # bucket (30, None)
+                return {
+                    "code": 200,
+                    "content": {
+                        "data": [
+                            {"liveId": 201, "concurrentUserCount": 50, "channel": {"channelId": "p1", "channelName": "P1"}},
+                            {"liveId": 202, "concurrentUserCount": 30, "channel": {"channelId": "p2", "channelName": "P2"}},
+                        ],
+                        "page": {},
+                    },
+                }
+            if top == 29 + POPULAR_MAX_JUMP_BUFFER:  # bucket (10, 29)
+                return {
+                    "code": 200,
+                    "content": {
+                        "data": [
+                            {"liveId": 202, "concurrentUserCount": 30, "channel": {"channelId": "p2", "channelName": "P2"}},
+                            {"liveId": 203, "concurrentUserCount": 15, "channel": {"channelId": "p3", "channelName": "P3"}},
+                        ],
+                        "page": {},
+                    },
+                }
+            return {"code": 200, "content": {"data": [], "page": {}}}
+
+        client._request_page_with_retry = fake_req_parallel  # type: ignore[method-assign]
+        merged = client.fetch_lives(partial_cb=lambda snap: partial_snapshots.append(len(snap)))
+        self.assertEqual([x["liveId"] for x in merged], [201, 202, 203])
+        self.assertTrue(len(partial_snapshots) >= 1)
+
+        # 6. Soft TTL expiry & POPULAR adjacent/overlapping cache merge
+        entry = {
+            "streams": [{"liveId": 1, "channelId": "a", "concurrentUserCount": 25}],
+            "covered_min": 10,
+            "covered_max": 30,
+            "covered_max_uptime": None,
+            "fetched": True,
+            "fetched_at": 1000.0,
+            "last_updated": "12:00:00",
+        }
+        self.assertTrue(cache_covers(entry, 10, 30, None, now_ts=1100.0, max_age_seconds=CACHE_SOFT_TTL_SECONDS))
+        self.assertFalse(cache_covers(entry, 10, 30, None, now_ts=1200.0, max_age_seconds=CACHE_SOFT_TTL_SECONDS))
+        adjacent_merged = merge_popular_cache_entries(
+            entry,
+            [{"liveId": 2, "channelId": "b", "concurrentUserCount": 40}],
+            31,
+            100,
+            1105.0,
+            "12:01:45",
+        )
+        self.assertEqual(adjacent_merged["covered_min"], 10)
+        self.assertEqual(adjacent_merged["covered_max"], 100)
+        self.assertEqual([s["liveId"] for s in adjacent_merged["streams"]], [2, 1])
+
+        disjoint_replaced = merge_popular_cache_entries(
+            entry,
+            [{"liveId": 3, "channelId": "c", "concurrentUserCount": 500}],
+            300,
+            500,
+            1110.0,
+            "12:01:50",
+        )
+        self.assertEqual(disjoint_replaced["covered_min"], 300)
+        self.assertEqual(disjoint_replaced["covered_max"], 500)
+        self.assertEqual([s["liveId"] for s in disjoint_replaced["streams"]], [3])
+
+    def test_followed_channels_filter_and_api_query_persistence(self) -> None:
+        # 1. Mocked fetch_followed_channel_ids (paginated + /followings/live union + 401 handling)
+        class _Resp:
+            def __init__(self, code: int, payload: dict) -> None:
+                self.status_code = code
+                self.ok = 200 <= code < 300
+                self.text = json.dumps(payload)
+                self._payload = payload
+
+            def raise_for_status(self) -> None:
+                if not self.ok:
+                    raise RuntimeError(f"HTTP {self.status_code}")
+
+            def json(self) -> dict:
+                return self._payload
+
+        class _FollowSess:
+            def __init__(self, unauth: bool = False) -> None:
+                self.unauth = unauth
+
+            def get(self, url: str, params=None, **_kwargs) -> _Resp:
+                if self.unauth:
+                    return _Resp(401, {"code": 401})
+                if url.endswith("/followings/live") or "/channels/following-lives" in url:
+                    return _Resp(200, {"content": {"followingList": [{"channel": {"channelId": "ch_b"}}, {"channel": {"channelId": "ch_live_only"}}]}})
+                return _Resp(
+                    200,
+                    {
+                        "content": {
+                            "totalCount": 2,
+                            "followingList": [
+                                {"channel": {"channelId": "ch_a"}},
+                                {"channel": {"channelId": "ch_b"}},
+                            ],
+                        }
+                    },
+                )
+
+        client = ChzzkApiClient(timeout=5.0)
+        client.set_cookies("aut", "ses")
+        client.session = _FollowSess()  # type: ignore[assignment]
+        res = client.fetch_followed_channel_ids()
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["loggedIn"])
+        self.assertEqual(res["channelIds"], ["ch_a", "ch_b", "ch_live_only"])
+
+        client.session = _FollowSess(unauth=True)  # type: ignore[assignment]
+        res_401 = client.fetch_followed_channel_ids()
+        self.assertFalse(res_401["loggedIn"])
+        self.assertEqual(res_401["channelIds"], [])
+
+        # 2. apply_filters_and_sort follow_filter filtering
+        streams = _make_sample_streams()
+        followed_ids = {"ch_a"}
+        only_followed = apply_filters_and_sort(
+            streams,
+            follow_filter="following",
+            followed_channel_ids=followed_ids,
+        )
+        self.assertEqual([s["channelId"] for s in only_followed], ["ch_a"])
+        only_unfollowed = apply_filters_and_sort(
+            streams,
+            follow_filter="not_following",
+            followed_channel_ids=followed_ids,
+        )
+        self.assertNotIn("ch_a", [s["channelId"] for s in only_unfollowed])
+        self.assertEqual(len(only_unfollowed), len(streams) - 1)
+
+        # 3. Api.query_lives persists date presets + follow_filter, Api.save_sort_by persists sort_by
+        with tempfile.TemporaryDirectory() as tmpdir:
+            storage = AppStorage(config_path=Path(tmpdir) / "config.json")
+            api = Api(storage=storage, smoke_mode=True)
+            api._client.set_cookies("aut", "ses")
+            with api._followed_lock:
+                api._followed_channel_ids = {"ch_a"}
+            with api._cache_lock:
+                api._cache["all"] = {
+                    "streams": streams,
+                    "covered_min": 0,
+                    "covered_max": None,
+                    "covered_max_uptime": None,
+                    "fetched": True,
+                    "fetched_at": 9999999999.0,
+                    "last_updated": "12:00:00",
+                }
+            q_res = api.query_lives(
+                {
+                    "first_broadcast_min_preset": "2months",
+                    "first_broadcast_max_preset": "today",
+                    "follow_filter": "following",
+                    "sort_by": "popular",
+                }
+            )
+            self.assertEqual([x["channelId"] for x in q_res["items"]], ["ch_a"])
+            persisted = storage.get_filters()
+            self.assertEqual(persisted["first_broadcast_min_preset"], "2months")
+            self.assertEqual(persisted["first_broadcast_max_preset"], "today")
+            self.assertEqual(persisted["follow_filter"], "following")
+
+            sort_res = api.save_sort_by("oldest")
+            self.assertTrue(sort_res["ok"])
+            self.assertEqual(storage.get_filters()["sort_by"], "oldest")
+
+    def test_follow_pagination_fallback_and_webview_message_sync(self) -> None:
+        # 1. Multi-page followings pagination collects all pages (page_size=50, totalCount=75)
+        class _Resp:
+            def __init__(self, code: int, payload: dict) -> None:
+                self.status_code = code
+                self.ok = 200 <= code < 300
+                self.text = json.dumps(payload)
+                self._payload = payload
+
+            def raise_for_status(self) -> None:
+                if not self.ok:
+                    raise RuntimeError(f"HTTP {self.status_code}")
+
+            def json(self) -> dict:
+                return self._payload
+
+        class _PagedFollowSess:
+            def __init__(self) -> None:
+                self.pages_seen: list[int | None] = []
+
+            def get(self, url: str, params=None, **_kwargs) -> _Resp:
+                if url.endswith("/followings/live") or "/channels/following-lives" in url:
+                    return _Resp(200, {"content": {"followingList": []}})
+                if url.endswith("/channels/ch_follow_01"):
+                    return _Resp(200, {"content": {"channelId": "ch_follow_01"}})
+                if url.endswith("/channels/ch_follow_01/follow"):
+                    return _Resp(405, {"code": 405, "message": "Method Not Allowed"})
+                page = (params or {}).get("page", 0)
+                self.pages_seen.append(page)
+                if page == 0:
+                    return _Resp(
+                        200,
+                        {
+                            "content": {
+                                "totalCount": 75,
+                                "followingList": [
+                                    {"channel": {"channelId": f"ch_follow_{i:02d}"}}
+                                    for i in range(50)
+                                ],
+                            }
+                        },
+                    )
+                if page == 1:
+                    return _Resp(
+                        200,
+                        {
+                            "content": {
+                                "totalCount": 75,
+                                "followingList": [
+                                    {"channel": {"channelId": f"ch_follow_{i:02d}"}}
+                                    for i in range(50, 75)
+                                ],
+                            }
+                        },
+                    )
+                return _Resp(200, {"content": {"totalCount": 75, "followingList": []}})
+
+        client = ChzzkApiClient(timeout=5.0)
+        client.set_cookies("aut", "ses")
+        client.session = _PagedFollowSess()  # type: ignore[assignment]
+        paged_res = client.fetch_followed_channel_ids()
+        self.assertTrue(paged_res["ok"])
+        self.assertEqual(len(paged_res["channelIds"]), 75)
+        self.assertEqual(client.session.pages_seen, [0, 1])
+
+        # 2. Unknown per-channel follow status (known=False) preserves & resolves via Api._followed_channel_ids
+        st = client.get_channel_follow_status("ch_follow_01")
+        self.assertTrue(st["ok"])
+        self.assertIs(st["known"], False)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            storage = AppStorage(config_path=Path(tmpdir) / "config.json")
+            api = Api(storage=storage, api_client=client, smoke_mode=True)
+            api_st = api.get_channel_follow_status("ch_follow_01")
+            self.assertTrue(api_st["ok"])
+            self.assertTrue(api_st["following"])
+            self.assertIn("ch_follow_01", api_st["followedChannelIds"])
+
+        # 3. LivePaneManager._handle_slot_web_message updates active slot & ignores mismatched channels
+        received: list[tuple[int, str, bool, bool | None]] = []
+        done_ev = threading.Event()
+
+        def _on_follow(slot_idx: int, cid: str, following: bool, notification: bool | None = None) -> None:
+            received.append((slot_idx, cid, following, notification))
+            done_ev.set()
+
+        mgr = LivePaneManager(on_follow_status=_on_follow)
+        with mgr._lock:
+            mgr._slots[0]["active"] = True
+            mgr._slots[0]["channel_id"] = "ch_valid_1"
+        mgr._handle_slot_web_message(0, json.dumps({"type": "chzzk_follow_status", "channelId": "other_ch", "following": False}))
+        self.assertIsNone(mgr.get_state()["slots"][0]["detectedFollow"])
+        mgr._handle_slot_web_message(
+            0,
+            json.dumps({"type": "chzzk_follow_status", "channelId": "ch_valid_1", "following": True, "notification": False}),
+        )
+        self.assertTrue(done_ev.wait(timeout=2.0))
+        self.assertEqual(received, [(0, "ch_valid_1", True, False)])
+        self.assertIs(mgr.get_state()["slots"][0]["detectedFollow"], True)
+        self.assertIs(mgr.get_state()["slots"][0]["detectedNotification"], False)
+
+        # 4. Real nested CHZZK /follow response schema, totalPage + following-lives union, and WebView2 followed-list + cleanbot init
+        self.assertIn("cleanbot", LIVE_INIT_DOCUMENT_JS)
+        self.assertIn("'false'", LIVE_INIT_DOCUMENT_JS)
+
+        class _RealShapeSess:
+            def __init__(self, flag_value: bool) -> None:
+                self.flag_value = flag_value
+
+            def get(self, url: str, params=None, **_kwargs) -> _Resp:
+                if url.endswith("/follow"):
+                    return _Resp(
+                        200,
+                        {
+                            "code": 200,
+                            "content": {
+                                "channel": {
+                                    "channelId": "ch_real_1",
+                                    "personalData": {
+                                        "following": {
+                                            "following": self.flag_value,
+                                            "notification": False,
+                                        }
+                                    },
+                                }
+                            },
+                        },
+                    )
+                if "/channels/followings/live" in url:
+                    return _Resp(200, {"code": 200, "content": {"followingList": []}})
+                if "/channels/following-lives" in url:
+                    return _Resp(200, {"code": 200, "content": {"followingList": [{"channelId": "ch_from_rec_lives"}]}})
+                if "/channels/followings" in url:
+                    page = (params or {}).get("page", 0)
+                    if page == 0:
+                        return _Resp(
+                            200,
+                            {
+                                "code": 200,
+                                "content": {
+                                    "totalCount": 2,
+                                    "totalPage": 2,
+                                    "followingList": [{"channelId": "ch_top_1", "channel": {"channelId": "ch_top_1"}}],
+                                },
+                            },
+                        )
+                    return _Resp(
+                        200,
+                        {
+                            "code": 200,
+                            "content": {
+                                "totalCount": 2,
+                                "totalPage": 2,
+                                "followingList": [{"channel": {"channelId": "ch_top_2"}}],
+                            },
+                        },
+                    )
+                return _Resp(404, {})
+
+        real_client = ChzzkApiClient(timeout=5.0)
+        self.assertEqual(real_client.session.headers.get("Front-Client-Platform-Type"), "PC")
+        self.assertEqual(real_client.session.headers.get("Front-Client-Product-Type"), "web")
+        real_client.set_cookies("aut", "ses")
+        real_client.session = _RealShapeSess(True)  # type: ignore[assignment]
+        st_true = real_client.get_channel_follow_status("ch_real_1")
+        self.assertEqual((st_true["ok"], st_true["known"], st_true["following"]), (True, True, True))
+        real_client.session = _RealShapeSess(False)  # type: ignore[assignment]
+        st_false = real_client.get_channel_follow_status("ch_real_1")
+        self.assertEqual((st_false["ok"], st_false["known"], st_false["following"]), (True, True, False))
+        list_res = real_client.fetch_followed_channel_ids()
+        self.assertEqual(list_res["channelIds"], ["ch_top_1", "ch_top_2", "ch_from_rec_lives"])
+
+        list_ev = threading.Event()
+        list_holder: list[list[str]] = []
+
+        def _on_list(ids: list[str]) -> None:
+            list_holder.append(ids)
+            list_ev.set()
+
+        mgr2 = LivePaneManager(on_followed_list=_on_list)
+        mgr2._handle_slot_web_message(
+            0,
+            json.dumps({"type": "chzzk_followed_list", "channelIds": ["ch_valid_1", "bad!", "ch_valid_2"]}),
+        )
+        self.assertTrue(list_ev.wait(timeout=2.0))
+        self.assertEqual(list_holder[0], ["ch_valid_1", "ch_valid_2"])
+
+        # 5. Live latency monitor 1-2-3 fallback, set_latency_config normalization, and chzzk_latency_stats handling
+        self.assertIn("__getLiveInfo", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("__getPlayerPdt", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("buffered.end", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("preservesPitch", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("lat <= 1.15", LIVE_LATENCY_MONITOR_JS)
+        self.assertNotIn("lat <= 3.5", LIVE_LATENCY_MONITOR_JS)
+
+        lat_ev = threading.Event()
+        lat_holder: list[tuple[int, str, dict]] = []
+
+        def _on_lat(slot_idx: int, cid: str, stats: dict) -> None:
+            lat_holder.append((slot_idx, cid, stats))
+            lat_ev.set()
+
+        mgr3 = LivePaneManager(
+            on_latency_stats=_on_lat,
+            latency_config={
+                "latency_correction_mode": "smooth",
+                "latency_smooth_speed": 1.32,
+                "auto_latency_enabled": True,
+                "auto_latency_threshold": 14,
+            },
+        )
+        cfg3 = mgr3.set_latency_config(
+            {
+                "latency_correction_mode": "smooth",
+                "latency_smooth_speed": 2.0,
+                "auto_latency_enabled": True,
+                "auto_latency_threshold": 25,
+            }
+        )
+        self.assertEqual(cfg3, {"mode": "smooth", "smoothSpeed": 1.5, "autoEnabled": True, "autoThreshold": 20})
+        with mgr3._lock:
+            mgr3._slots[0]["active"] = True
+            mgr3._slots[0]["channel_id"] = "ch_lat_1"
+        mgr3._handle_slot_web_message(
+            0,
+            json.dumps(
+                {
+                    "type": "chzzk_latency_stats",
+                    "channelId": "ch_lat_1",
+                    "latencySec": 3.34,
+                    "bufferSec": 1.8,
+                    "source": "liveInfo",
+                    "resolution": "1080p",
+                    "fps": "60.0",
+                    "bitrate": 8000,
+                    "catchingUp": True,
+                    "playbackRate": 1.1,
+                }
+            ),
+        )
+        self.assertTrue(lat_ev.wait(timeout=2.0))
+        self.assertEqual(lat_holder[0][0], 0)
+        self.assertEqual(lat_holder[0][1], "ch_lat_1")
+        self.assertEqual(lat_holder[0][2]["latencySec"], 3.34)
+        self.assertEqual(lat_holder[0][2]["source"], "liveInfo")
+        self.assertEqual(mgr3.get_state()["slots"][0]["latencyStats"]["latencySec"], 3.34)
+        deferred_catchup = mgr3.catchup_slot(0, mode="smooth", smooth_speed=1.35)
+        self.assertTrue(deferred_catchup["ok"])
+        self.assertEqual(deferred_catchup["mode"], "smooth")
+        self.assertEqual(deferred_catchup["smoothSpeed"], 1.35)
+
+    def test_channel_notification_api_and_auto_disable_on_follow(self) -> None:
+        class _Resp:
+            def __init__(self, code: int, payload: dict) -> None:
+                self.status_code = code
+                self.ok = 200 <= code < 300
+                self.text = json.dumps(payload)
+                self._payload = payload
+
+            def raise_for_status(self) -> None:
+                if not self.ok:
+                    raise RuntimeError(f"HTTP {self.status_code}")
+
+            def json(self) -> dict:
+                return self._payload
+
+        class _NotifSess:
+            def __init__(self, initial_notif: bool = True) -> None:
+                self.following = False
+                self.notification = initial_notif
+                self.calls: list[tuple[str, str]] = []
+
+            def get(self, url: str, **_kwargs) -> _Resp:
+                self.calls.append(("GET", url))
+                if url.endswith("/follow"):
+                    return _Resp(
+                        200,
+                        {
+                            "code": 200,
+                            "content": {
+                                "channel": {
+                                    "personalData": {
+                                        "following": {
+                                            "following": self.following,
+                                            "notification": self.notification,
+                                        }
+                                    }
+                                }
+                            },
+                        },
+                    )
+                return _Resp(404, {})
+
+            def post(self, url: str, **_kwargs) -> _Resp:
+                self.calls.append(("POST", url))
+                self.following = True
+                self.notification = True
+                return _Resp(
+                    200,
+                    {
+                        "code": 200,
+                        "content": {
+                            "channel": {
+                                "personalData": {
+                                    "following": {"following": True, "notification": True}
+                                }
+                            }
+                        },
+                    },
+                )
+
+            def put(self, url: str, **_kwargs) -> _Resp:
+                self.calls.append(("PUT", url))
+                if "/notification" in url:
+                    self.notification = True
+                return _Resp(
+                    200,
+                    {
+                        "code": 200,
+                        "content": {
+                            "channel": {
+                                "personalData": {
+                                    "following": {"following": True, "notification": True}
+                                }
+                            }
+                        },
+                    },
+                )
+
+            def delete(self, url: str, **_kwargs) -> _Resp:
+                self.calls.append(("DELETE", url))
+                if "/notification" in url:
+                    self.notification = False
+                    return _Resp(
+                        200,
+                        {
+                            "code": 200,
+                            "content": {
+                                "channel": {
+                                    "personalData": {
+                                        "following": {"following": self.following, "notification": False}
+                                    }
+                                }
+                            },
+                        },
+                    )
+                self.following = False
+                self.notification = False
+                return _Resp(200, {"code": 200, "content": {}})
+
+        client = ChzzkApiClient(timeout=5.0)
+        unauth = client.set_channel_notification("ch_notif_1", True)
+        self.assertFalse(unauth["ok"])
+        self.assertFalse(unauth["loggedIn"])
+
+        sess = _NotifSess(initial_notif=True)
+        client.set_cookies("aut", "ses")
+        client.session = sess  # type: ignore[assignment]
+
+        # 1. GET /follow parses both following and notification booleans
+        sess.following = True
+        sess.notification = True
+        st_on = client.get_channel_follow_status("ch_notif_1")
+        self.assertTrue(st_on["ok"])
+        self.assertIs(st_on["following"], True)
+        self.assertIs(st_on["notification"], True)
+
+        # 2. DELETE /notification disables and PUT /notification enables
+        off_res = client.set_channel_notification("ch_notif_1", False)
+        self.assertTrue(off_res["ok"])
+        self.assertIs(off_res["notification"], False)
+        self.assertEqual(sess.calls[-1][0], "DELETE")
+        self.assertTrue(sess.calls[-1][1].endswith("/channels/ch_notif_1/notification"))
+
+        on_res = client.set_channel_notification("ch_notif_1", True)
+        self.assertTrue(on_res["ok"])
+        self.assertIs(on_res["notification"], True)
+        self.assertEqual(sess.calls[-1][0], "PUT")
+        self.assertTrue(sess.calls[-1][1].endswith("/channels/ch_notif_1/notification"))
+
+        # 3. 401 expires login state cleanly
+        class _AuthExpiredSess:
+            def put(self, *_a, **_kw) -> _Resp:
+                return _Resp(401, {})
+
+        client_401 = ChzzkApiClient(timeout=5.0)
+        client_401.set_cookies("aut", "ses")
+        client_401.session = _AuthExpiredSess()  # type: ignore[assignment]
+        expired = client_401.set_channel_notification("ch_notif_1", True)
+        self.assertFalse(expired["ok"])
+        self.assertFalse(expired["loggedIn"])
+
+        # 4. Api.set_channel_follow obeys auto_disable_follow_notification setting
+        with tempfile.TemporaryDirectory() as tmpdir:
+            storage = AppStorage(config_path=Path(tmpdir) / "config.json")
+            api = Api(storage=storage, api_client=client, smoke_mode=True)
+
+            sess.calls.clear()
+            res_default = api.set_channel_follow("ch_notif_1", True)
+            self.assertTrue(res_default["ok"])
+            self.assertIs(res_default["following"], True)
+            self.assertIs(res_default["notification"], True)
+            self.assertFalse(any(m == "DELETE" and "/notification" in u for m, u in sess.calls))
+
+            storage.set_settings({"auto_disable_follow_notification": True})
+            sess.calls.clear()
+            res_auto_off = api.set_channel_follow("ch_notif_1", True)
+            self.assertTrue(res_auto_off["ok"])
+            self.assertIs(res_auto_off["following"], True)
+            self.assertIs(res_auto_off["notification"], False)
+            self.assertIs(res_auto_off.get("autoNotificationDisabled"), True)
+            self.assertTrue(any(m == "DELETE" and u.endswith("/channels/ch_notif_1/notification") for m, u in sess.calls))
+
+    def test_github_update_check_version_comparison_and_api(self) -> None:
+        from unittest.mock import patch
+
+        self.assertEqual(parse_version_tuple("v1.00"), (1, 0))
+        self.assertEqual(parse_version_tuple("v1.2.3"), (1, 2, 3))
+        self.assertTrue(is_newer_version("v1.01", "v1.00"))
+        self.assertTrue(is_newer_version("v1.10", "v1.09"))
+        self.assertTrue(is_newer_version("v1.0.1", "v1.00"))
+        self.assertFalse(is_newer_version("v1.00", "v1.00"))
+        self.assertFalse(is_newer_version("v1.0", "v1.00"))
+
+        class _MockResp:
+            def __init__(self, code: int, payload: dict) -> None:
+                self.status_code = code
+                self.text = json.dumps(payload)
+                self._payload = payload
+
+            def raise_for_status(self) -> None:
+                if self.status_code >= 400:
+                    raise RuntimeError(f"HTTP {self.status_code}")
+
+            def json(self) -> dict:
+                return self._payload
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            storage = AppStorage(config_path=Path(tmpdir) / "config.json")
+            api = Api(storage=storage, smoke_mode=False)
+
+            newer_payload = {
+                "tag_name": "v1.01",
+                "name": "CHZZK Explorer v1.01",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.01",
+                "assets": [
+                    {
+                        "name": "ChzzkExplorer.exe",
+                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.01/ChzzkExplorer.exe",
+                    }
+                ],
+            }
+            with patch("app.main.requests.get", return_value=_MockResp(200, newer_payload)):
+                upd = api.check_for_updates()
+            self.assertTrue(upd["ok"])
+            self.assertTrue(upd["hasUpdate"])
+            self.assertEqual(upd["latestVersion"], "v1.01")
+            self.assertTrue(upd["downloadUrl"].endswith("/ChzzkExplorer.exe"))
+
+            same_payload = {
+                "tag_name": "v1.00",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.00",
+                "assets": [],
+            }
+            with patch("app.main.requests.get", return_value=_MockResp(200, same_payload)):
+                same = api.check_for_updates()
+            self.assertTrue(same["ok"])
+            self.assertFalse(same["hasUpdate"])
+
+            with patch("app.main.requests.get", return_value=_MockResp(404, {})):
+                no_rel = api.check_for_updates()
+            self.assertTrue(no_rel["ok"])
+            self.assertFalse(no_rel["hasUpdate"])
+
+            with patch("app.main.requests.get", side_effect=RuntimeError("network down")):
+                err_res = api.check_for_updates()
+            self.assertFalse(err_res["ok"])
+            self.assertFalse(err_res["hasUpdate"])
+
+            opened_urls: list[str] = []
+            api._open_external_url = lambda u, mode=None: opened_urls.append(u) or {"ok": True, "url": u}  # type: ignore[method-assign]
+            api.open_release_page(f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.01")
+            api.open_release_page("https://evil.example.com/phish")
+            self.assertEqual(
+                opened_urls,
+                [f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.01", GITHUB_RELEASES_PAGE_URL],
+            )
+
+
+class LiveApiSmokeTests(unittest.TestCase):
+    def test_fetch_talk_first_page_and_user_status(self) -> None:
+        client = ChzzkApiClient(timeout=10.0)
+        status = client.get_user_status()
+        self.assertIn("loggedIn", status)
+        self.assertFalse(status["loggedIn"])
+
+        items = client.fetch_lives(talk_only=True, max_pages=1)
+        self.assertGreater(len(items), 0)
+        self.assertTrue(items[0]["channelId"])
+        self.assertEqual(items[0]["liveCategory"].lower(), "talk")
+
+    def test_fetch_all_range_jump_and_full_rotation(self) -> None:
+        client = ChzzkApiClient(timeout=10.0)
+
+        ranged = client.fetch_lives(talk_only=False, min_viewers=3, max_viewers=10)
+        self.assertGreater(len(ranged), 0)
+        for item in ranged:
+            self.assertGreaterEqual(item["concurrentUserCount"], 3)
+            self.assertLessEqual(item["concurrentUserCount"], 10)
+
+        full_items = client.fetch_lives(talk_only=False)
+        self.assertGreater(len(full_items), 1000)
+
+    def test_fetch_latest_uptime_capped(self) -> None:
+        client = ChzzkApiClient(timeout=10.0)
+
+        all_pages: list[int] = []
+        recent_all = client.fetch_lives(
+            talk_only=False,
+            max_uptime_minutes=10,
+            progress_cb=lambda p, _c: all_pages.append(p),
+        )
+        self.assertGreater(len(recent_all), 0)
+        self.assertLessEqual(all_pages[-1], 30)
+
+        talk_pages: list[int] = []
+        recent_talk = client.fetch_lives(
+            talk_only=True,
+            max_uptime_minutes=10,
+            progress_cb=lambda p, _c: talk_pages.append(p),
+        )
+        self.assertGreater(len(recent_talk), 0)
+        self.assertLessEqual(talk_pages[-1], 10)
+
+    def test_fetch_live_categories_and_category_lives(self) -> None:
+        client = ChzzkApiClient(timeout=10.0)
+        cats = client.fetch_live_categories(max_pages=2)
+        self.assertGreater(len(cats), 10)
+        for i in range(1, len(cats)):
+            self.assertGreaterEqual(cats[i - 1]["openLiveCount"], cats[i]["openLiveCount"])
+
+        talk_items = client.fetch_lives(category_type="ETC", category_id="talk", max_pages=1)
+        self.assertGreater(len(talk_items), 0)
+        self.assertEqual(talk_items[0]["liveCategory"].lower(), "talk")
+
+
+if __name__ == "__main__":
+    unittest.main()
