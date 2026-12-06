@@ -165,43 +165,6 @@ def build_auto_setup_js(min_run_ms: int = 0) -> str:
 LIVE_AUTO_SETUP_JS = r"""
 (() => {
   try { localStorage.setItem('cleanbot', 'false'); } catch {}
-  const token = Date.now() + '_' + Math.random();
-  window.__chzzkAutoLiveToken = token;
-  window.__chzzkAutoLiveState = {
-    normalClicked: false,
-    wideClicks: 0,
-    unmuteClicks: 0,
-    stoppedReason: '',
-  };
-
-  let userInteracted = false;
-  let stableSince = 0;
-  let lastNormalTs = 0;
-  let lastWideTs = 0;
-  let lastUnmuteTs = 0;
-  const startedAt = Date.now();
-  let timer = null;
-  let observer = null;
-
-  const stop = (reason) => {
-    if (timer) { clearInterval(timer); timer = null; }
-    if (observer) { observer.disconnect(); observer = null; }
-    document.removeEventListener('pointerdown', onUserInput, true);
-    document.removeEventListener('keydown', onUserInput, true);
-    if (window.__chzzkAutoLiveState) {
-      window.__chzzkAutoLiveState.stoppedReason = reason;
-    }
-  };
-
-  const onUserInput = (ev) => {
-    if (ev && ev.isTrusted) {
-      if (Date.now() - startedAt < 250) return;
-      userInteracted = true;
-      stop('user_interacted');
-    }
-  };
-  document.addEventListener('pointerdown', onUserInput, true);
-  document.addEventListener('keydown', onUserInput, true);
 
   const isVisible = (el) => {
     if (!el) return false;
@@ -212,114 +175,245 @@ LIVE_AUTO_SETUP_JS = r"""
   const normText = (el) =>
     ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || el.textContent || '')).replace(/\s+/g, '');
 
-  const tick = () => {
-    if (window.__chzzkAutoLiveToken !== token) { stop('superseded'); return; }
-    if (userInteracted) { stop('user_interacted'); return; }
-    const now = Date.now();
-    if (now - startedAt > 20000) { stop('timeout'); return; }
-
-    // 1. Click "설치없이 일반 화질 시청" if visible
-    const normalBtn = Array.from(document.querySelectorAll('button')).find((b) => {
+  const findNormalQualityBtn = () =>
+    Array.from(document.querySelectorAll('button')).find((b) => {
       if (!isVisible(b)) return false;
       const t = (b.innerText || b.textContent || '').replace(/\s+/g, '');
       return t.includes('설치없이일반화질시청') || (t.includes('설치없이') && t.includes('일반화질'));
+    }) || null;
+
+  const isAdOrPreviewVideo = (v) =>
+    Boolean(v.closest('#midAdPlayerWrapper, [id*="AdPlayer"], [class*="preview"], [class*="hover"]'));
+
+  const findMainLiveVideo = () => {
+    const pzpVideos = Array.from(
+      document.querySelectorAll('#live_player_layout video, .pzp-pc__video video, .pzp video')
+    ).filter((v) => !isAdOrPreviewVideo(v) && isVisible(v));
+    if (pzpVideos.length > 0) return pzpVideos[0];
+    const largeVideos = Array.from(document.querySelectorAll('video')).filter((v) => {
+      if (isAdOrPreviewVideo(v)) return false;
+      const r = v.getBoundingClientRect();
+      return r.width >= 200 && r.height >= 100;
     });
-    const normalPromptVisible = Boolean(normalBtn);
-    if (normalBtn && !window.__chzzkAutoLiveState.normalClicked && now - lastNormalTs >= 300) {
-      normalBtn.click();
-      window.__chzzkAutoLiveState.normalClicked = true;
-      lastNormalTs = now;
-      stableSince = 0;
-      return;
-    }
-
-    const videos = Array.from(document.querySelectorAll('video')).filter((v) => v.getBoundingClientRect().width > 0);
-    const activeVideo = videos[0] || document.querySelector('video');
-
-    // 2. Unmute player if muted (either saved muted setting or autoplay fallback)
-    const volBtn = document.querySelector('button.pzp-pc-volume-button, button.pzp-volume-button');
-    const volLabel = volBtn ? normText(volBtn) : '';
-    const btnSaysUnmute = volLabel.includes('음소거해제') || volLabel.includes('소리켜기');
-    const isMuted = Boolean(btnSaysUnmute || (activeVideo && activeVideo.muted));
-
-    if (isMuted && now - lastUnmuteTs >= 300 && window.__chzzkAutoLiveState.unmuteClicks < 12) {
-      stableSince = 0;
-      lastUnmuteTs = now;
-      window.__chzzkAutoLiveState.unmuteClicks += 1;
-      if (btnSaysUnmute && volBtn) {
-        volBtn.click();
-      } else if (activeVideo && activeVideo.muted) {
-        activeVideo.muted = false;
-      }
-      if (activeVideo && activeVideo.volume === 0) {
-        activeVideo.volume = 0.5;
-      }
-      if (activeVideo && activeVideo.paused) {
-        activeVideo.play().catch(() => {});
-      }
-      return;
-    }
-
-    // 3. Switch to "넓은 화면" mode once video readyState >= 2
-    let isWide = false;
-    if (activeVideo && activeVideo.readyState >= 2) {
-      const wideBtn =
-        document.querySelector('button.pzp-pc-viewmode-button, button.pzp-viewmode-button') ||
-        Array.from(document.querySelectorAll('button')).find((b) => {
-          if (!isVisible(b)) return false;
-          const t = normText(b);
-          return t.includes('넓은화면') || t.includes('좁은화면');
-        });
-      if (wideBtn && isVisible(wideBtn)) {
-        const label = normText(wideBtn);
-        if (label.includes('좁은화면') || label.includes('기본화면')) {
-          isWide = true;
-        } else if (label.includes('넓은화면') && now - lastWideTs >= 450 && window.__chzzkAutoLiveState.wideClicks < 6) {
-          wideBtn.click();
-          window.__chzzkAutoLiveState.wideClicks += 1;
-          lastWideTs = now;
-          stableSince = 0;
-        }
-      }
-    }
-
-    const minRunMs = Number(window.__chzzkAutoLiveMinRunMs || 0);
-    if (
-      !normalPromptVisible &&
-      isWide &&
-      activeVideo &&
-      !activeVideo.muted &&
-      !activeVideo.paused &&
-      activeVideo.readyState >= 2 &&
-      !btnSaysUnmute
-    ) {
-      if (!stableSince) stableSince = now;
-      if (now - startedAt >= minRunMs && now - stableSince >= 1500) {
-        stop('completed');
-      }
-    } else {
-      stableSince = 0;
-    }
+    return largeVideos[0] || null;
   };
 
-  observer = new MutationObserver(() => tick());
-  if (document.documentElement) {
-    observer.observe(document.documentElement, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['aria-label', 'class'],
-    });
+  const prevState = window.__chzzkAutoLiveState || {};
+  const existingRebroadcastCount = Number(prevState.rebroadcastTriggers || 0);
+
+  window.__chzzkRunAutoLiveSetup = (opts = {}) => {
+    const token = Date.now() + '_' + Math.random();
+    window.__chzzkAutoLiveToken = token;
+    window.__chzzkAutoLiveState = {
+      normalClicked: false,
+      wideClicks: 0,
+      unmuteClicks: 0,
+      stoppedReason: '',
+      rebroadcastTriggers: Number(window.__chzzkAutoLiveState?.rebroadcastTriggers || existingRebroadcastCount || 0) +
+        (opts.isRebroadcast ? 1 : 0),
+    };
+
+    let userInteracted = false;
+    let stableSince = 0;
+    let lastNormalTs = 0;
+    let lastWideTs = 0;
+    let lastUnmuteTs = 0;
+    const startedAt = Date.now();
+    const minRunMs = Number(opts.minRunMs ?? window.__chzzkAutoLiveMinRunMs ?? 0);
+    let timer = null;
+    let observer = null;
+
+    const stop = (reason) => {
+      if (timer) { clearInterval(timer); timer = null; }
+      if (observer) { observer.disconnect(); observer = null; }
+      document.removeEventListener('pointerdown', onUserInput, true);
+      document.removeEventListener('keydown', onUserInput, true);
+      if (window.__chzzkAutoLiveState) {
+        window.__chzzkAutoLiveState.stoppedReason = reason;
+      }
+    };
+
+    const onUserInput = (ev) => {
+      if (ev && ev.isTrusted) {
+        if (Date.now() - startedAt < 250) return;
+        userInteracted = true;
+        stop('user_interacted');
+      }
+    };
+    document.addEventListener('pointerdown', onUserInput, true);
+    document.addEventListener('keydown', onUserInput, true);
+
+    const tick = () => {
+      if (window.__chzzkAutoLiveToken !== token) { stop('superseded'); return; }
+      if (userInteracted) { stop('user_interacted'); return; }
+      const now = Date.now();
+      if (now - startedAt > 20000) { stop('timeout'); return; }
+
+      // 1. Click "설치없이 일반 화질 시청" if visible
+      const normalBtn = findNormalQualityBtn();
+      const normalPromptVisible = Boolean(normalBtn);
+      if (normalBtn && !window.__chzzkAutoLiveState.normalClicked && now - lastNormalTs >= 300) {
+        normalBtn.click();
+        window.__chzzkAutoLiveState.normalClicked = true;
+        lastNormalTs = now;
+        stableSince = 0;
+        return;
+      }
+
+      const activeVideo = findMainLiveVideo();
+
+      // 2. Unmute player if muted (either saved muted setting or autoplay fallback)
+      const volBtn = document.querySelector('button.pzp-pc-volume-button, button.pzp-volume-button');
+      const volLabel = volBtn ? normText(volBtn) : '';
+      const btnSaysUnmute = volLabel.includes('음소거해제') || volLabel.includes('소리켜기');
+      const isMuted = Boolean(btnSaysUnmute || (activeVideo && activeVideo.muted));
+
+      if (isMuted && now - lastUnmuteTs >= 300 && window.__chzzkAutoLiveState.unmuteClicks < 12) {
+        stableSince = 0;
+        lastUnmuteTs = now;
+        window.__chzzkAutoLiveState.unmuteClicks += 1;
+        if (btnSaysUnmute && volBtn) {
+          volBtn.click();
+        } else if (activeVideo && activeVideo.muted) {
+          activeVideo.muted = false;
+        }
+        if (activeVideo && activeVideo.volume === 0) {
+          activeVideo.volume = 0.5;
+        }
+        if (activeVideo && activeVideo.paused) {
+          activeVideo.play().catch(() => {});
+        }
+        return;
+      }
+
+      // 3. Switch to "넓은 화면" mode once video readyState >= 2
+      let isWide = false;
+      if (activeVideo && activeVideo.readyState >= 2) {
+        const wideBtn =
+          document.querySelector('button.pzp-pc-viewmode-button, button.pzp-viewmode-button') ||
+          Array.from(document.querySelectorAll('button')).find((b) => {
+            if (!isVisible(b)) return false;
+            const t = normText(b);
+            return t.includes('넓은화면') || t.includes('좁은화면');
+          });
+        if (wideBtn && isVisible(wideBtn)) {
+          const label = normText(wideBtn);
+          if (label.includes('좁은화면') || label.includes('기본화면')) {
+            isWide = true;
+          } else if (label.includes('넓은화면') && now - lastWideTs >= 450 && window.__chzzkAutoLiveState.wideClicks < 6) {
+            wideBtn.click();
+            window.__chzzkAutoLiveState.wideClicks += 1;
+            lastWideTs = now;
+            stableSince = 0;
+          }
+        }
+      }
+
+      if (
+        !normalPromptVisible &&
+        isWide &&
+        activeVideo &&
+        !activeVideo.muted &&
+        !activeVideo.paused &&
+        activeVideo.readyState >= 2 &&
+        !btnSaysUnmute
+      ) {
+        if (!stableSince) stableSince = now;
+        if (now - startedAt >= minRunMs && now - stableSince >= 1500) {
+          stop('completed');
+        }
+      } else {
+        stableSince = 0;
+      }
+    };
+
+    observer = new MutationObserver(() => tick());
+    if (document.documentElement) {
+      observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['aria-label', 'class'],
+      });
+    }
+    timer = setInterval(tick, 250);
+    tick();
+  };
+
+  window.__chzzkRunAutoLiveSetup({ minRunMs: Number(window.__chzzkAutoLiveMinRunMs || 0) });
+
+  // Persistent rebroadcast watcher: re-applies live settings if a stream ends and restarts on the same /live/<id> URL
+  const watcherToken = Date.now() + '_' + Math.random();
+  window.__chzzkRebroadcastWatcherToken = watcherToken;
+  if (window.__chzzkRebroadcastTimer) {
+    clearInterval(window.__chzzkRebroadcastTimer);
+    window.__chzzkRebroadcastTimer = null;
   }
-  timer = setInterval(tick, 250);
-  tick();
+  let offlineTicks = 0;
+  let wasOffline = false;
+  let lastVideoEl = findMainLiveVideo();
+  let lastTriggeredAt = 0;
+
+  window.__chzzkRebroadcastTimer = setInterval(() => {
+    if (window.__chzzkRebroadcastWatcherToken !== watcherToken) {
+      if (window.__chzzkRebroadcastTimer) {
+        clearInterval(window.__chzzkRebroadcastTimer);
+        window.__chzzkRebroadcastTimer = null;
+      }
+      return;
+    }
+    if (!/^\/live\/[A-Za-z0-9_-]{4,64}(?:\/)?$/.test(String(window.location.pathname || ''))) {
+      return;
+    }
+    const autoState = window.__chzzkAutoLiveState;
+    if (!autoState || !autoState.stoppedReason) {
+      return;
+    }
+
+    const normalBtn = findNormalQualityBtn();
+    const mainVideo = findMainLiveVideo();
+    if (!normalBtn && (!mainVideo || mainVideo.ended || mainVideo.readyState === 0)) {
+      offlineTicks += 1;
+      if (offlineTicks >= 2) {
+        wasOffline = true;
+      }
+    } else {
+      offlineTicks = 0;
+    }
+
+    const replacedVideo = Boolean(lastVideoEl && !lastVideoEl.isConnected && mainVideo && mainVideo !== lastVideoEl);
+    if (mainVideo) {
+      lastVideoEl = mainVideo;
+    } else if (wasOffline) {
+      lastVideoEl = null;
+    }
+
+    const now = Date.now();
+    if (now - lastTriggeredAt < 5000) return;
+
+    const shouldReapply = Boolean(normalBtn) || (wasOffline && Boolean(mainVideo)) || replacedVideo;
+    if (!shouldReapply) return;
+
+    wasOffline = false;
+    offlineTicks = 0;
+    lastTriggeredAt = now;
+    try {
+      const hideFlag = document.documentElement?.dataset?.chzzkHideChatRanking === '1';
+      if (typeof window.__chzzkSetHideChatRanking === 'function') {
+        window.__chzzkSetHideChatRanking(hideFlag);
+      }
+    } catch {}
+    window.__chzzkRunAutoLiveSetup({ minRunMs: 0, isRebroadcast: true });
+  }, 1500);
 })();
 """
 
 _INSPECT_PLAYER_JS = r"""
 (() => {
-  const videos = Array.from(document.querySelectorAll('video')).filter((v) => v.getBoundingClientRect().width > 0);
-  const v = videos[0] || document.querySelector('video');
+  const videos = Array.from(
+    document.querySelectorAll('#live_player_layout video, .pzp-pc__video video, .pzp video, video')
+  ).filter((v) => !v.closest('#midAdPlayerWrapper, [id*="AdPlayer"]') && v.getBoundingClientRect().width > 0);
+  const v = videos[0] || null;
   const vb = document.querySelector('button.pzp-pc-volume-button, button.pzp-volume-button');
   const wide = document.querySelector('button.pzp-pc-viewmode-button, button.pzp-viewmode-button');
   const header = document.querySelector('header');
@@ -330,6 +424,8 @@ _INSPECT_PLAYER_JS = r"""
   return JSON.stringify({
     url: String(window.location.href || ''),
     auto: window.__chzzkAutoLiveState || null,
+    rebroadcastWatcherActive: Boolean(window.__chzzkRebroadcastWatcherToken),
+    rebroadcastTriggers: Number(window.__chzzkAutoLiveState?.rebroadcastTriggers || 0),
     follow: window.__chzzkDetectedFollow || null,
     latency: window.__chzzkLatencyState || null,
     cleanbot: (() => { try { return localStorage.getItem('cleanbot'); } catch { return null; } })(),
@@ -665,15 +761,18 @@ LIVE_LATENCY_MONITOR_JS = r"""
   let reloadRequestedAt = 0;
 
   const getActiveVideo = () => {
-    const all = Array.from(document.querySelectorAll('video'));
+    const all = Array.from(document.querySelectorAll('video')).filter(
+      (v) => !v.closest('#midAdPlayerWrapper, [id*="AdPlayer"]')
+    );
     if (!all.length) return null;
     const scored = all.map((v) => {
       const r = v.getBoundingClientRect();
       const vis = r.width > 0 && r.height > 0 ? 1 : 0;
+      const inPzp = v.closest('#live_player_layout, .pzp-pc__video, .pzp') ? 1 : 0;
       const ready = v.readyState >= 2 ? 1 : 0;
       const playing = !v.paused && ready ? 1 : 0;
       const area = Math.max(0, r.width * r.height);
-      return { v, score: (vis * 1e9) + (playing * 1e8) + (ready * 1e7) + area };
+      return { v, score: (inPzp * 1e10) + (vis * 1e9) + (playing * 1e8) + (ready * 1e7) + area };
     });
     scored.sort((a, b) => b.score - a.score);
     return scored[0].v;
@@ -1077,6 +1176,7 @@ def _make_empty_slot(index: int) -> dict[str, Any]:
         "last_nav_url": "",
         "auto_setup_pending": False,
         "auto_setup_count": 0,
+        "muted": True,
         "detected_follow": None,
         "detected_notification": None,
         "latency_stats": None,
@@ -1263,18 +1363,84 @@ class LivePaneManager:
                 s["webview"] = None
                 s["ready"] = False
                 s["active"] = False
+                s["muted"] = True
                 s["pending_url"] = ""
         for cw in webviews:
             try:
                 if not cw.IsDisposed:
-                    if getattr(cw, "CoreWebView2", None) is not None:
-                        cw.CoreWebView2.Navigate("about:blank")
+                    self._silence_webview_ui(cw, force_blank=True)
                     parent = getattr(cw, "Parent", None)
                     if parent is not None:
                         parent.Controls.Remove(cw)
                     cw.Dispose()
             except Exception:
                 pass
+
+    @staticmethod
+    def _silence_core_ui(core_obj: Any, *, force_blank: bool = True) -> None:
+        """Hard-mute, stop loading, kill active HTML5 media, and clear to about:blank on UI thread."""
+        if core_obj is None:
+            return
+        try:
+            core_obj.IsMuted = True
+        except Exception:
+            pass
+        try:
+            core_obj.Stop()
+        except Exception:
+            pass
+        try:
+            core_obj.ExecuteScriptAsync(
+                "document.querySelectorAll('video,audio').forEach((m)=>{try{m.muted=true;m.pause();m.removeAttribute('src');}catch{}});"
+            )
+        except Exception:
+            pass
+        if force_blank:
+            try:
+                cur_src = str(getattr(core_obj, "Source", "") or "").strip().lower()
+            except Exception:
+                cur_src = ""
+            if cur_src != "about:blank":
+                try:
+                    core_obj.Navigate("about:blank")
+                except Exception:
+                    pass
+
+    @classmethod
+    def _silence_webview_ui(cls, cw: Any, *, force_blank: bool = True) -> None:
+        if cw is None or getattr(cw, "IsDisposed", True):
+            return
+        try:
+            cls._silence_core_ui(getattr(cw, "CoreWebView2", None), force_blank=force_blank)
+        except Exception:
+            pass
+        try:
+            cw.Visible = False
+            cw.SendToBack()
+        except Exception:
+            pass
+
+    def _is_slot_active_locked(self, slot_idx: int) -> bool:
+        return bool(
+            self._live_mode
+            and self._slots[slot_idx]["active"]
+            and slot_idx < self._slot_count
+        )
+
+    def _handle_navigation_starting(self, core_obj: Any, slot_idx: int, uri: str) -> bool:
+        """Cancel any stale or stray non-blank navigation when the slot is inactive."""
+        idx = validate_slot_index(slot_idx)
+        target = str(uri or "").strip().lower()
+        with self._lock:
+            is_active = self._is_slot_active_locked(idx)
+        if not is_active and target != "about:blank":
+            if core_obj is not None:
+                try:
+                    core_obj.IsMuted = True
+                except Exception:
+                    pass
+            return True
+        return False
 
     def _apply_layout_ui(self, form: Any) -> None:
         if form is None or getattr(form, "IsDisposed", True):
@@ -1305,9 +1471,15 @@ class LivePaneManager:
                 continue
 
             if not live_mode or not entry["active"] or idx >= slot_count:
-                cw.Visible = False
-                cw.SendToBack()
+                self._silence_webview_ui(cw, force_blank=True)
                 continue
+
+            core_obj = getattr(cw, "CoreWebView2", None)
+            if core_obj is not None:
+                try:
+                    core_obj.IsMuted = False
+                except Exception:
+                    pass
 
             if fs_slot == idx:
                 cw.Bounds = Rectangle(0, 0, cw_total, ch_total)
@@ -1358,6 +1530,10 @@ class LivePaneManager:
                 return
             try:
                 core_obj = sender.CoreWebView2
+                try:
+                    core_obj.IsMuted = True
+                except Exception:
+                    pass
                 settings = core_obj.Settings
                 settings.AreDefaultContextMenusEnabled = True
                 settings.IsStatusBarEnabled = False
@@ -1413,6 +1589,20 @@ class LivePaneManager:
                     except Exception:
                         pass
 
+                def _on_nav_starting(ns_sender: Any, ns_args: Any) -> None:
+                    try:
+                        uri = str(getattr(ns_args, "Uri", "") or "")
+                    except Exception:
+                        uri = ""
+                    if self._handle_navigation_starting(ns_sender, slot_idx, uri):
+                        try:
+                            ns_args.set_Cancel(True)
+                        except Exception:
+                            try:
+                                ns_args.Cancel = True
+                            except Exception:
+                                pass
+
                 def _on_nav_completed(nav_sender: Any, nav_args: Any) -> None:
                     if not getattr(nav_args, "IsSuccess", True):
                         return
@@ -1438,6 +1628,7 @@ class LivePaneManager:
                 core_obj.NewWindowRequested += _on_new_window
                 core_obj.ContainsFullScreenElementChanged += _on_fullscreen_changed
                 core_obj.DOMContentLoaded += _on_dom_content_loaded
+                core_obj.NavigationStarting += _on_nav_starting
                 core_obj.NavigationCompleted += _on_nav_completed
                 core_obj.SourceChanged += _on_source_changed
                 core_obj.WebMessageReceived += _on_web_message
@@ -1446,6 +1637,7 @@ class LivePaneManager:
                         _on_new_window,
                         _on_fullscreen_changed,
                         _on_dom_content_loaded,
+                        _on_nav_starting,
                         _on_nav_completed,
                         _on_source_changed,
                         _on_web_message,
@@ -1457,21 +1649,23 @@ class LivePaneManager:
             with self._lock:
                 slot = self._slots[slot_idx]
                 slot["ready"] = True
-                live_mode = self._live_mode
-                active = slot["active"]
-                pending = slot["pending_url"] or (slot["url"] if active else "")
+                is_active = self._is_slot_active_locked(slot_idx)
+                pending = slot["pending_url"] or (slot["url"] if is_active else "")
                 slot["pending_url"] = ""
+                slot["muted"] = not (is_active and bool(pending))
                 drag_active = self._drag_active
 
-            if live_mode and active and pending:
+            if is_active and pending:
+                try:
+                    sender.CoreWebView2.IsMuted = False
+                except Exception:
+                    pass
                 sender.CoreWebView2.Navigate(pending)
                 self._apply_layout_ui(form)
                 if drag_active:
                     sender.SendToBack()
             else:
-                sender.CoreWebView2.Navigate("about:blank")
-                sender.Visible = False
-                sender.SendToBack()
+                self._silence_webview_ui(sender, force_blank=True)
 
         cw.CoreWebView2InitializationCompleted += _on_init
         self._event_refs.append(_on_init)
@@ -1498,6 +1692,7 @@ class LivePaneManager:
         slot["pending_url"] = ""
         slot["last_nav_url"] = ""
         slot["auto_setup_pending"] = False
+        slot["muted"] = True
         slot["detected_follow"] = None
         slot["detected_notification"] = None
         slot["latency_stats"] = None
@@ -1523,12 +1718,8 @@ class LivePaneManager:
                         trimmed.append((slot["webview"], bool(slot["ready"])))
 
         def _sync_ui() -> None:
-            for cw, ready in trimmed:
-                if cw is not None and not getattr(cw, "IsDisposed", True):
-                    if ready and getattr(cw, "CoreWebView2", None) is not None:
-                        cw.CoreWebView2.Navigate("about:blank")
-                    cw.Visible = False
-                    cw.SendToBack()
+            for cw, _ready in trimmed:
+                self._silence_webview_ui(cw, force_blank=True)
             self._apply_layout_ui(self._window.native)
 
         self._invoke_ui(_sync_ui)
@@ -1569,12 +1760,8 @@ class LivePaneManager:
 
         def _sync_ui() -> None:
             form = self._window.native
-            for cw, ready in cleared_slots:
-                if cw is not None and not getattr(cw, "IsDisposed", True):
-                    if ready and getattr(cw, "CoreWebView2", None) is not None:
-                        cw.CoreWebView2.Navigate("about:blank")
-                    cw.Visible = False
-                    cw.SendToBack()
+            for cw, _ready in cleared_slots:
+                self._silence_webview_ui(cw, force_blank=True)
             self._apply_layout_ui(form)
 
         self._invoke_ui(_sync_ui)
@@ -1636,6 +1823,7 @@ class LivePaneManager:
                 slot["url"] = url
                 slot["pending_url"] = url
                 slot["auto_setup_pending"] = True
+                slot["muted"] = False
                 slot["detected_follow"] = None
                 slot["detected_notification"] = None
                 slot["latency_stats"] = None
@@ -1653,10 +1841,24 @@ class LivePaneManager:
             if cw is None or getattr(cw, "IsDisposed", True):
                 return
             with self._lock:
-                ready = bool(self._slots[idx]["ready"] and getattr(cw, "CoreWebView2", None) is not None)
-                if ready:
-                    self._slots[idx]["pending_url"] = ""
+                slot = self._slots[idx]
+                still_active = self._is_slot_active_locked(idx)
+                current_url = slot["url"]
+                ready = bool(slot["ready"] and getattr(cw, "CoreWebView2", None) is not None)
+                if ready and still_active and current_url == url:
+                    slot["pending_url"] = ""
+                    slot["muted"] = False
+            if not still_active:
+                self._silence_webview_ui(cw, force_blank=True)
+                self._apply_layout_ui(form)
+                return
+            if current_url != url:
+                return
             if ready:
+                try:
+                    cw.CoreWebView2.IsMuted = False
+                except Exception:
+                    pass
                 try:
                     cur_src = str(cw.CoreWebView2.Source or "").rstrip("/")
                 except Exception:
@@ -1686,7 +1888,17 @@ class LivePaneManager:
             with self._lock:
                 cw = self._slots[idx]["webview"]
                 ready = bool(self._slots[idx]["ready"])
-            if cw is not None and not getattr(cw, "IsDisposed", True) and ready and getattr(cw, "CoreWebView2", None) is not None:
+                still_active = self._is_slot_active_locked(idx) and self._slots[idx]["url"] == url
+            if cw is None or getattr(cw, "IsDisposed", True):
+                return
+            if not still_active:
+                self._silence_webview_ui(cw, force_blank=True)
+                return
+            if ready and getattr(cw, "CoreWebView2", None) is not None:
+                try:
+                    cw.CoreWebView2.IsMuted = False
+                except Exception:
+                    pass
                 try:
                     cur_src = str(cw.CoreWebView2.Source or "").rstrip("/")
                 except Exception:
@@ -1711,6 +1923,7 @@ class LivePaneManager:
             slot["pending_url"] = ""
             slot["last_nav_url"] = ""
             slot["auto_setup_pending"] = False
+            slot["muted"] = True
             slot["detected_follow"] = None
             slot["detected_notification"] = None
             slot["latency_stats"] = None
@@ -1721,12 +1934,7 @@ class LivePaneManager:
         def _close_ui() -> None:
             with self._lock:
                 cw = self._slots[idx]["webview"]
-                ready = bool(self._slots[idx]["ready"])
-            if cw is not None and not getattr(cw, "IsDisposed", True):
-                if ready and getattr(cw, "CoreWebView2", None) is not None:
-                    cw.CoreWebView2.Navigate("about:blank")
-                cw.Visible = False
-                cw.SendToBack()
+            self._silence_webview_ui(cw, force_blank=True)
             self._apply_layout_ui(self._window.native)
 
         self._invoke_ui(_close_ui)
@@ -1786,7 +1994,22 @@ class LivePaneManager:
             prev_nav_url = str(slot.get("last_nav_url") or "")
             prev_cid = str(slot.get("channel_id") or "")
             slot["last_nav_url"] = src
-            if not (self._live_mode and slot["active"] and cid):
+            if not self._is_slot_active_locked(idx):
+                inactive_non_blank = str(src or "").strip().lower() != "about:blank"
+            else:
+                inactive_non_blank = False
+            if inactive_non_blank or not (self._is_slot_active_locked(idx) and cid):
+                pass
+            else:
+                inactive_non_blank = False
+        if inactive_non_blank:
+            if core_obj is not None:
+                self._silence_core_ui(core_obj, force_blank=True)
+            return False
+
+        with self._lock:
+            slot = self._slots[idx]
+            if not (self._is_slot_active_locked(idx) and cid):
                 return False
             if is_spa:
                 prev_live_cid = extract_live_channel_id(prev_nav_url)
@@ -1799,6 +2022,7 @@ class LivePaneManager:
             slot["url"] = canonical_url
             slot["auto_setup_pending"] = False
             slot["auto_setup_count"] += 1
+            slot["muted"] = False
             if channel_changed:
                 slot["channel_name"] = ""
                 slot["live_title"] = ""
@@ -1836,13 +2060,14 @@ class LivePaneManager:
             in_slot = False
             with self._lock:
                 slot = self._slots[idx]
-                if self._live_mode and slot["active"]:
+                if self._is_slot_active_locked(idx):
                     in_slot = True
                     slot["channel_id"] = cid
                     slot["channel_name"] = ""
                     slot["live_title"] = ""
                     slot["url"] = canonical_url
                     slot["auto_setup_pending"] = True
+                    slot["muted"] = False
                     slot["detected_follow"] = None
                     slot["detected_notification"] = None
                     slot["latency_stats"] = None
@@ -2123,6 +2348,7 @@ class LivePaneManager:
                     "lastNavUrl": s["last_nav_url"],
                     "autoSetupPending": s["auto_setup_pending"],
                     "autoSetupCount": s["auto_setup_count"],
+                    "muted": bool(s.get("muted", True)),
                     "detectedFollow": s["detected_follow"],
                     "detectedNotification": s["detected_notification"],
                     "latencyStats": s["latency_stats"],

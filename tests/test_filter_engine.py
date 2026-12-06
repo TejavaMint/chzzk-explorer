@@ -43,7 +43,7 @@ from app.live_pane_manager import (
     extract_live_channel_id,
     validate_slot_index,
 )
-from app.login_manager import extract_naver_cookies
+from app.login_manager import NAVER_LOGIN_URL, extract_naver_cookies
 from app.main import (
     APP_VERSION,
     GITHUB_RELEASES_PAGE_URL,
@@ -684,7 +684,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
             self.assertEqual([x["liveId"] for x in fetched], [1, 2, 3, 4])
 
     def test_settings_persistence_and_browser_launch_helpers(self) -> None:
-        self.assertEqual(APP_VERSION, "v1.02")
+        self.assertEqual(APP_VERSION, "v1.03")
         free_port = _find_free_local_port()
         self.assertTrue(1 <= free_port <= 65535)
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1869,6 +1869,59 @@ class NormalizeAndStorageTests(unittest.TestCase):
         self.assertTrue(ext_done.wait(timeout=2.0))
         self.assertEqual(ext_opened, ["https://example.com/notice"])
 
+        # 7. Rebroadcast watcher/video scoping & ghost audio prevention
+        self.assertIn("chzzk.naver.com%2Fcategory", NAVER_LOGIN_URL)
+        self.assertFalse(NAVER_LOGIN_URL.endswith("chzzk.naver.com%2F"))
+        self.assertIn("findMainLiveVideo", LIVE_AUTO_SETUP_JS)
+        self.assertIn("#live_player_layout", LIVE_AUTO_SETUP_JS)
+        self.assertIn("__chzzkRunAutoLiveSetup", LIVE_AUTO_SETUP_JS)
+        self.assertIn("__chzzkRebroadcastWatcherToken", LIVE_AUTO_SETUP_JS)
+        self.assertIn("midAdPlayerWrapper", LIVE_AUTO_SETUP_JS)
+
+        class _SilentFakeCore:
+            def __init__(self, source: str = "https://chzzk.naver.com/live/ch_ghost") -> None:
+                self.Source = source
+                self.IsMuted = False
+                self.stopped = 0
+                self.navigated: list[str] = []
+                self.scripts: list[str] = []
+
+            def Stop(self) -> None:
+                self.stopped += 1
+
+            def Navigate(self, url: str) -> None:
+                self.navigated.append(url)
+                self.Source = url
+
+            def ExecuteScriptAsync(self, script: str) -> None:
+                self.scripts.append(script)
+
+        mgr5 = LivePaneManager()
+        mgr5.set_window(object())
+        self.assertTrue(all(slot["muted"] is True for slot in mgr5.get_state()["slots"]))
+
+        load_res = mgr5.load_slot(0, "ch_ghost_ok")
+        self.assertTrue(load_res["ok"])
+        self.assertFalse(load_res["state"]["slots"][0]["muted"])
+        active_core = _SilentFakeCore()
+        self.assertFalse(mgr5._handle_navigation_starting(active_core, 0, "https://chzzk.naver.com/live/ch_ghost_ok"))
+        self.assertFalse(active_core.IsMuted)
+
+        close_res = mgr5.close_slot(0)
+        self.assertTrue(close_res["ok"])
+        self.assertTrue(close_res["state"]["slots"][0]["muted"])
+
+        # Inactive slot cancels stray non-blank navigation and hard-silences core WebView2
+        self.assertTrue(mgr5._handle_navigation_starting(active_core, 0, "https://chzzk.naver.com/live/ch_ghost"))
+        self.assertTrue(active_core.IsMuted)
+        self.assertFalse(mgr5._handle_navigation_starting(active_core, 0, "about:blank"))
+
+        stray_core = _SilentFakeCore("https://chzzk.naver.com/live/ch_ghost")
+        self.assertFalse(mgr5._handle_slot_live_url(stray_core, 0, "https://chzzk.naver.com/live/ch_ghost"))
+        self.assertTrue(stray_core.IsMuted)
+        self.assertGreaterEqual(stray_core.stopped, 1)
+        self.assertEqual(stray_core.navigated, ["about:blank"])
+
     def test_channel_notification_api_and_auto_disable_on_follow(self) -> None:
         class _Resp:
             def __init__(self, code: int, payload: dict) -> None:
@@ -2060,13 +2113,13 @@ class NormalizeAndStorageTests(unittest.TestCase):
             api = Api(storage=storage, smoke_mode=False)
 
             newer_payload = {
-                "tag_name": "v1.03",
-                "name": "CHZZK Explorer v1.03",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.03",
+                "tag_name": "v1.04",
+                "name": "CHZZK Explorer v1.04",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.04",
                 "assets": [
                     {
                         "name": "ChzzkExplorer.exe",
-                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.03/ChzzkExplorer.exe",
+                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.04/ChzzkExplorer.exe",
                     }
                 ],
             }
@@ -2074,12 +2127,12 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 upd = api.check_for_updates()
             self.assertTrue(upd["ok"])
             self.assertTrue(upd["hasUpdate"])
-            self.assertEqual(upd["latestVersion"], "v1.03")
+            self.assertEqual(upd["latestVersion"], "v1.04")
             self.assertTrue(upd["downloadUrl"].endswith("/ChzzkExplorer.exe"))
 
             same_payload = {
-                "tag_name": "v1.02",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.02",
+                "tag_name": "v1.03",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.03",
                 "assets": [],
             }
             with patch("app.main.requests.get", return_value=_MockResp(200, same_payload)):
@@ -2099,11 +2152,11 @@ class NormalizeAndStorageTests(unittest.TestCase):
 
             opened_urls: list[str] = []
             api._open_external_url = lambda u, mode=None: opened_urls.append(u) or {"ok": True, "url": u}  # type: ignore[method-assign]
-            api.open_release_page(f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.03")
+            api.open_release_page(f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.04")
             api.open_release_page("https://evil.example.com/phish")
             self.assertEqual(
                 opened_urls,
-                [f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.03", GITHUB_RELEASES_PAGE_URL],
+                [f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.04", GITHUB_RELEASES_PAGE_URL],
             )
 
 

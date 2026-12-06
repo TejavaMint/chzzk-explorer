@@ -13,7 +13,69 @@ from app.chzzk_api import ChzzkApiClient
 from app.storage import AppStorage
 
 
-NAVER_LOGIN_URL = "https://nid.naver.com/nidlogin.login?mode=form&url=https%3A%2F%2Fchzzk.naver.com%2F"
+NAVER_LOGIN_URL = "https://nid.naver.com/nidlogin.login?mode=form&url=https%3A%2F%2Fchzzk.naver.com%2Fcategory"
+_PENDING_LOGIN_UI_ACTIONS: list[Any] = []
+
+
+def _silence_login_window(login_win: Any, *, navigate_blank: bool = False) -> None:
+    """Mute the secondary login WebView2 window so redirected CHZZK pages never emit audio."""
+    try:
+        native_form = getattr(login_win, "native", None)
+        if native_form is None or getattr(native_form, "IsDisposed", False):
+            return
+        if hasattr(native_form, "IsHandleCreated") and not native_form.IsHandleCreated:
+            return
+
+        act_holder: list[Any] = []
+
+        def _apply() -> None:
+            try:
+                if getattr(native_form, "IsDisposed", False):
+                    return
+                browser = getattr(native_form, "browser", None)
+                wv = getattr(browser, "webview", None) if browser is not None else None
+                core = getattr(wv, "CoreWebView2", None) if wv is not None else None
+                if core is None:
+                    return
+                core.IsMuted = True
+                if navigate_blank:
+                    try:
+                        core.Stop()
+                    except Exception:
+                        pass
+                    try:
+                        core.ExecuteScriptAsync(
+                            "document.querySelectorAll('video,audio').forEach((m)=>{try{m.muted=true;m.pause();}catch{}});"
+                        )
+                    except Exception:
+                        pass
+                    try:
+                        core.Navigate("about:blank")
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            finally:
+                for item in act_holder:
+                    try:
+                        _PENDING_LOGIN_UI_ACTIONS.remove(item)
+                    except ValueError:
+                        pass
+
+        if getattr(native_form, "InvokeRequired", False):
+            from System import Action
+
+            act = Action(_apply)
+            if navigate_blank:
+                native_form.Invoke(act)
+            else:
+                act_holder.append(act)
+                _PENDING_LOGIN_UI_ACTIONS.append(act)
+                native_form.BeginInvoke(act)
+        else:
+            _apply()
+    except Exception:
+        pass
 
 
 def extract_naver_cookies(raw_cookies: Any) -> dict[str, str]:
@@ -121,6 +183,7 @@ class LoginManager:
                         }
                     )
 
+        login_win.events.loaded += lambda: _silence_login_window(login_win, navigate_blank=False)
         login_win.events.closed += _on_closed
 
         watcher = threading.Thread(
@@ -182,6 +245,7 @@ class LoginManager:
                         }
                     )
                     self._login_window = None
+                _silence_login_window(login_win, navigate_blank=True)
                 try:
                     login_win.destroy()
                 except Exception:

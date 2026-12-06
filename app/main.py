@@ -40,7 +40,7 @@ from app.storage import (
 )
 
 
-APP_VERSION = "v1.02"
+APP_VERSION = "v1.03"
 GITHUB_REPO = "TejavaMint/chzzk-explorer"
 GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -1496,7 +1496,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("blueAccentApplied") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("themeRestoredDark") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("accentRestoredGreen") is True
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.02"
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.03"
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("loginModalSubRemoved") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusHiddenBefore") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusVisibleAfter") is True
@@ -1755,6 +1755,8 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and s_replace[0].get("createdWebviewCount") == 1
             and s_replace[0].get("loadCount") == 2
             and int(s_replace[0].get("autoSetupCount") or 0) >= 1
+            and s_replace[0].get("muted") is False
+            and p_replace.get("rebroadcastWatcherActive") is True
             and (p_replace.get("auto") or {}).get("stoppedReason") == "completed"
             and (p_replace.get("video") or {}).get("muted") is False
             and (p_replace.get("video") or {}).get("paused") is False
@@ -1777,12 +1779,14 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and s_both[1].get("channelId") == live_res.get("cid1")
             and s_both[1].get("createdWebviewCount") == 1
             and s_closed[0].get("active") is False
+            and s_closed[0].get("muted") is True
             and s_closed[1].get("active") is False
             and live_res.get("liveStageHiddenAfterExit") is True
             and float(live_res.get("explorerWidthRatioAfterExit") or 0) >= 0.95
             and s_exit.get("liveMode") is False
             and s_exit.get("layoutMode") == "off"
             and s_exit_slots[0].get("active") is False
+            and s_exit_slots[0].get("muted") is True
             and s_exit_slots[1].get("active") is False
             and s_exit_slots[2].get("active") is False
             and invalid_live_slot_res.get("ok") is False
@@ -1876,6 +1880,48 @@ def main() -> None:
         background_color="#f4f6f8" if saved_theme == "light" else "#141517",
     )
     api._set_window(window)
+
+    _pending_ui_actions: list[Any] = []
+
+    def _mute_explorer_window() -> None:
+        try:
+            form = getattr(window, "native", None)
+            if form is None or getattr(form, "IsDisposed", True) or not getattr(form, "IsHandleCreated", False):
+                return
+
+            act_holder: list[Any] = []
+
+            def _apply() -> None:
+                try:
+                    if getattr(form, "IsDisposed", True):
+                        return
+                    browser = getattr(form, "browser", None)
+                    wv = getattr(browser, "webview", None) if browser is not None else None
+                    core = getattr(wv, "CoreWebView2", None) if wv is not None else None
+                    if core is not None:
+                        core.IsMuted = True
+                except Exception:
+                    pass
+                finally:
+                    for item in act_holder:
+                        try:
+                            _pending_ui_actions.remove(item)
+                        except ValueError:
+                            pass
+
+            if getattr(form, "InvokeRequired", False):
+                from System import Action
+
+                act = Action(_apply)
+                act_holder.append(act)
+                _pending_ui_actions.append(act)
+                form.BeginInvoke(act)
+            else:
+                _apply()
+        except Exception:
+            pass
+
+    window.events.loaded += _mute_explorer_window
 
     start_kwargs: dict[str, Any] = {
         "gui": "edgechromium",

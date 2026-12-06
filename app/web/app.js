@@ -66,7 +66,7 @@
       auto_disable_follow_notification: false,
       hide_chat_ranking: false,
     },
-    appVersion: "v1.02",
+    appVersion: "v1.03",
     updateInfo: null,
     pollGen: 0,
     settingsSeq: 0,
@@ -2810,11 +2810,11 @@
   }
 
   function hitTestLiveSlot(clientX, clientY) {
-    if (state.liveMode === "off") return null;
+    if (state.liveMode === "off" || $("liveStage")?.classList.contains("hidden")) return null;
     const count = getLiveSlotCount();
     for (let idx = 0; idx < count; idx += 1) {
       const el = $(`liveSlot${idx}`);
-      if (!el) continue;
+      if (!el || el.classList.contains("hidden")) continue;
       const rect = el.getBoundingClientRect();
       if (
         rect.width > 0 &&
@@ -3242,7 +3242,7 @@
     const autoCheckCb = $("autoCheckUpdateCheckbox");
     if (autoCheckCb) autoCheckCb.checked = Boolean(state.settings.auto_check_update);
     const versionBadge = $("appVersionBadge");
-    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.02";
+    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.03";
     syncLiveSlotCountUi();
   }
 
@@ -3250,7 +3250,7 @@
     const statusEl = $("updateCheckStatus");
     if (!statusEl || !info) return;
     statusEl.innerHTML = "";
-    const version = state.appVersion || "v1.02";
+    const version = state.appVersion || "v1.03";
     if (info.checking) {
       statusEl.textContent = `업데이트 확인 중... (현재 ${version})`;
       statusEl.classList.remove("hidden");
@@ -3283,7 +3283,7 @@
   }
 
   async function runUpdateCheck({ silent = false } = {}) {
-    const version = state.appVersion || "v1.02";
+    const version = state.appVersion || "v1.03";
     const btn = $("checkUpdateBtn");
     if (btn) btn.disabled = true;
     renderUpdateStatusEl({ checking: true });
@@ -3619,6 +3619,9 @@
     });
     window.addEventListener("pointercancel", (ev) => {
       finishLiveDrag(ev, true);
+    });
+    window.addEventListener("blur", () => {
+      finishLiveDrag(null, true);
     });
 
     $("refreshBtn").addEventListener("click", () => {
@@ -4456,7 +4459,7 @@
 
     const initial = await apiCall("get_initial_state");
     state.smokeMode = Boolean(initial.smokeMode);
-    state.appVersion = initial.appVersion || "v1.02";
+    state.appVersion = initial.appVersion || "v1.03";
     state.tagSetsMeta = initial.tagSets || {};
     state.lastKnownYmd = formatYmd(new Date());
     state.filters = { ...state.filters, ...(initial.filters || {}) };
@@ -6082,7 +6085,7 @@
       loginModalSubRemoved: !document.querySelector("#loginModal .modal-sub"),
       updateStatusHiddenBefore,
       updateStatusVisibleAfter,
-      updateStatusHasVersion: updateStatusText.includes("v1.02"),
+      updateStatusHasVersion: updateStatusText.includes("v1.03"),
       autoUpdateDefault,
       autoUpdateAfterToggle,
       linkOpenModeLabels,
