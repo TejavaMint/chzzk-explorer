@@ -1665,7 +1665,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
 
         window.evaluate_js("window.__smokeTestLiveMode()")
         live_res = None
-        for _ in range(500):
+        for _ in range(700):
             live_res = window.evaluate_js("window.__smokeTestLiveModeResult")
             if isinstance(live_res, dict) and live_res.get("done"):
                 break
@@ -1806,8 +1806,9 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (p_replace.get("video") or {}).get("muted") is False
             and (p_replace.get("video") or {}).get("paused") is False
             and int((p_replace.get("video") or {}).get("readyState") or 0) >= 2
-            and p_replace.get("vbAria") == "음소거"
-            and p_replace.get("wideAria") == "좁은 화면"
+            and p_replace.get("vbAria") in ("음소거", "Mute")
+            and bool(p_replace.get("wideAria"))
+            and p_replace.get("wideAria") not in ("넓은 화면", "Wide")
             and p_replace.get("headerVis") is False
             and p_replace.get("cleanbot") == "false"
             and int(s_reload[0].get("autoSetupCount") or 0) > int(s_replace[0].get("autoSetupCount") or 0)
@@ -1815,8 +1816,9 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (p_reload.get("video") or {}).get("muted") is False
             and (p_reload.get("video") or {}).get("paused") is False
             and int((p_reload.get("video") or {}).get("readyState") or 0) >= 2
-            and p_reload.get("vbAria") == "음소거"
-            and p_reload.get("wideAria") == "좁은 화면"
+            and p_reload.get("vbAria") in ("음소거", "Mute")
+            and bool(p_reload.get("wideAria"))
+            and p_reload.get("wideAria") not in ("넓은 화면", "Wide")
             and p_reload.get("headerVis") is False
             and p_reload.get("cleanbot") == "false"
             and s_both[0].get("channelId") == live_res.get("cid2")

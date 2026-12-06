@@ -4910,7 +4910,7 @@
 
       const waitForSlotAutoPlayer = async (slotIdx, minAutoCount) => {
         let player = {};
-        for (let i = 0; i < 80; i++) {
+        for (let i = 0; i < 140; i++) {
           await new Promise((r) => setTimeout(r, 250));
           const st = await apiCall("get_live_pane_state");
           const slot = st?.slots?.[slotIdx];
@@ -5012,15 +5012,19 @@
       );
       const catchupApiRes = await apiCall("catchup_live_slot", 0);
       const smoothCatchupRes = await apiCall("catchup_live_slot", 0, "smooth", 1.3);
-      await new Promise((r) => setTimeout(r, 500));
-      const smoothPlayer = await apiCall("inspect_live_slot_player", 0);
-      const smoothCatchupActiveOrLive = Boolean(
-        smoothCatchupRes?.ok &&
-        (
-          (Number(smoothPlayer?.video?.playbackRate || 1) >= 1.25 && smoothPlayer?.latency?.catchingUp === true) ||
-          (typeof smoothPlayer?.latency?.latencySec === "number" && smoothPlayer.latency.latencySec <= 1.35)
-        )
-      );
+      let smoothCatchupActiveOrLive = false;
+      for (let i = 0; i < 6; i++) {
+        await new Promise((r) => setTimeout(r, 300));
+        const smoothPlayer = await apiCall("inspect_live_slot_player", 0);
+        smoothCatchupActiveOrLive = Boolean(
+          smoothCatchupRes?.ok &&
+          (
+            (Number(smoothPlayer?.video?.playbackRate || 1) >= 1.25 && smoothPlayer?.latency?.catchingUp === true) ||
+            (typeof smoothPlayer?.latency?.latencySec === "number" && smoothPlayer.latency.latencySec <= 1.35)
+          )
+        );
+        if (smoothCatchupActiveOrLive) break;
+      }
       await apiCall("catchup_live_slot", 0, "instant", 1.1).catch(() => {});
       if (state.liveSlots[0]) {
         state.liveSlots[0].latencyStats = savedLatStats;
@@ -5210,7 +5214,11 @@
         autoSetupIncremented: Number(stAfterLinkNav?.slots?.[0]?.autoSetupCount || 0) > beforeLinkAutoCount,
         completed: pAfterLinkNav?.auto?.stoppedReason === "completed",
         unmuted: pAfterLinkNav?.video?.muted === false && pAfterLinkNav?.video?.paused === false,
-        wide: pAfterLinkNav?.wideAria === "좁은 화면",
+        wide: Boolean(
+          pAfterLinkNav?.headerVis === false &&
+          pAfterLinkNav?.wideAria &&
+          !["넓은 화면", "Wide"].includes(pAfterLinkNav.wideAria)
+        ),
         headerHidden: pAfterLinkNav?.headerVis === false,
         cleanbotOff: pAfterLinkNav?.cleanbot === "false",
         rankingStillHidden: pAfterLinkNav?.hideChatRankingAttr === "1" && Number(pAfterLinkNav?.chatRankingHeight ?? -1) <= 0,

@@ -296,7 +296,16 @@ LIVE_AUTO_SETUP_JS = r"""
     Array.from(document.querySelectorAll('button')).find((b) => {
       if (!isVisible(b)) return false;
       const t = (b.innerText || b.textContent || '').replace(/\s+/g, '');
-      return t.includes('설치없이일반화질시청') || (t.includes('설치없이') && t.includes('일반화질'));
+      const tLow = t.toLowerCase();
+      return (
+        t.includes('설치없이일반화질시청') ||
+        (t.includes('설치없이') && t.includes('일반화질')) ||
+        (tLow.includes('without') && tLow.includes('install')) ||
+        tLow.includes('standardquality') ||
+        tLow.includes('normalquality') ||
+        tLow.includes('watchinstandard') ||
+        tLow.includes('watchinnormal')
+      );
     }) || null;
 
   const isAdOrPreviewVideo = (v) =>
@@ -364,9 +373,9 @@ LIVE_AUTO_SETUP_JS = r"""
       if (window.__chzzkAutoLiveToken !== token) { stop('superseded'); return; }
       if (userInteracted) { stop('user_interacted'); return; }
       const now = Date.now();
-      if (now - startedAt > 20000) { stop('timeout'); return; }
+      if (now - startedAt > 30000) { stop('timeout'); return; }
 
-      // 1. Click "설치없이 일반 화질 시청" if visible
+      // 1. Click "설치없이 일반 화질 시청" (or English equivalent) if visible
       const normalBtn = findNormalQualityBtn();
       const normalPromptVisible = Boolean(normalBtn);
       if (normalBtn && !window.__chzzkAutoLiveState.normalClicked && now - lastNormalTs >= 300) {
@@ -382,7 +391,11 @@ LIVE_AUTO_SETUP_JS = r"""
       // 2. Unmute player if muted (either saved muted setting or autoplay fallback)
       const volBtn = document.querySelector('button.pzp-pc-volume-button, button.pzp-volume-button');
       const volLabel = volBtn ? normText(volBtn) : '';
-      const btnSaysUnmute = volLabel.includes('음소거해제') || volLabel.includes('소리켜기');
+      const volLabelLow = volLabel.toLowerCase();
+      const btnSaysUnmute =
+        volLabel.includes('음소거해제') ||
+        volLabel.includes('소리켜기') ||
+        volLabelLow.includes('unmute');
       const isMuted = Boolean(btnSaysUnmute || (activeVideo && activeVideo.muted));
 
       if (isMuted && now - lastUnmuteTs >= 300 && window.__chzzkAutoLiveState.unmuteClicks < 12) {
@@ -403,21 +416,48 @@ LIVE_AUTO_SETUP_JS = r"""
         return;
       }
 
-      // 3. Switch to "넓은 화면" mode once video readyState >= 2
+      // 3. Switch to "넓은 화면" (Wide) mode once video readyState >= 2
       let isWide = false;
       if (activeVideo && activeVideo.readyState >= 2) {
+        const headerEl = document.querySelector('header');
+        const headerHidden = Boolean(!headerEl || !isVisible(headerEl));
+        const asideLarge = Boolean(document.querySelector('#aside-chatting[class*="_is_large_"]'));
         const wideBtn =
           document.querySelector('button.pzp-pc-viewmode-button, button.pzp-viewmode-button') ||
           Array.from(document.querySelectorAll('button')).find((b) => {
             if (!isVisible(b)) return false;
             const t = normText(b);
-            return t.includes('넓은화면') || t.includes('좁은화면');
+            const tLow = t.toLowerCase();
+            return (
+              t.includes('넓은화면') ||
+              t.includes('좁은화면') ||
+              tLow.includes('wide') ||
+              tLow.includes('narrow') ||
+              tLow.includes('defaultview') ||
+              tLow.includes('theater')
+            );
           });
         if (wideBtn && isVisible(wideBtn)) {
           const label = normText(wideBtn);
-          if (label.includes('좁은화면') || label.includes('기본화면')) {
+          const labelLow = label.toLowerCase();
+          const isWideState =
+            label.includes('좁은화면') ||
+            label.includes('기본화면') ||
+            labelLow.includes('narrow') ||
+            labelLow.includes('default') ||
+            labelLow.includes('normal') ||
+            labelLow.includes('exitwide') ||
+            asideLarge ||
+            headerHidden;
+          const isNotWideBtn =
+            label.includes('넓은화면') ||
+            labelLow === 'wide' ||
+            labelLow.includes('widescreen') ||
+            labelLow.includes('wideview') ||
+            labelLow.includes('theater');
+          if (isWideState && (!isNotWideBtn || headerHidden)) {
             isWide = true;
-          } else if (label.includes('넓은화면') && now - lastWideTs >= 450 && window.__chzzkAutoLiveState.wideClicks < 6) {
+          } else if (isNotWideBtn && now - lastWideTs >= 450 && window.__chzzkAutoLiveState.wideClicks < 6) {
             wideBtn.click();
             window.__chzzkAutoLiveState.wideClicks += 1;
             lastWideTs = now;
