@@ -320,7 +320,7 @@ class FilterEngineTests(unittest.TestCase):
     def test_uptime_filter(self) -> None:
         from datetime import datetime
 
-        now_ts = datetime.strptime("2026-12-05 14:30:00", "%Y-%m-%d %H:%M:%S").timestamp()
+        now_ts = datetime(2026, 12, 5, 14, 30, 0, tzinfo=KST).timestamp()
         streams = _make_sample_streams()
         # Uptimes at 14:30:00 -> 103(14:00)=30m, 102(12:30)=120m, 104(11:00)=210m, 101(10:00)=270m
         max_30 = apply_filters_and_sort(streams, uptime_max_minutes=30, now_ts=now_ts)
@@ -593,7 +593,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
         self.assertEqual(choose_fetch_strategy(0, 50, 240), "popular")
         self.assertEqual(choose_fetch_strategy(0, None, 240), "latest")
 
-        now_dt = datetime(2026, 12, 5, 20, 0, 0)
+        now_dt = datetime(2026, 12, 5, 20, 0, 0, tzinfo=KST)
         now_ts = now_dt.timestamp()
 
         def _raw_item(lid: int, minutes_ago: int, viewers: int, cat: str = "GAME") -> dict:
