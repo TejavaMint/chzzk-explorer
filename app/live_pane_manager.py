@@ -344,6 +344,8 @@ LIVE_AUTO_SETUP_JS = r"""
     let lastNormalTs = 0;
     let lastWideTs = 0;
     let lastUnmuteTs = 0;
+    let lastPlayTs = 0;
+    let playAttempts = 0;
     const startedAt = Date.now();
     const minRunMs = Number(opts.minRunMs ?? window.__chzzkAutoLiveMinRunMs ?? 0);
     let timer = null;
@@ -414,6 +416,27 @@ LIVE_AUTO_SETUP_JS = r"""
           activeVideo.play().catch(() => {});
         }
         return;
+      }
+
+      // 2b. Resume playback if main live video stalled in paused state (e.g. autoplay policy after navigation)
+      if (activeVideo && activeVideo.paused && now - lastPlayTs >= 600 && playAttempts < 8) {
+        lastPlayTs = now;
+        playAttempts += 1;
+        stableSince = 0;
+        const playBtn = document.querySelector('button.pzp-pc-playback-switch, button.pzp-playback-switch');
+        const playLabel = playBtn ? normText(playBtn).toLowerCase() : '';
+        if (playBtn && isVisible(playBtn) && (playLabel.includes('재생') || playLabel.includes('play'))) {
+          playBtn.click();
+        }
+        const playPromise = activeVideo.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch(() => {
+            try {
+              activeVideo.muted = true;
+              activeVideo.play().catch(() => {});
+            } catch {}
+          });
+        }
       }
 
       // 3. Switch to "넓은 화면" (Wide) mode once video readyState >= 2

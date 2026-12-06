@@ -5224,6 +5224,12 @@
         headerHidden: pAfterLinkNav?.headerVis === false,
         cleanbotOff: pAfterLinkNav?.cleanbot === "false",
         rankingStillHidden: pAfterLinkNav?.hideChatRankingAttr === "1" && Number(pAfterLinkNav?.chatRankingHeight ?? -1) <= 0,
+        stoppedReason: pAfterLinkNav?.auto?.stoppedReason || "",
+        rebroadcastTriggers: Number(pAfterLinkNav?.rebroadcastTriggers || 0),
+        vbAria: pAfterLinkNav?.vbAria || "",
+        wideAria: pAfterLinkNav?.wideAria || "",
+        video: pAfterLinkNav?.video || null,
+        url: pAfterLinkNav?.url || "",
       };
 
       if (hideRankingToggleEl) {
