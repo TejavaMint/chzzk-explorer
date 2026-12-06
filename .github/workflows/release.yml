@@ -87,7 +87,7 @@ jobs:
           if (Test-Path $outJson) {
             $data = Get-Content $outJson -Raw -Encoding utf8 | ConvertFrom-Json
             Write-Output "STATUS=$($data.status)"
-            Write-Output "READY=$($data.steps.ready)"
+            Write-Output "UI_READY=$($data.steps.ui_ready)"
             Write-Output "COOKIES_OK=$($data.steps.cookies_ok)"
             Write-Output "DATE_FILTER_OK=$($data.steps.date_filter_ok)"
             Write-Output "CATEGORY_MODAL_OK=$($data.steps.category_modal_ok)"
@@ -123,7 +123,9 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          $repo = "${{ github.repository }}"
           $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
           $shaLine = (Get-Content "release_assets\SHA256SUMS.txt" -Raw).Trim()
           $notes = @(
@@ -142,10 +144,10 @@ jobs:
           ) -join "`n"
           $notes | Set-Content -Path "release_notes.md" -Encoding utf8
 
-          gh release view $tag *> $null
+          gh release view $tag --repo $repo *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag "release_assets\ChzzkExplorer.exe" "release_assets\SHA256SUMS.txt" --clobber
-            gh release edit $tag --title "CHZZK Explorer $tag" --notes-file "release_notes.md"
+            gh release upload $tag "release_assets\ChzzkExplorer.exe" "release_assets\SHA256SUMS.txt" --repo $repo --clobber
+            gh release edit $tag --repo $repo --title "CHZZK Explorer $tag" --notes-file "release_notes.md"
           } else {
-            gh release create $tag "release_assets\ChzzkExplorer.exe" "release_assets\SHA256SUMS.txt" --title "CHZZK Explorer $tag" --notes-file "release_notes.md"
+            gh release create $tag "release_assets\ChzzkExplorer.exe" "release_assets\SHA256SUMS.txt" --repo $repo --title "CHZZK Explorer $tag" --notes-file "release_notes.md"
           }
