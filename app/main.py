@@ -41,7 +41,7 @@ from app.storage import (
 )
 
 
-APP_VERSION = "v1.06"
+APP_VERSION = "v1.07"
 GITHUB_REPO = "TejavaMint/chzzk-explorer"
 GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -377,6 +377,8 @@ class Api:
         self._stats_enrich_lock = threading.Lock()
         self._stats_enrich_cancel: threading.Event | None = None
         self._stats_enrich_job_id = 0
+        self._stats_enrich_targets: set[str] = set()
+        self._stats_failed_until: dict[str, float] = {}
         self._stats_enrich_state: dict[str, Any] = {
             "running": False,
             "done": 0,
@@ -601,6 +603,10 @@ class Api:
         max_v = _parse_optional_int(max_viewers)
         max_up = _parse_optional_int(max_uptime_minutes)
         strategy = choose_fetch_strategy(min_v, max_v, max_up)
+
+        if force_replace:
+            with self._stats_enrich_lock:
+                self._stats_failed_until.clear()
 
         with self._fetch_lock:
             if self._cancel_event is not None:
@@ -933,6 +939,8 @@ class Api:
                 cid = str(item.get("channelId") or "").strip()
                 if not cid or cid in seen_missing:
                     continue
+                if self._is_stats_failed_cooled_down(cid, now_ts):
+                    continue
                 if self._stats_entry_needs_refresh(stats_snapshot.get(cid), item.get("liveId"), now_ts=now_ts):
                     seen_missing.add(cid)
                     missing_stats_cids.append(cid)
@@ -1051,6 +1059,10 @@ class Api:
             return True
         return False
 
+    def _is_stats_failed_cooled_down(self, cid: str, now_ts: float) -> bool:
+        with self._stats_enrich_lock:
+            return float(self._stats_failed_until.get(cid, 0.0)) > now_ts
+
     def _find_stream_stats_meta(self, channel_ids: list[str] | set[str]) -> dict[str, dict[str, Any]]:
         wanted = {str(c or "").strip() for c in channel_ids if c}
         meta: dict[str, dict[str, Any]] = {}
@@ -1068,8 +1080,12 @@ class Api:
                         lid = int(item.get("liveId") or 0)
                     except (TypeError, ValueError):
                         lid = 0
-                    open_ts = _parse_open_timestamp(str(item.get("openDate") or "")) or 0.0
-                    meta[cid] = {"liveId": max(0, lid), "openTimestamp": float(open_ts)}
+                    raw_ots = item.get("openTimestamp")
+                    if isinstance(raw_ots, (int, float)) and not isinstance(raw_ots, bool) and raw_ots > 0:
+                        open_ts = float(raw_ots)
+                    else:
+                        open_ts = float(_parse_open_timestamp(str(item.get("openDate") or "")) or 0.0)
+                    meta[cid] = {"liveId": max(0, lid), "openTimestamp": open_ts}
                     if len(meta) >= len(wanted):
                         return meta
         return meta
@@ -1090,15 +1106,15 @@ class Api:
             cached = stats_snapshot.get(cid)
             if cached:
                 copied = dict(item)
+                upd_at = float(cached.get("updatedAt") or 0.0)
+                c_lid = int(cached.get("liveId") or 0)
+                copied["statsUpdatedAt"] = upd_at
+                copied["statsLiveId"] = c_lid
                 if copied.get("followerCount") is None and cached.get("followerCount") is not None:
                     copied["followerCount"] = cached["followerCount"]
                 if copied.get("totalLiveHours") is None and cached.get("totalLiveHours") is not None:
                     base_h = cached["totalLiveHours"]
-                    upd_at = float(cached.get("updatedAt") or 0.0)
-                    c_lid = int(cached.get("liveId") or 0)
                     copied["baseTotalLiveHours"] = base_h
-                    copied["statsUpdatedAt"] = upd_at
-                    copied["statsLiveId"] = c_lid
                     copied["totalLiveHours"] = cls._compute_effective_total_hours(
                         base_h,
                         upd_at,
@@ -1204,16 +1220,29 @@ class Api:
         return None
 
     def _start_stats_enrichment(self, channel_ids: list[str], mode: str = "visible") -> dict[str, Any]:
-        unique_cids = list(dict.fromkeys(str(c or "").strip() for c in channel_ids if CHANNEL_ID_RE.match(str(c or "").strip())))
-        if not unique_cids:
+        raw_unique_cids = list(
+            dict.fromkeys(str(c or "").strip() for c in channel_ids if CHANNEL_ID_RE.match(str(c or "").strip()))
+        )
+        if not raw_unique_cids:
             return {"started": False, "running": False, "done": 0, "total": 0}
+        now_ts = time.time()
         with self._stats_enrich_lock:
+            unique_cids = [c for c in raw_unique_cids if float(self._stats_failed_until.get(c, 0.0)) <= now_ts]
+            if not unique_cids:
+                return {"started": False, **dict(self._stats_enrich_state)}
+            if self._stats_enrich_state.get("running"):
+                active_mode = str(self._stats_enrich_state.get("mode") or "")
+                if mode == "visible" and active_mode == "filter":
+                    return {"started": False, **dict(self._stats_enrich_state)}
+                if active_mode == mode and set(unique_cids).issubset(self._stats_enrich_targets):
+                    return {"started": False, **dict(self._stats_enrich_state)}
             if self._stats_enrich_cancel is not None:
                 self._stats_enrich_cancel.set()
             cancel_ev = threading.Event()
             self._stats_enrich_cancel = cancel_ev
             self._stats_enrich_job_id += 1
             job_id = self._stats_enrich_job_id
+            self._stats_enrich_targets = set(unique_cids)
             self._stats_enrich_state = {
                 "running": True,
                 "done": 0,
@@ -1223,29 +1252,39 @@ class Api:
         self._push_js_event("__onStatsEnrichProgress", dict(self._stats_enrich_state))
 
         def _worker() -> None:
+            last_disk_flush_mono = time.monotonic()
+
             def _on_batch(batch_map: dict[str, dict[str, Any]], done: int, total: int) -> None:
+                nonlocal last_disk_flush_mono
                 if cancel_ev.is_set():
                     return
                 batch_now = time.time()
                 stream_meta = self._find_stream_stats_meta(list(batch_map.keys()))
                 persist_map: dict[str, dict[str, Any]] = {}
                 ui_updates: dict[str, dict[str, Any]] = {}
+                failed_cids: list[str] = []
+                succeeded_cids: list[str] = []
                 for raw_cid, raw_st in batch_map.items():
                     cid_s = str(raw_cid or "").strip()
                     if not cid_s or not isinstance(raw_st, dict):
                         continue
+                    f_val = raw_st.get("followerCount")
+                    base_h = raw_st.get("totalLiveHours")
+                    if f_val is None and base_h is None:
+                        failed_cids.append(cid_s)
+                        continue
+                    succeeded_cids.append(cid_s)
                     s_meta = stream_meta.get(cid_s) or {}
                     s_lid = int(s_meta.get("liveId") or 0)
                     s_ots = float(s_meta.get("openTimestamp") or 0.0)
-                    base_h = raw_st.get("totalLiveHours")
                     persist_map[cid_s] = {
-                        "followerCount": raw_st.get("followerCount"),
+                        "followerCount": f_val,
                         "totalLiveHours": base_h,
                         "liveId": s_lid,
                         "openTimestamp": s_ots,
                     }
                     ui_updates[cid_s] = {
-                        "followerCount": raw_st.get("followerCount"),
+                        "followerCount": f_val,
                         "baseTotalLiveHours": base_h,
                         "totalLiveHours": self._compute_effective_total_hours(
                             base_h,
@@ -1257,12 +1296,24 @@ class Api:
                         "statsUpdatedAt": batch_now,
                         "statsLiveId": s_lid,
                     }
-                try:
-                    self._storage.upsert_channel_stats(persist_map, now_ts=batch_now)
-                except OSError:
-                    pass
-                self._apply_stats_updates_to_memory(ui_updates)
-                self._push_js_event("__onChannelStatsUpdated", ui_updates)
+                if failed_cids or succeeded_cids:
+                    with self._stats_enrich_lock:
+                        for fcid in failed_cids:
+                            self._stats_failed_until[fcid] = batch_now + 300.0
+                        for scid in succeeded_cids:
+                            self._stats_failed_until.pop(scid, None)
+                if persist_map:
+                    try:
+                        self._storage.upsert_channel_stats(persist_map, now_ts=batch_now, persist=False)
+                        now_mono = time.monotonic()
+                        if (now_mono - last_disk_flush_mono) >= 5.0:
+                            self._storage.flush_stats_cache()
+                            last_disk_flush_mono = now_mono
+                    except OSError:
+                        pass
+                if ui_updates:
+                    self._apply_stats_updates_to_memory(ui_updates)
+                    self._push_js_event("__onChannelStatsUpdated", ui_updates)
                 prog_snap: dict[str, Any] | None = None
                 with self._stats_enrich_lock:
                     if job_id == self._stats_enrich_job_id:
@@ -1282,10 +1333,15 @@ class Api:
             except Exception:
                 pass
             finally:
+                try:
+                    self._storage.flush_stats_cache()
+                except OSError:
+                    pass
                 fin_snap: dict[str, Any] | None = None
                 with self._stats_enrich_lock:
                     if job_id == self._stats_enrich_job_id:
                         self._stats_enrich_state["running"] = False
+                        self._stats_enrich_targets.clear()
                         fin_snap = dict(self._stats_enrich_state)
                 if fin_snap is not None:
                     self._push_js_event("__onStatsEnrichProgress", fin_snap)
@@ -1323,7 +1379,10 @@ class Api:
                     "statsUpdatedAt": upd_at,
                     "statsLiveId": c_lid,
                 }
-            if self._stats_entry_needs_refresh(entry, s_lid, now_ts=now_ts):
+            if (
+                not self._is_stats_failed_cooled_down(cid, now_ts)
+                and self._stats_entry_needs_refresh(entry, s_lid, now_ts=now_ts)
+            ):
                 missing.append(cid)
         if missing:
             self._start_stats_enrichment(missing, mode="visible")
@@ -2274,7 +2333,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("blueAccentApplied") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("themeRestoredDark") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("accentRestoredGreen") is True
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.06"
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.07"
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("loginModalSubRemoved") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusHiddenBefore") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusVisibleAfter") is True

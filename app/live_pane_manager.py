@@ -33,8 +33,8 @@ html[data-chzzk-hide-chat-ranking="1"] aside > div:has(> strong[class*="_ranking
 html[data-chzzk-hide-chat-ranking="1"] aside > div:has(> div > button[aria-label*="랭킹"]),
 html[data-chzzk-hide-chat-ranking="1"] aside#aside-chatting > div:has(button[aria-label*="랭킹"]),
 html[data-chzzk-hide-chat-ranking="1"] aside > div[class*="live_chatting_ranking"],
-html[data-chzzk-hide-chat-ranking="1"] div:has(> button[class*="_ranking_button_"]),
-html[data-chzzk-hide-chat-ranking="1"] div:has(> strong[class*="_ranking_"]) {
+html[data-chzzk-hide-chat-ranking="1"] aside#aside-chatting div:has(> button[class*="_ranking_button_"]),
+html[data-chzzk-hide-chat-ranking="1"] aside#aside-chatting div:has(> strong[class*="_ranking_"]) {
   display: none !important;
 }
 """.strip()
@@ -211,26 +211,35 @@ LIVE_AUTO_SETUP_JS = r"""
   const normText = (el) =>
     ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || el.textContent || '')).replace(/\s+/g, '');
 
-  const findNormalQualityBtn = () =>
-    Array.from(document.querySelectorAll('button')).find((b) => {
-      if (!isVisible(b)) return false;
-      const t = (b.innerText || b.textContent || '').replace(/\s+/g, '');
+  const findNormalQualityBtn = () => {
+    const scopeBtns = document.querySelectorAll(
+      '#live_player_layout button, .pzp button, [class*="live_information"] button, [role="dialog"] button'
+    );
+    for (let i = 0; i < scopeBtns.length; i++) {
+      const b = scopeBtns[i];
+      const t = (b.textContent || '').replace(/\s+/g, '');
       const tLow = t.toLowerCase();
-      return (
+      const matched =
         t.includes('설치없이일반화질시청') ||
         (t.includes('설치없이') && t.includes('일반화질')) ||
         (tLow.includes('without') && tLow.includes('install')) ||
         tLow.includes('standardquality') ||
         tLow.includes('normalquality') ||
         tLow.includes('watchinstandard') ||
-        tLow.includes('watchinnormal')
-      );
-    }) || null;
+        tLow.includes('watchinnormal');
+      if (matched && isVisible(b)) return b;
+    }
+    return null;
+  };
 
   const isAdOrPreviewVideo = (v) =>
     Boolean(v.closest('#midAdPlayerWrapper, [id*="AdPlayer"], [class*="preview"], [class*="hover"]'));
 
   const findMainLiveVideo = () => {
+    const quick = document.querySelector('#live_player_layout video, .pzp-pc__video video, .pzp video');
+    if (quick && !isAdOrPreviewVideo(quick) && quick.readyState >= 1) {
+      return quick;
+    }
     const pzpVideos = Array.from(
       document.querySelectorAll('#live_player_layout video, .pzp-pc__video video, .pzp video')
     ).filter((v) => !isAdOrPreviewVideo(v) && isVisible(v));
@@ -487,6 +496,18 @@ LIVE_AUTO_SETUP_JS = r"""
       return;
     }
 
+    // Fast path during healthy active playback: avoid button DOM queries and reflows
+    if (
+      lastVideoEl &&
+      lastVideoEl.isConnected &&
+      !lastVideoEl.ended &&
+      lastVideoEl.readyState >= 2 &&
+      !lastVideoEl.paused
+    ) {
+      offlineTicks = 0;
+      return;
+    }
+
     const normalBtn = findNormalQualityBtn();
     const mainVideo = findMainLiveVideo();
     if (!normalBtn && (!mainVideo || mainVideo.ended || mainVideo.readyState === 0)) {
@@ -521,7 +542,7 @@ LIVE_AUTO_SETUP_JS = r"""
       }
     } catch {}
     window.__chzzkRunAutoLiveSetup({ minRunMs: 0, isRebroadcast: true });
-  }, 1500);
+  }, 3000);
 })();
 """
 
@@ -956,6 +977,9 @@ LIVE_LATENCY_MONITOR_JS = r"""
   let reloadRequestedAt = 0;
   let localClockOffsetMs = null;
   let lastTrackedVideo = null;
+  let cachedVideo = null;
+  let lastPostedSig = '';
+  let lastPostedAt = 0;
   const latWindow = [];
 
   const getServerNowMs = () => {
@@ -990,10 +1014,21 @@ LIVE_LATENCY_MONITOR_JS = r"""
   }
 
   const getActiveVideo = () => {
+    if (
+      cachedVideo &&
+      cachedVideo.isConnected &&
+      !cachedVideo.closest('#midAdPlayerWrapper, [id*="AdPlayer"]') &&
+      cachedVideo.readyState >= 2
+    ) {
+      return cachedVideo;
+    }
     const all = Array.from(document.querySelectorAll('video')).filter(
       (v) => !v.closest('#midAdPlayerWrapper, [id*="AdPlayer"]')
     );
-    if (!all.length) return null;
+    if (!all.length) {
+      cachedVideo = null;
+      return null;
+    }
     const scored = all.map((v) => {
       const r = v.getBoundingClientRect();
       const vis = r.width > 0 && r.height > 0 ? 1 : 0;
@@ -1004,7 +1039,8 @@ LIVE_LATENCY_MONITOR_JS = r"""
       return { v, score: (inPzp * 1e10) + (vis * 1e9) + (playing * 1e8) + (ready * 1e7) + area };
     });
     scored.sort((a, b) => b.score - a.score);
-    return scored[0].v;
+    cachedVideo = scored[0].v;
+    return cachedVideo;
   };
 
   const getVideoBufferAhead = (v) => {
@@ -1024,7 +1060,10 @@ LIVE_LATENCY_MONITOR_JS = r"""
       for (let i = 0; i < v.textTracks.length; i++) {
         const track = v.textTracks[i];
         if (!track) continue;
-        const cues = track.activeCues || track.cues;
+        const metaHint = String(track.label || track.id || '').toLowerCase();
+        if (track.kind !== 'metadata' && !metaHint.includes('nmss')) {
+          continue;
+        }
         if (track.mode === 'disabled') {
           try { track.mode = 'hidden'; } catch {}
         }
@@ -1034,7 +1073,7 @@ LIVE_LATENCY_MONITOR_JS = r"""
           const cue = active[j];
           const rawText = String(cue?.text || cue?.value?.data || '');
           if (!rawText) continue;
-          if (!rawText.includes('ingest-utc') && !String(track.label || track.id || '').includes('nmss')) {
+          if (!rawText.includes('ingest-utc') && !metaHint.includes('nmss')) {
             continue;
           }
           const m = rawText.match(/ingest-utc["']?\s*[:=]\s*["']?([0-9.]{10,16})/i);
@@ -1055,7 +1094,6 @@ LIVE_LATENCY_MONITOR_JS = r"""
           }
         }
         if (bestUtcMs !== null) break;
-        void cues;
       }
       if (bestUtcMs !== null) {
         const diffSec = (getServerNowMs() - bestUtcMs) / 1000;
@@ -1118,16 +1156,7 @@ LIVE_LATENCY_MONITOR_JS = r"""
       }
     } catch {}
 
-    // 2. Direct LL-HLS textTrack metadata (com.navercorp.nmss.timestamp / ingest-utc) + server clock
-    if (latencySec === null) {
-      const trackSec = readIngestTimestampFromTracks(v);
-      if (typeof trackSec === 'number') {
-        latencySec = trackSec;
-        source = 'pdt';
-      }
-    }
-
-    // 3. Direct srcObject._getLiveLatency() (bypasses encodingTrack bug in __getLiveInfo)
+    // 2. Direct srcObject._getLiveLatency() (bypasses encodingTrack bug in __getLiveInfo)
     if (latencySec === null) {
       try {
         if (v.srcObject && typeof v.srcObject._getLiveLatency === 'function') {
@@ -1143,7 +1172,7 @@ LIVE_LATENCY_MONITOR_JS = r"""
       } catch {}
     }
 
-    // 4. Millisecond startDate on active corePlayer + server clock
+    // 3. Millisecond startDate on active corePlayer + server clock
     if (latencySec === null) {
       try {
         const core = v._corePlayer || v.__corePlayer;
@@ -1160,7 +1189,7 @@ LIVE_LATENCY_MONITOR_JS = r"""
       } catch {}
     }
 
-    // 5. Fallback: window.__getPlayerPdt() compensated by CHZZK server clock offset
+    // 4. window.__getPlayerPdt() compensated by CHZZK server clock offset
     if (latencySec === null) {
       try {
         if (typeof window.__getPlayerPdt === 'function') {
@@ -1176,6 +1205,15 @@ LIVE_LATENCY_MONITOR_JS = r"""
           }
         }
       } catch {}
+    }
+
+    // 5. Last resort: LL-HLS metadata textTracks (com.navercorp.nmss.timestamp / ingest-utc) + server clock
+    if (latencySec === null) {
+      const trackSec = readIngestTimestampFromTracks(v);
+      if (typeof trackSec === 'number') {
+        latencySec = trackSec;
+        source = 'pdt';
+      }
     }
 
     // Never fall back to <video> bufAhead as fake latency; keep '--' until real latency is measured.
@@ -1208,9 +1246,16 @@ LIVE_LATENCY_MONITOR_JS = r"""
       playbackRate: rate,
     };
     window.__chzzkLatencyState = payload;
-    try {
-      window.chrome?.webview?.postMessage(JSON.stringify(payload));
-    } catch {}
+    const roundedLat = typeof metrics.latencySec === 'number' ? metrics.latencySec.toFixed(1) : '';
+    const sig = `${roundedLat}|${metrics.source || ''}|${catchingUp ? 1 : 0}|${rate}`;
+    const nowMs = Date.now();
+    if (sig !== lastPostedSig || catchingUp || (nowMs - lastPostedAt) >= 10000) {
+      lastPostedSig = sig;
+      lastPostedAt = nowMs;
+      try {
+        window.chrome?.webview?.postMessage(JSON.stringify(payload));
+      } catch {}
+    }
   };
 
   const stopSmooth = () => {
@@ -1407,7 +1452,7 @@ LIVE_LATENCY_MONITOR_JS = r"""
     } else {
       highConsecutive = 0;
     }
-  }, 1000);
+  }, 1500);
 
   postStats(readMetrics());
 })();
@@ -1538,6 +1583,7 @@ def _make_empty_slot(index: int) -> dict[str, Any]:
         "detected_follow": None,
         "detected_notification": None,
         "latency_stats": None,
+        "_last_dispatched_lat_sig": None,
         "last_latency_reload_at": 0.0,
     }
 
@@ -1586,6 +1632,35 @@ class LivePaneManager:
         }
         self._slots: list[dict[str, Any]] = [_make_empty_slot(i) for i in range(MAX_LIVE_SLOTS)]
         self._event_refs: list[Any] = []
+        self._latency_dispatch_pending: dict[int, tuple[str, dict[str, Any]]] = {}
+        self._latency_dispatch_event = threading.Event()
+        self._latency_dispatch_started = False
+
+    def _ensure_latency_dispatcher_locked(self) -> None:
+        if not self._latency_dispatch_started:
+            self._latency_dispatch_started = True
+            threading.Thread(target=self._latency_dispatch_loop, daemon=True).start()
+
+    def _latency_dispatch_loop(self) -> None:
+        while True:
+            self._latency_dispatch_event.wait()
+            self._latency_dispatch_event.clear()
+            while True:
+                batch: list[tuple[int, str, dict[str, Any]]] = []
+                with self._lock:
+                    lat_cb = self._on_latency_stats
+                    if not self._latency_dispatch_pending:
+                        break
+                    for slot_i in sorted(self._latency_dispatch_pending.keys()):
+                        cid_i, stats_i = self._latency_dispatch_pending.pop(slot_i)
+                        batch.append((slot_i, cid_i, stats_i))
+                if lat_cb is None:
+                    break
+                for slot_i, cid_i, stats_i in batch:
+                    try:
+                        lat_cb(slot_i, cid_i, stats_i)
+                    except Exception:
+                        pass
 
     def set_window(self, window: Any) -> None:
         with self._lock:
@@ -2058,6 +2133,7 @@ class LivePaneManager:
         slot["detected_follow"] = None
         slot["detected_notification"] = None
         slot["latency_stats"] = None
+        slot["_last_dispatched_lat_sig"] = None
         slot["last_latency_reload_at"] = 0.0
 
     def set_slot_count(
@@ -2189,6 +2265,8 @@ class LivePaneManager:
                 slot["detected_follow"] = None
                 slot["detected_notification"] = None
                 slot["latency_stats"] = None
+                slot["_last_dispatched_lat_sig"] = None
+                self._latency_dispatch_pending.pop(idx, None)
                 slot["load_count"] += 1
         if out_of_range:
             return {
@@ -2247,6 +2325,8 @@ class LivePaneManager:
             if active and url:
                 slot["auto_setup_pending"] = True
                 slot["latency_stats"] = None
+                slot["_last_dispatched_lat_sig"] = None
+                self._latency_dispatch_pending.pop(idx, None)
         if not active or not url:
             return {"ok": False, "error": "활성화된 방송이 없습니다.", "state": self.get_state()}
 
@@ -2293,7 +2373,9 @@ class LivePaneManager:
             slot["detected_follow"] = None
             slot["detected_notification"] = None
             slot["latency_stats"] = None
+            slot["_last_dispatched_lat_sig"] = None
             slot["last_latency_reload_at"] = 0.0
+            self._latency_dispatch_pending.pop(idx, None)
             if self._fullscreen_slot == idx:
                 self._fullscreen_slot = None
 
@@ -2414,6 +2496,8 @@ class LivePaneManager:
                 slot["detected_follow"] = None
                 slot["detected_notification"] = None
                 slot["latency_stats"] = None
+                slot["_last_dispatched_lat_sig"] = None
+                self._latency_dispatch_pending.pop(idx, None)
             latency_cfg_json = json.dumps(self._latency_config)
             hide_ranking = self._hide_chat_ranking
             nav_cb = self._on_slot_navigated if channel_changed else None
@@ -2456,6 +2540,8 @@ class LivePaneManager:
                     slot["detected_follow"] = None
                     slot["detected_notification"] = None
                     slot["latency_stats"] = None
+                    slot["_last_dispatched_lat_sig"] = None
+                    self._latency_dispatch_pending.pop(idx, None)
                     nav_cb = self._on_slot_navigated
             if in_slot:
                 if core_obj is not None:
@@ -2735,14 +2821,25 @@ class LivePaneManager:
                 "catchingUp": bool(parsed.get("catchingUp", False)),
                 "playbackRate": rate_val,
             }
+            disp_sig = (
+                round(lat_val, 1) if lat_val is not None else None,
+                stats["source"],
+                stats["catchingUp"],
+                stats["playbackRate"],
+            )
+            should_dispatch = False
             with self._lock:
                 slot = self._slots[idx]
                 if not slot["active"] or slot["channel_id"] != cid:
                     return
                 slot["latency_stats"] = stats
-                lat_cb = self._on_latency_stats
-            if lat_cb is not None:
-                threading.Thread(target=lat_cb, args=(idx, cid, stats), daemon=True).start()
+                if self._on_latency_stats is not None and disp_sig != slot.get("_last_dispatched_lat_sig"):
+                    slot["_last_dispatched_lat_sig"] = disp_sig
+                    self._latency_dispatch_pending[idx] = (cid, stats)
+                    self._ensure_latency_dispatcher_locked()
+                    should_dispatch = True
+            if should_dispatch:
+                self._latency_dispatch_event.set()
         elif msg_type == "chzzk_latency_reload_needed":
             cid = str(parsed.get("channelId") or "").strip()
             if not cid:

@@ -71,7 +71,7 @@
       auto_disable_follow_notification: false,
       hide_chat_ranking: false,
     },
-    appVersion: "v1.06",
+    appVersion: "v1.07",
     updateInfo: null,
     pollGen: 0,
     settingsSeq: 0,
@@ -1457,7 +1457,7 @@
   function channelStatsNeedsRefresh(cachedEntry, item) {
     if (!cachedEntry) return true;
     if (
-      typeof cachedEntry.followerCount !== "number" ||
+      typeof cachedEntry.followerCount !== "number" &&
       typeof cachedEntry.baseTotalLiveHours !== "number"
     ) {
       return true;
@@ -1512,22 +1512,26 @@
     const fcEl = card.querySelector(".card-follower-count");
     if (fcEl) {
       if (typeof followerCount === "number" && followerCount >= 0) {
-        fcEl.textContent = `${formatNumber(followerCount)}명`;
-        fcEl.classList.remove("hidden");
+        const nextText = `${formatNumber(followerCount)}명`;
+        if (fcEl.textContent !== nextText) fcEl.textContent = nextText;
+        if (fcEl.classList.contains("hidden")) fcEl.classList.remove("hidden");
       } else {
-        fcEl.textContent = "";
-        fcEl.classList.add("hidden");
+        if (fcEl.textContent !== "") fcEl.textContent = "";
+        if (!fcEl.classList.contains("hidden")) fcEl.classList.add("hidden");
       }
     }
     const thEl = card.querySelector(".badge-total-hours");
     if (thEl) {
       if (typeof totalLiveHours === "number" && totalLiveHours >= 0) {
-        thEl.textContent = `${formatNumber(totalLiveHours)}시간`;
-        thEl.title = `누적 총 방송시간: ${formatNumber(totalLiveHours)}시간`;
-        thEl.classList.remove("hidden");
+        const hrsText = formatNumber(totalLiveHours);
+        const nextText = `${hrsText}시간`;
+        const nextTitle = `누적 총 방송시간: ${hrsText}시간`;
+        if (thEl.textContent !== nextText) thEl.textContent = nextText;
+        if (thEl.title !== nextTitle) thEl.title = nextTitle;
+        if (thEl.classList.contains("hidden")) thEl.classList.remove("hidden");
       } else {
-        thEl.textContent = "";
-        thEl.classList.add("hidden");
+        if (thEl.textContent !== "") thEl.textContent = "";
+        if (!thEl.classList.contains("hidden")) thEl.classList.add("hidden");
       }
     }
   }
@@ -1577,6 +1581,7 @@
 
   function scheduleVisibleStatsEnrichment(items) {
     if (state.smokeMode || !Array.isArray(items) || items.length === 0) return;
+    if (state.statsEnrichment?.running && state.statsEnrichment?.mode === "filter") return;
     const missingIds = [];
     const nowSec = Date.now() / 1000;
     for (let i = 0; i < items.length && missingIds.length < 60; i += 1) {
@@ -1584,8 +1589,7 @@
       if (!it || !it.channelId) continue;
       const cachedEntry = state.channelStats?.[it.channelId];
       const itemHasFresh =
-        typeof it.followerCount === "number" &&
-        typeof it.totalLiveHours === "number" &&
+        (typeof it.followerCount === "number" || typeof it.totalLiveHours === "number") &&
         Number(it.statsUpdatedAt || 0) > 0 &&
         nowSec - Number(it.statsUpdatedAt) <= CHANNEL_STATS_TTL_SEC &&
         (!(Number(it.liveId) > 0) || Number(it.statsLiveId || 0) === Number(it.liveId));
@@ -1640,7 +1644,7 @@
       clearTimeout(state.statsRequeryTimer);
       state.statsRequeryTimer = setTimeout(() => {
         runQuery({ skipAutoFetch: true, preserveScroll: true });
-      }, 300);
+      }, 1000);
     }
   };
 
@@ -2421,28 +2425,34 @@
             running: Boolean(res.statsEnrichment.running),
             done: Number(res.statsEnrichment.done) || 0,
             total: Number(res.statsEnrichment.total) || 0,
-            mode: String(state.statsEnrichment?.mode || ""),
+            mode: String(res.statsEnrichment.mode || state.statsEnrichment?.mode || ""),
           };
         }
         state.baseFilteredItems = Array.isArray(res.items) ? res.items : [];
+        const incomingStats = {};
         for (const it of state.baseFilteredItems) {
           if (it && it.channelId) {
             if (typeof it.followerCount === "number" || typeof it.totalLiveHours === "number") {
-              mergeChannelStatsMap({
-                [it.channelId]: {
-                  followerCount: it.followerCount,
-                  totalLiveHours: it.totalLiveHours,
-                },
-              });
+              incomingStats[it.channelId] = {
+                followerCount: it.followerCount,
+                baseTotalLiveHours: it.baseTotalLiveHours,
+                totalLiveHours: it.totalLiveHours,
+                statsUpdatedAt: it.statsUpdatedAt,
+                statsLiveId: it.statsLiveId,
+              };
             } else {
               const st = state.channelStats[it.channelId];
               if (st) {
                 if (typeof st.followerCount === "number") it.followerCount = st.followerCount;
+                if (typeof st.baseTotalLiveHours === "number") it.baseTotalLiveHours = st.baseTotalLiveHours;
                 if (typeof st.totalLiveHours === "number") it.totalLiveHours = st.totalLiveHours;
+                if (typeof st.statsUpdatedAt === "number") it.statsUpdatedAt = st.statsUpdatedAt;
+                if (typeof st.statsLiveId === "number") it.statsLiveId = st.statsLiveId;
               }
             }
           }
         }
+        mergeChannelStatsMap(incomingStats);
         applyLocalSearchAndSort({
           preserveScroll: Boolean(options.preserveScroll),
           reroll: Boolean(options.reroll),
@@ -4140,7 +4150,7 @@
     const autoCheckCb = $("autoCheckUpdateCheckbox");
     if (autoCheckCb) autoCheckCb.checked = Boolean(state.settings.auto_check_update);
     const versionBadge = $("appVersionBadge");
-    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.06";
+    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.07";
     syncCollapsedFilterSectionsUi();
     syncLiveSlotCountUi();
   }
@@ -4149,7 +4159,7 @@
     const statusEl = $("updateCheckStatus");
     if (!statusEl || !info) return;
     statusEl.innerHTML = "";
-    const version = state.appVersion || "v1.06";
+    const version = state.appVersion || "v1.07";
     if (info.checking) {
       statusEl.textContent = `업데이트 확인 중... (현재 ${version})`;
       statusEl.classList.remove("hidden");
@@ -4182,7 +4192,7 @@
   }
 
   async function runUpdateCheck({ silent = false } = {}) {
-    const version = state.appVersion || "v1.06";
+    const version = state.appVersion || "v1.07";
     const btn = $("checkUpdateBtn");
     if (btn) btn.disabled = true;
     renderUpdateStatusEl({ checking: true });
@@ -5559,7 +5569,7 @@
 
     const initial = await apiCall("get_initial_state");
     state.smokeMode = Boolean(initial.smokeMode);
-    state.appVersion = initial.appVersion || "v1.06";
+    state.appVersion = initial.appVersion || "v1.07";
     state.tagSetsMeta = initial.tagSets || {};
     state.lastKnownYmd = formatYmd(new Date());
     state.filters = { ...state.filters, ...(initial.filters || {}) };
@@ -5618,6 +5628,7 @@
     if (!state.smokeMode && !state.dateWatcherTimer) {
       state.dateWatcherTimer = setInterval(() => {
         applyDateRollover();
+        if (document.hidden) return;
         if (state.renderedCardsByChannel) {
           for (const card of state.renderedCardsByChannel.values()) {
             const item = card.__streamItem;
@@ -7272,7 +7283,7 @@
       loginModalSubRemoved: !document.querySelector("#loginModal .modal-sub"),
       updateStatusHiddenBefore,
       updateStatusVisibleAfter,
-      updateStatusHasVersion: updateStatusText.includes("v1.06"),
+      updateStatusHasVersion: updateStatusText.includes("v1.07"),
       autoUpdateDefault,
       autoUpdateAfterToggle,
       linkOpenModeLabels,

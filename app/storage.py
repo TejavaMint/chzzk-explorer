@@ -619,6 +619,7 @@ class AppStorage:
             "auth_encrypted": "",
         }
         self._stats_cache: dict[str, dict[str, Any]] = {}
+        self._stats_dirty: bool = False
         self.load()
         self._load_stats_cache()
 
@@ -658,10 +659,21 @@ class AppStorage:
             enc = raw.get("auth_encrypted")
             self._data["auth_encrypted"] = enc if isinstance(enc, str) else ""
 
-    def _atomic_write_json(self, target_path: Path, payload_obj: Any, prefix: str) -> None:
+    def _atomic_write_json(
+        self,
+        target_path: Path,
+        payload_obj: Any,
+        prefix: str,
+        *,
+        compact: bool = False,
+    ) -> None:
         with self._lock:
             target_path.parent.mkdir(parents=True, exist_ok=True)
-            serialized = json.dumps(payload_obj, ensure_ascii=False, indent=2)
+            serialized = (
+                json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":"))
+                if compact
+                else json.dumps(payload_obj, ensure_ascii=False, indent=2)
+            )
             fd, tmp_path = tempfile.mkstemp(
                 prefix=prefix,
                 suffix=".tmp",
@@ -752,7 +764,14 @@ class AppStorage:
             self._stats_cache = clean
 
     def _save_stats_cache(self) -> None:
-        self._atomic_write_json(self.stats_cache_path, self._stats_cache, "stats_")
+        self._atomic_write_json(self.stats_cache_path, self._stats_cache, "stats_", compact=True)
+        self._stats_dirty = False
+
+    def flush_stats_cache(self) -> None:
+        """Persist pending channel stats cache updates to disk if dirty."""
+        with self._lock:
+            if self._stats_dirty:
+                self._save_stats_cache()
 
     def get_channel_stats_snapshot(self, now_ts: float | None = None) -> dict[str, dict[str, Any]]:
         """Return all non-expired (<= 6h TTL) channel follower/hours entries."""
@@ -793,6 +812,8 @@ class AppStorage:
         self,
         updates: dict[str, dict[str, Any]],
         now_ts: float | None = None,
+        *,
+        persist: bool = True,
     ) -> dict[str, dict[str, Any]]:
         """Merge channel follower/total hours updates into the 6h persistent cache."""
         if not isinstance(updates, dict) or not updates:
@@ -844,6 +865,7 @@ class AppStorage:
                 changed = True
 
             if changed:
+                self._stats_dirty = True
                 if len(self._stats_cache) > _CHANNEL_STATS_MAX_ENTRIES:
                     sorted_items = sorted(
                         (
@@ -855,7 +877,8 @@ class AppStorage:
                         reverse=True,
                     )[:_CHANNEL_STATS_MAX_ENTRIES]
                     self._stats_cache = dict(sorted_items)
-                self._save_stats_cache()
+                if persist:
+                    self._save_stats_cache()
         return written
 
     def adjust_cached_follower_count(

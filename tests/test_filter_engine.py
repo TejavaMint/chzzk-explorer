@@ -686,7 +686,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
             self.assertEqual([x["liveId"] for x in fetched], [1, 2, 3, 4])
 
     def test_settings_persistence_and_browser_launch_helpers(self) -> None:
-        self.assertEqual(APP_VERSION, "v1.06")
+        self.assertEqual(APP_VERSION, "v1.07")
         free_port = _find_free_local_port()
         self.assertTrue(1 <= free_port <= 65535)
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2129,13 +2129,13 @@ class NormalizeAndStorageTests(unittest.TestCase):
             api = Api(storage=storage, smoke_mode=False)
 
             newer_payload = {
-                "tag_name": "v1.07",
-                "name": "CHZZK Explorer v1.07",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.07",
+                "tag_name": "v1.08",
+                "name": "CHZZK Explorer v1.08",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.08",
                 "assets": [
                     {
                         "name": "ChzzkExplorer.exe",
-                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.07/ChzzkExplorer.exe",
+                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.08/ChzzkExplorer.exe",
                     }
                 ],
             }
@@ -2143,12 +2143,12 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 upd = api.check_for_updates()
             self.assertTrue(upd["ok"])
             self.assertTrue(upd["hasUpdate"])
-            self.assertEqual(upd["latestVersion"], "v1.07")
+            self.assertEqual(upd["latestVersion"], "v1.08")
             self.assertTrue(upd["downloadUrl"].endswith("/ChzzkExplorer.exe"))
 
             same_payload = {
-                "tag_name": "v1.06",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.06",
+                "tag_name": "v1.07",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.07",
                 "assets": [],
             }
             with patch("app.main.requests.get", return_value=_MockResp(200, same_payload)):
@@ -2541,6 +2541,101 @@ class V105FeatureTests(unittest.TestCase):
             off_res = api._poll_live_notifications_once()
             self.assertEqual(off_res["items"], [])
             self.assertFalse(off_res["unread"])
+
+    def test_v107_cpu_stats_enrichment_compact_cache_and_live_optimizations(self) -> None:
+        from app.main import Api
+        from app.storage import AppStorage
+
+        # 1. CSS scoping & JS CPU optimizations
+        self.assertNotIn("\ndiv:has(", LIVE_CHAT_RANKING_CSS)
+        self.assertIn("aside#aside-chatting div:has(", LIVE_CHAT_RANKING_CSS)
+        self.assertIn("}, 3000);", LIVE_AUTO_SETUP_JS)
+        self.assertIn("lastVideoEl.isConnected", LIVE_AUTO_SETUP_JS)
+        self.assertIn("cachedVideo", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("track.kind !== 'metadata'", LIVE_LATENCY_MONITOR_JS)
+
+        read_metrics_src = LIVE_LATENCY_MONITOR_JS.split("const readMetrics = () => {", 1)[1].split(
+            "const postStats = (metrics) => {", 1
+        )[0]
+        self.assertLess(read_metrics_src.index("_getLiveLatency"), read_metrics_src.index("readIngestTimestampFromTracks"))
+        self.assertLess(read_metrics_src.index("__getPlayerPdt"), read_metrics_src.index("readIngestTimestampFromTracks"))
+
+        # 2. Compact deferred stats persistence (persist=False -> flush_stats_cache)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = Path(tmpdir) / "config.json"
+            storage = AppStorage(config_path=cfg)
+            storage.upsert_channel_stats({"ch_c": {"followerCount": 123, "totalLiveHours": 45, "liveId": 1}}, persist=False)
+            self.assertFalse(storage.stats_cache_path.exists())
+            storage.flush_stats_cache()
+            self.assertTrue(storage.stats_cache_path.exists())
+            raw_text = storage.stats_cache_path.read_text(encoding="utf-8")
+            self.assertNotIn("\n", raw_text)
+
+            # 3. _start_stats_enrichment non-cancellation + failed channel cooldown
+            api = Api(storage=storage, smoke_mode=True)
+            gate = threading.Event()
+            batch_calls: list[list[str]] = []
+
+            def _blocking_batch(cids, *, max_workers=4, cancel_event=None, batch_cb=None):
+                batch_calls.append(list(cids))
+                gate.wait(timeout=3.0)
+                if cancel_event and cancel_event.is_set():
+                    return {}
+                if batch_cb:
+                    batch_cb(
+                        {
+                            "ch_ok": {"followerCount": 500, "totalLiveHours": 10},
+                            "ch_fail": {"followerCount": None, "totalLiveHours": None},
+                        },
+                        len(cids),
+                        len(cids),
+                    )
+                return {}
+
+            api._client.fetch_channels_stats_batch = _blocking_batch  # type: ignore[method-assign]
+            try:
+                r1 = api._start_stats_enrichment(["ch_ok", "ch_fail"], mode="filter")
+                self.assertTrue(r1["started"])
+                # "visible" and duplicate "filter" subset must NOT cancel active "filter" job
+                r_vis = api._start_stats_enrichment(["ch_ok"], mode="visible")
+                self.assertFalse(r_vis["started"])
+                r_dup = api._start_stats_enrichment(["ch_ok"], mode="filter")
+                self.assertFalse(r_dup["started"])
+            finally:
+                gate.set()
+
+            for _ in range(40):
+                if not api._stats_enrich_state.get("running"):
+                    break
+                time.sleep(0.05)
+
+            self.assertEqual(len(batch_calls), 1)
+            self.assertTrue(api._is_stats_failed_cooled_down("ch_fail", time.time()))
+            r_retry_fail = api._start_stats_enrichment(["ch_fail"], mode="visible")
+            self.assertFalse(r_retry_fail["started"])
+
+        # 4. LivePaneManager coalescing latency dispatcher deduplicates identical signatures
+        lat_calls: list[tuple[int, str, float | None]] = []
+        lat_done = threading.Event()
+
+        def _on_lat(idx: int, cid: str, st: dict[str, Any]) -> None:
+            lat_calls.append((idx, cid, st.get("latencySec")))
+            if st.get("latencySec") == 2.5:
+                lat_done.set()
+
+        mgr = LivePaneManager(on_latency_stats=_on_lat)
+        with mgr._lock:
+            mgr._slots[0]["active"] = True
+            mgr._slots[0]["channel_id"] = "ch_lat_dedup"
+        msg_1a = json.dumps({"type": "chzzk_latency_stats", "channelId": "ch_lat_dedup", "latencySec": 1.21, "source": "liveInfo", "catchingUp": False, "playbackRate": 1.0})
+        msg_1b = json.dumps({"type": "chzzk_latency_stats", "channelId": "ch_lat_dedup", "latencySec": 1.24, "source": "liveInfo", "catchingUp": False, "playbackRate": 1.0})
+        msg_2 = json.dumps({"type": "chzzk_latency_stats", "channelId": "ch_lat_dedup", "latencySec": 2.50, "source": "liveInfo", "catchingUp": False, "playbackRate": 1.0})
+        mgr._handle_slot_web_message(0, msg_1a)
+        mgr._handle_slot_web_message(0, msg_1b)
+        mgr._handle_slot_web_message(0, msg_2)
+        self.assertTrue(lat_done.wait(timeout=2.0))
+        self.assertLessEqual(len(lat_calls), 2)
+        self.assertEqual(lat_calls[-1], (0, "ch_lat_dedup", 2.5))
 
 
 class LiveApiSmokeTests(unittest.TestCase):
