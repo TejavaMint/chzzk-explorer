@@ -71,7 +71,7 @@
       auto_disable_follow_notification: false,
       hide_chat_ranking: false,
     },
-    appVersion: "v1.05",
+    appVersion: "v1.06",
     updateInfo: null,
     pollGen: 0,
     settingsSeq: 0,
@@ -88,7 +88,7 @@
     followedNotifications: {},
     followPendingChannels: new Set(),
     channelStats: {},
-    liveNotifications: { items: [], seen_live_ids: [], unread: false },
+    liveNotifications: { items: [], unread: false },
     notifDropdownOpen: false,
     statsEnrichment: { running: false, done: 0, total: 0, mode: "" },
     statsEnrichTimer: null,
@@ -1440,6 +1440,40 @@
     );
   }
 
+  const CHANNEL_STATS_TTL_SEC = 6 * 3600;
+
+  function computeEffectiveTotalHours(baseHours, statsUpdatedAt, streamLiveId, cachedLiveId) {
+    if (typeof baseHours !== "number" || !Number.isFinite(baseHours)) return null;
+    const base = Math.max(0, Math.trunc(baseHours));
+    const sLid = Number(streamLiveId) || 0;
+    const cLid = Number(cachedLiveId) || 0;
+    if (sLid > 0 && cLid > 0 && sLid !== cLid) return base;
+    const upd = Number(statsUpdatedAt) || 0;
+    if (upd <= 0) return base;
+    const elapsedHours = Math.floor(Math.max(0, Date.now() / 1000 - upd) / 3600);
+    return base + elapsedHours;
+  }
+
+  function channelStatsNeedsRefresh(cachedEntry, item) {
+    if (!cachedEntry) return true;
+    if (
+      typeof cachedEntry.followerCount !== "number" ||
+      typeof cachedEntry.baseTotalLiveHours !== "number"
+    ) {
+      return true;
+    }
+    const upd = Number(cachedEntry.statsUpdatedAt) || 0;
+    if (upd > 0 && Date.now() / 1000 - upd > CHANNEL_STATS_TTL_SEC) {
+      return true;
+    }
+    const sLid = Number(item?.liveId) || 0;
+    const cLid = Number(cachedEntry.statsLiveId) || 0;
+    if (sLid > 0 && cLid !== sLid) {
+      return true;
+    }
+    return false;
+  }
+
   function resolveChannelStats(item) {
     if (!item || !item.channelId) return { followerCount: null, totalLiveHours: null };
     const cached = state.channelStats?.[item.channelId];
@@ -1449,12 +1483,26 @@
         : typeof item.followerCount === "number"
           ? item.followerCount
           : null;
-    const totalLiveHours =
-      typeof cached?.totalLiveHours === "number"
-        ? cached.totalLiveHours
-        : typeof item.totalLiveHours === "number"
-          ? item.totalLiveHours
-          : null;
+    let totalLiveHours = null;
+    if (typeof cached?.baseTotalLiveHours === "number") {
+      totalLiveHours = computeEffectiveTotalHours(
+        cached.baseTotalLiveHours,
+        cached.statsUpdatedAt,
+        item.liveId,
+        cached.statsLiveId
+      );
+    } else if (typeof cached?.totalLiveHours === "number") {
+      totalLiveHours = cached.totalLiveHours;
+    } else if (typeof item.baseTotalLiveHours === "number") {
+      totalLiveHours = computeEffectiveTotalHours(
+        item.baseTotalLiveHours,
+        item.statsUpdatedAt,
+        item.liveId,
+        item.statsLiveId
+      );
+    } else if (typeof item.totalLiveHours === "number") {
+      totalLiveHours = item.totalLiveHours;
+    }
     return { followerCount, totalLiveHours };
   }
 
@@ -1494,10 +1542,32 @@
       if (typeof entry.followerCount === "number" && Number.isFinite(entry.followerCount)) {
         next.followerCount = Math.max(0, Math.trunc(entry.followerCount));
       }
+      if (typeof entry.baseTotalLiveHours === "number" && Number.isFinite(entry.baseTotalLiveHours)) {
+        next.baseTotalLiveHours = Math.max(0, Math.trunc(entry.baseTotalLiveHours));
+      } else if (typeof entry.totalLiveHours === "number" && Number.isFinite(entry.totalLiveHours)) {
+        next.baseTotalLiveHours = Math.max(0, Math.trunc(entry.totalLiveHours));
+      }
       if (typeof entry.totalLiveHours === "number" && Number.isFinite(entry.totalLiveHours)) {
         next.totalLiveHours = Math.max(0, Math.trunc(entry.totalLiveHours));
       }
-      if (next.followerCount !== prev.followerCount || next.totalLiveHours !== prev.totalLiveHours) {
+      if (typeof entry.statsUpdatedAt === "number" && Number.isFinite(entry.statsUpdatedAt)) {
+        next.statsUpdatedAt = entry.statsUpdatedAt;
+      } else if (
+        typeof entry.baseTotalLiveHours === "number" ||
+        typeof entry.totalLiveHours === "number"
+      ) {
+        next.statsUpdatedAt = Date.now() / 1000;
+      }
+      if (typeof entry.statsLiveId === "number" && Number.isFinite(entry.statsLiveId)) {
+        next.statsLiveId = Math.max(0, Math.trunc(entry.statsLiveId));
+      }
+      if (
+        next.followerCount !== prev.followerCount ||
+        next.totalLiveHours !== prev.totalLiveHours ||
+        next.baseTotalLiveHours !== prev.baseTotalLiveHours ||
+        next.statsUpdatedAt !== prev.statsUpdatedAt ||
+        next.statsLiveId !== prev.statsLiveId
+      ) {
         state.channelStats[cid] = next;
         changed = true;
       }
@@ -1508,11 +1578,18 @@
   function scheduleVisibleStatsEnrichment(items) {
     if (state.smokeMode || !Array.isArray(items) || items.length === 0) return;
     const missingIds = [];
+    const nowSec = Date.now() / 1000;
     for (let i = 0; i < items.length && missingIds.length < 60; i += 1) {
       const it = items[i];
       if (!it || !it.channelId) continue;
-      const { followerCount, totalLiveHours } = resolveChannelStats(it);
-      if (followerCount === null || totalLiveHours === null) {
+      const cachedEntry = state.channelStats?.[it.channelId];
+      const itemHasFresh =
+        typeof it.followerCount === "number" &&
+        typeof it.totalLiveHours === "number" &&
+        Number(it.statsUpdatedAt || 0) > 0 &&
+        nowSec - Number(it.statsUpdatedAt) <= CHANNEL_STATS_TTL_SEC &&
+        (!(Number(it.liveId) > 0) || Number(it.statsLiveId || 0) === Number(it.liveId));
+      if (!itemHasFresh && channelStatsNeedsRefresh(cachedEntry, it)) {
         missingIds.push(it.channelId);
       }
     }
@@ -1538,7 +1615,10 @@
         const st = state.channelStats[it.channelId];
         if (st) {
           if (typeof st.followerCount === "number") it.followerCount = st.followerCount;
+          if (typeof st.baseTotalLiveHours === "number") it.baseTotalLiveHours = st.baseTotalLiveHours;
           if (typeof st.totalLiveHours === "number") it.totalLiveHours = st.totalLiveHours;
+          if (typeof st.statsUpdatedAt === "number") it.statsUpdatedAt = st.statsUpdatedAt;
+          if (typeof st.statsLiveId === "number") it.statsLiveId = st.statsLiveId;
         }
       }
     }
@@ -1547,8 +1627,12 @@
       const card = state.renderedCardsByChannel?.get(cid);
       if (card) {
         const curItem = card.__streamItem || { channelId: cid };
-        if (typeof entry.followerCount === "number") curItem.followerCount = entry.followerCount;
-        if (typeof entry.totalLiveHours === "number") curItem.totalLiveHours = entry.totalLiveHours;
+        const st = state.channelStats[cid] || {};
+        if (typeof st.followerCount === "number") curItem.followerCount = st.followerCount;
+        if (typeof st.baseTotalLiveHours === "number") curItem.baseTotalLiveHours = st.baseTotalLiveHours;
+        if (typeof st.totalLiveHours === "number") curItem.totalLiveHours = st.totalLiveHours;
+        if (typeof st.statsUpdatedAt === "number") curItem.statsUpdatedAt = st.statsUpdatedAt;
+        if (typeof st.statsLiveId === "number") curItem.statsLiveId = st.statsLiveId;
         updateCardStatsDom(card, curItem);
       }
     }
@@ -3478,7 +3562,6 @@
     if (!data || typeof data !== "object") return;
     state.liveNotifications = {
       items: Array.isArray(data.items) ? data.items : [],
-      seen_live_ids: Array.isArray(data.seen_live_ids) ? data.seen_live_ids : [],
       unread: state.notifDropdownOpen ? false : Boolean(data.unread),
     };
     if (state.notifDropdownOpen && data.unread) {
@@ -3496,9 +3579,19 @@
       closeNotifDropdown();
       return;
     }
-    const data = state.liveNotifications || { items: [], seen_live_ids: [], unread: false };
-    const items = Array.isArray(data.items) ? data.items : [];
-    const unread = Boolean(data.unread) && !state.notifDropdownOpen;
+    const data = state.liveNotifications || { items: [], unread: false };
+    const rawItems = Array.isArray(data.items) ? data.items : [];
+    const items = [...rawItems].sort((a, b) => {
+      const ta = Number(a?.openTimestamp) || (parseOpenTimestampMs(a?.openDate) / 1000) || 0;
+      const tb = Number(b?.openTimestamp) || (parseOpenTimestampMs(b?.openDate) / 1000) || 0;
+      if (ta > 0 && tb > 0 && ta !== tb) return tb - ta;
+      if ((ta > 0) !== (tb > 0)) return ta > 0 ? -1 : 1;
+      const la = Number(a?.liveId) || 0;
+      const lb = Number(b?.liveId) || 0;
+      if (la !== lb) return lb - la;
+      return String(a?.channelName || "").localeCompare(String(b?.channelName || ""), "ko");
+    });
+    const unread = Boolean(data.unread) && !state.notifDropdownOpen && items.length > 0;
     $("notifUnreadDot")?.classList.toggle("hidden", !unread);
 
     const listEl = $("notifList");
@@ -3548,11 +3641,11 @@
       titleEl.textContent = item.liveTitle || "(제목 없음)";
       body.appendChild(titleEl);
 
-      const dateText = normalizeNotificationDateLabel(item.dateLabel || item.openDate || item.createdAt);
-      if (dateText) {
+      const uptimeText = formatUptime(item.openDate);
+      if (uptimeText) {
         const dateEl = document.createElement("div");
         dateEl.className = "notif-item-date";
-        dateEl.textContent = dateText;
+        dateEl.textContent = uptimeText;
         body.appendChild(dateEl);
       }
 
@@ -4047,7 +4140,7 @@
     const autoCheckCb = $("autoCheckUpdateCheckbox");
     if (autoCheckCb) autoCheckCb.checked = Boolean(state.settings.auto_check_update);
     const versionBadge = $("appVersionBadge");
-    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.05";
+    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.06";
     syncCollapsedFilterSectionsUi();
     syncLiveSlotCountUi();
   }
@@ -4056,7 +4149,7 @@
     const statusEl = $("updateCheckStatus");
     if (!statusEl || !info) return;
     statusEl.innerHTML = "";
-    const version = state.appVersion || "v1.05";
+    const version = state.appVersion || "v1.06";
     if (info.checking) {
       statusEl.textContent = `업데이트 확인 중... (현재 ${version})`;
       statusEl.classList.remove("hidden");
@@ -4089,7 +4182,7 @@
   }
 
   async function runUpdateCheck({ silent = false } = {}) {
-    const version = state.appVersion || "v1.05";
+    const version = state.appVersion || "v1.06";
     const btn = $("checkUpdateBtn");
     if (btn) btn.disabled = true;
     renderUpdateStatusEl({ checking: true });
@@ -5466,7 +5559,7 @@
 
     const initial = await apiCall("get_initial_state");
     state.smokeMode = Boolean(initial.smokeMode);
-    state.appVersion = initial.appVersion || "v1.05";
+    state.appVersion = initial.appVersion || "v1.06";
     state.tagSetsMeta = initial.tagSets || {};
     state.lastKnownYmd = formatYmd(new Date());
     state.filters = { ...state.filters, ...(initial.filters || {}) };
@@ -5474,7 +5567,7 @@
     state.liveNotifications =
       initial.liveNotifications && typeof initial.liveNotifications === "object"
         ? initial.liveNotifications
-        : { items: [], seen_live_ids: [], unread: false };
+        : { items: [], unread: false };
     state.autoRefreshUnit = preferredUnitForSeconds(
       Number.parseInt(state.filters.auto_refresh_seconds, 10) || 60
     );
@@ -5523,7 +5616,24 @@
     }
 
     if (!state.smokeMode && !state.dateWatcherTimer) {
-      state.dateWatcherTimer = setInterval(() => applyDateRollover(), 30000);
+      state.dateWatcherTimer = setInterval(() => {
+        applyDateRollover();
+        if (state.renderedCardsByChannel) {
+          for (const card of state.renderedCardsByChannel.values()) {
+            const item = card.__streamItem;
+            if (!item) continue;
+            const upEl = card.querySelector(".badge-uptime");
+            const uptime = formatUptime(item.openDate);
+            if (upEl && uptime && upEl.textContent !== uptime) {
+              upEl.textContent = uptime;
+            }
+            updateCardStatsDom(card, item);
+          }
+        }
+        if (state.notifDropdownOpen && state.user?.loggedIn) {
+          renderNotificationsBellAndList();
+        }
+      }, 30000);
     }
 
     window.__chzzkExplorerReady = true;
@@ -5885,13 +5995,20 @@
 
       const waitForSlotAutoPlayer = async (slotIdx, minAutoCount) => {
         let player = {};
+        let completedAtIdx = -1;
         for (let i = 0; i < 240; i++) {
           await new Promise((r) => setTimeout(r, 250));
           const st = await apiCall("get_live_pane_state");
           const slot = st?.slots?.[slotIdx];
           if (slot && (slot.autoSetupCount || 0) >= minAutoCount && slot.ready) {
             player = await apiCall("inspect_live_slot_player", slotIdx);
-            if (player?.auto?.stoppedReason === "completed") break;
+            if (player?.auto?.stoppedReason === "completed") {
+              if (completedAtIdx < 0) completedAtIdx = i;
+              const src = player?.latency?.source;
+              if (src === "liveInfo" || src === "pdt" || (i - completedAtIdx) >= 16) {
+                break;
+              }
+            }
           }
         }
         return player;
@@ -7151,7 +7268,7 @@
       loginModalSubRemoved: !document.querySelector("#loginModal .modal-sub"),
       updateStatusHiddenBefore,
       updateStatusVisibleAfter,
-      updateStatusHasVersion: updateStatusText.includes("v1.05"),
+      updateStatusHasVersion: updateStatusText.includes("v1.06"),
       autoUpdateDefault,
       autoUpdateAfterToggle,
       linkOpenModeLabels,
@@ -7386,30 +7503,85 @@
     const savedV105Notif = { ...(state.liveNotifications || {}) };
     state.user = { ...(savedV105User || {}), loggedIn: true };
     renderAuthArea();
+    const tenMinsAgoIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    const twoHoursAgoIso = new Date(Date.now() - 125 * 60 * 1000).toISOString();
     window.__onLiveNotificationsUpdated({
       items: [
         {
-          channelId: sampleCid || "test_ch",
-          channelName: "알림테스터",
-          liveTitle: "테스트 라이브",
-          dateLabel: "12.07",
+          channelId: sampleCid || "test_ch_old",
+          liveId: 100,
+          channelName: "오래된방송",
+          liveTitle: "2시간 전 방송",
+          openDate: twoHoursAgoIso,
+        },
+        {
+          channelId: "test_ch_new",
+          liveId: 200,
+          channelName: "새방송",
+          liveTitle: "10분 전 방송",
+          openDate: tenMinsAgoIso,
         },
       ],
-      seen_live_ids: [`${sampleCid || "test_ch"}:1`],
       unread: true,
     });
     const bellVisibleWhenLoggedIn = Boolean(notifWrapEl && !notifWrapEl.classList.contains("hidden"));
     const redDotVisibleOnUnread = Boolean(!$("notifUnreadDot")?.classList.contains("hidden"));
-    const notifRowCount = document.querySelectorAll("#notifList .notif-item").length;
+    const notifRows = Array.from(document.querySelectorAll("#notifList .notif-item"));
+    const notifRowCount = notifRows.length;
+    const notifOrderShortestFirst = Boolean(
+      notifRows.length === 2 &&
+      notifRows[0].dataset.channelId === "test_ch_new" &&
+      notifRows[1].dataset.channelId === (sampleCid || "test_ch_old")
+    );
+    const firstNotifDateText = notifRows[0]?.querySelector(".notif-item-date")?.textContent?.trim() || "";
+    const notifTimeUptimeOnly = Boolean(
+      firstNotifDateText &&
+      /(분|시간)$/.test(firstNotifDateText) &&
+      !/^\d{2}\.\d{2}$/.test(firstNotifDateText)
+    );
     $("notifBellBtn")?.click();
-    const dropdownOpenedOnClick = Boolean(!$("notifDropdown")?.classList.contains("hidden"));
+    const dropdownEl = $("notifDropdown");
+    const dropdownOpenedOnClick = Boolean(dropdownEl && !dropdownEl.classList.contains("hidden"));
+    const dropdownBg = dropdownEl ? getComputedStyle(dropdownEl).backgroundColor : "";
+    const rgbaM = dropdownBg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([0-9.]+))?\)/);
+    const notifDropdownOpaque = Boolean(rgbaM && (rgbaM[4] === undefined || parseFloat(rgbaM[4]) >= 0.99));
     const redDotClearedOnOpen = Boolean($("notifUnreadDot")?.classList.contains("hidden"));
     $("notifCloseBtn")?.click();
-    const dropdownClosedOnBtn = Boolean($("notifDropdown")?.classList.contains("hidden"));
+    const dropdownClosedOnBtn = Boolean(dropdownEl && dropdownEl.classList.contains("hidden"));
     state.user = savedV105User;
     state.liveNotifications = savedV105Notif;
     renderAuthArea();
     renderNotificationsBellAndList();
+
+    // v1.06 UI checks: red dot on top-left viewer badge, no accent border on follower count pill
+    const viewerBadgeEl = sampleCard?.querySelector(".badge-viewers");
+    const viewerDotStyle = viewerBadgeEl ? getComputedStyle(viewerBadgeEl, "::before") : null;
+    const badgeViewersRedDotPresent = Boolean(
+      viewerDotStyle &&
+      parseFloat(viewerDotStyle.width) >= 4 &&
+      parseFloat(viewerDotStyle.height) >= 4 &&
+      viewerDotStyle.backgroundColor &&
+      viewerDotStyle.backgroundColor !== "rgba(0, 0, 0, 0)"
+    );
+    let followerCountNoAccentBorder = false;
+    let cardHeartAccentBorderPreserved = false;
+    if (sampleCard) {
+      const pill = sampleCard.querySelector(".card-follow-pill");
+      const btn = sampleCard.querySelector(".card-follow-btn");
+      const countEl = sampleCard.querySelector(".card-follower-count");
+      if (pill && btn && countEl) {
+        const hadPillFollowing = pill.classList.contains("is-following");
+        const hadBtnFollowing = btn.classList.contains("following");
+        pill.classList.add("is-following");
+        btn.classList.add("following");
+        const countBorder = getComputedStyle(countEl).borderTopColor;
+        const heartBorder = getComputedStyle(btn).borderTopColor;
+        followerCountNoAccentBorder = countBorder !== "rgb(0, 255, 163)";
+        cardHeartAccentBorderPreserved = heartBorder === "rgb(0, 255, 163)";
+        if (!hadPillFollowing) pill.classList.remove("is-following");
+        if (!hadBtnFollowing) btn.classList.remove("following");
+      }
+    }
 
     const v105Checks = {
       sectionOrder,
@@ -7434,10 +7606,18 @@
       notifBetweenBlockedAndAuth,
       bellVisibleWhenLoggedIn,
       redDotVisibleOnUnread,
-      notifRowCount,
+      notifRowCount: notifRowCount > 0 ? 1 : 0,
       dropdownOpenedOnClick,
       redDotClearedOnOpen,
       dropdownClosedOnBtn,
+    };
+    const v106Checks = {
+      badgeViewersRedDotPresent,
+      followerCountNoAccentBorder,
+      cardHeartAccentBorderPreserved,
+      notifDropdownOpaque,
+      notifOrderShortestFirst,
+      notifTimeUptimeOnly,
     };
 
     return {
@@ -7478,6 +7658,7 @@
       sidebarAndSettingsChecks,
       sectionClearChecks,
       v105Checks,
+      v106Checks,
     };
   };
 

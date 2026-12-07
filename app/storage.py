@@ -734,13 +734,19 @@ class AppStorage:
                     continue
                 f_raw = entry.get("followerCount")
                 h_raw = entry.get("totalLiveHours")
+                l_raw = entry.get("liveId")
+                o_raw = entry.get("openTimestamp")
                 f_val = None if (f_raw is None or isinstance(f_raw, bool)) else max(0, int(f_raw))
                 h_val = None if (h_raw is None or isinstance(h_raw, bool)) else max(0, int(h_raw))
+                l_val = 0 if (l_raw is None or isinstance(l_raw, bool)) else max(0, int(l_raw))
+                o_val = 0.0 if (o_raw is None or isinstance(o_raw, bool)) else max(0.0, float(o_raw))
                 if f_val is None and h_val is None:
                     continue
                 clean[cid] = {
                     "followerCount": f_val,
                     "totalLiveHours": h_val,
+                    "liveId": l_val,
+                    "openTimestamp": o_val,
                     "updatedAt": updated_at,
                 }
             self._stats_cache = clean
@@ -758,6 +764,8 @@ class AppStorage:
                     out[cid] = {
                         "followerCount": entry.get("followerCount"),
                         "totalLiveHours": entry.get("totalLiveHours"),
+                        "liveId": int(entry.get("liveId") or 0),
+                        "openTimestamp": float(entry.get("openTimestamp") or 0.0),
                         "updatedAt": float(entry.get("updatedAt") or 0.0),
                     }
             return out
@@ -776,6 +784,8 @@ class AppStorage:
             return {
                 "followerCount": entry.get("followerCount"),
                 "totalLiveHours": entry.get("totalLiveHours"),
+                "liveId": int(entry.get("liveId") or 0),
+                "openTimestamp": float(entry.get("openTimestamp") or 0.0),
                 "updatedAt": float(entry.get("updatedAt") or 0.0),
             }
 
@@ -798,6 +808,8 @@ class AppStorage:
                 prev = self._stats_cache.get(cid) or {}
                 f_in = raw_entry.get("followerCount")
                 h_in = raw_entry.get("totalLiveHours")
+                l_in = raw_entry.get("liveId")
+                o_in = raw_entry.get("openTimestamp")
                 f_val = (
                     max(0, int(f_in))
                     if isinstance(f_in, (int, float)) and not isinstance(f_in, bool)
@@ -808,11 +820,23 @@ class AppStorage:
                     if isinstance(h_in, (int, float)) and not isinstance(h_in, bool)
                     else prev.get("totalLiveHours")
                 )
+                l_val = (
+                    max(0, int(l_in))
+                    if isinstance(l_in, (int, float)) and not isinstance(l_in, bool)
+                    else int(prev.get("liveId") or 0)
+                )
+                o_val = (
+                    max(0.0, float(o_in))
+                    if isinstance(o_in, (int, float)) and not isinstance(o_in, bool)
+                    else float(prev.get("openTimestamp") or 0.0)
+                )
                 if f_val is None and h_val is None:
                     continue
                 new_entry = {
                     "followerCount": f_val,
                     "totalLiveHours": h_val,
+                    "liveId": l_val,
+                    "openTimestamp": o_val,
                     "updatedAt": ref_now,
                 }
                 self._stats_cache[cid] = new_entry
@@ -855,6 +879,8 @@ class AppStorage:
             updated = {
                 "followerCount": next_val,
                 "totalLiveHours": entry.get("totalLiveHours"),
+                "liveId": int(entry.get("liveId") or 0),
+                "openTimestamp": float(entry.get("openTimestamp") or 0.0),
                 "updatedAt": float(now_ts) if now_ts is not None else float(entry.get("updatedAt") or time.time()),
             }
             self._stats_cache[cid] = updated

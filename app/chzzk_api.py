@@ -27,6 +27,7 @@ CHANNEL_DATA_URL_TMPL = "https://api.chzzk.naver.com/service/v1/channels/{channe
 CHANNEL_FOLLOW_URL_TMPL = "https://api.chzzk.naver.com/service/v1/channels/{channel_id}/follow"
 CHANNEL_NOTIFICATION_URL_TMPL = "https://api.chzzk.naver.com/service/v1/channels/{channel_id}/notification"
 USER_STATUS_URL = "https://comm-api.game.naver.com/nng_main/v1/user/getUserStatus"
+SERVER_TIME_URL = "https://api.chzzk.naver.com/service/v1/server-time"
 FOLLOWINGS_URL = "https://api.chzzk.naver.com/service/v1/channels/followings"
 FOLLOWINGS_LIVE_URL = "https://api.chzzk.naver.com/service/v1/channels/followings/live"
 FOLLOWINGS_LIVES_URL = "https://api.chzzk.naver.com/service/v1/channels/following-lives"
@@ -232,6 +233,23 @@ class ChzzkApiClient:
         if not isinstance(data, dict):
             raise ValueError("Unexpected API response format")
         return data
+
+    def fetch_server_clock_offset_ms(self) -> float | None:
+        """Return (serverTimestamp_ms - local_midpoint_ms) using CHZZK's official clock API."""
+        try:
+            t0 = time.time() * 1000.0
+            data = self._get_json(SERVER_TIME_URL)
+            t1 = time.time() * 1000.0
+            content = data.get("content") or {}
+            raw_ts = content.get("serverTimestamp")
+            if raw_ts is None:
+                return None
+            server_ms = float(raw_ts)
+            if server_ms <= 0:
+                return None
+            return round(server_ms - ((t0 + t1) * 0.5), 1)
+        except Exception:
+            return None
 
     def get_user_status(self) -> dict[str, Any]:
         """Query current Naver/Chzzk login status using active session cookies."""
@@ -887,6 +905,7 @@ class ChzzkApiClient:
                     cimg = str(ch.get("channelImageUrl") or entry.get("channelImageUrl") or "")
                     title = str(live.get("liveTitle") or entry.get("liveTitle") or "")
                     open_date = str(live.get("openDate") or entry.get("openDate") or "")
+                    open_ts = _parse_open_timestamp(open_date)
                     cat_val = str(live.get("liveCategoryValue") or entry.get("liveCategoryValue") or "")
                     seen_cids.add(cid)
                     streams.append(
@@ -897,6 +916,7 @@ class ChzzkApiClient:
                             "channelImageUrl": cimg,
                             "liveTitle": title,
                             "openDate": open_date,
+                            "openTimestamp": open_ts,
                             "liveCategoryValue": cat_val,
                             "notification": notif,
                             "liveUrl": f"https://chzzk.naver.com/live/{cid}",

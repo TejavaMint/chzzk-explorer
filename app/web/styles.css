@@ -1800,12 +1800,24 @@ textarea {
 }
 
 .badge-viewers {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   background: rgba(15, 17, 20, 0.82);
   color: #f1f3f5;
   font-size: 11px;
   font-weight: 700;
   padding: 2px 7px;
   border-radius: 4px;
+}
+
+.badge-viewers::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--live-red);
+  flex-shrink: 0;
 }
 
 .badge-adult {
@@ -1933,10 +1945,6 @@ textarea {
   line-height: 1;
   white-space: nowrap;
   pointer-events: none;
-}
-
-.card-follow-pill.is-following .card-follower-count {
-  border-color: var(--accent-on-dark);
 }
 
 .card-follow-btn:hover {
@@ -3272,7 +3280,7 @@ body.live-mode-vertical .toast-container {
   height: 7px;
   border-radius: 50%;
   background: #ff2e3a;
-  box-shadow: 0 0 0 1.5px var(--bg-panel);
+  box-shadow: 0 0 0 1.5px var(--bg-surface);
   pointer-events: none;
 }
 
@@ -3285,10 +3293,10 @@ body.live-mode-vertical .toast-container {
   max-height: 460px;
   display: flex;
   flex-direction: column;
-  background: var(--bg-panel);
+  background: var(--bg-popover);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-md);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
+  box-shadow: var(--shadow-popover);
   z-index: 1200;
   overflow: hidden;
 }

@@ -27,11 +27,12 @@ import webview
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.chzzk_api import ChzzkApiClient, choose_fetch_strategy
+from app.chzzk_api import ChzzkApiClient, _parse_open_timestamp, choose_fetch_strategy
 from app.filter_engine import TAG_SET_METADATA, apply_filters_and_sort
 from app.live_pane_manager import LivePaneManager
 from app.login_manager import LoginManager
 from app.storage import (
+    CHANNEL_STATS_TTL_SECONDS,
     AppStorage,
     _normalize_filters,
     _normalize_settings,
@@ -40,7 +41,7 @@ from app.storage import (
 )
 
 
-APP_VERSION = "v1.05"
+APP_VERSION = "v1.06"
 GITHUB_REPO = "TejavaMint/chzzk-explorer"
 GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -383,8 +384,12 @@ class Api:
             "mode": "",
         }
         self._notif_lock = threading.Lock()
-        self._notif_baseline_done: bool = False
+        self._live_notifications: dict[str, Any] = {"items": [], "unread": False}
+        self._notif_read_keys: set[str] = set()
         self._notif_stop_event = threading.Event()
+        self._server_clock_lock = threading.Lock()
+        self._server_clock_offset_ms: float | None = None
+        self._server_clock_fetched_at: float = 0.0
         self._categories_lock = threading.Lock()
         self._categories_cache: list[dict[str, Any]] = []
         self._categories_fetched_at: float = 0.0
@@ -420,6 +425,32 @@ class Api:
         if not self._smoke_mode:
             t_notif = threading.Thread(target=self._notification_poll_loop, daemon=True)
             t_notif.start()
+
+    def _sync_server_clock_offset_async(self, force: bool = False) -> None:
+        now_ts = time.time()
+        with self._server_clock_lock:
+            if (
+                not force
+                and self._server_clock_offset_ms is not None
+                and (now_ts - self._server_clock_fetched_at) < 600.0
+            ):
+                return
+
+        def _worker() -> None:
+            offset_ms = self._client.fetch_server_clock_offset_ms()
+            if offset_ms is None:
+                return
+            with self._server_clock_lock:
+                self._server_clock_offset_ms = offset_ms
+                self._server_clock_fetched_at = time.time()
+            try:
+                cfg = dict(self._storage.get_settings())
+                cfg["serverClockOffsetMs"] = offset_ms
+                self._live_panes.set_latency_config(cfg)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _set_window(self, window: webview.Window) -> None:
         self._window = window
@@ -473,11 +504,12 @@ class Api:
                 "all": self._cache["all"]["last_updated"],
                 "talk": talk_entry["last_updated"],
             }
+        self._sync_server_clock_offset_async()
         return {
             "filters": filters,
             "settings": self._storage.get_settings(),
             "liveSession": self._storage.get_live_session(),
-            "liveNotifications": self._storage.get_live_notifications(),
+            "liveNotifications": self.get_live_notifications(),
             "blockedChannels": blocked,
             "followedChannelIds": followed_ids,
             "followedNotifications": followed_notifications,
@@ -863,8 +895,8 @@ class Api:
         invalid_date_range = bool(fb_start and fb_end and fb_start > fb_end)
         search_q = str(params.get("search_query") or "")
 
-        stats_snapshot = self._storage.get_channel_stats_snapshot()
-        enriched_source = self._attach_channel_stats_to_items(source, stats_snapshot)
+        stats_snapshot = self._storage.get_channel_stats_snapshot(now_ts=now_ts)
+        enriched_source = self._attach_channel_stats_to_items(source, stats_snapshot, now_ts=now_ts)
 
         has_stats_filter = (
             f_min is not None
@@ -901,9 +933,7 @@ class Api:
                 cid = str(item.get("channelId") or "").strip()
                 if not cid or cid in seen_missing:
                     continue
-                need_f = (f_min is not None or f_max is not None) and item.get("followerCount") is None
-                need_h = (h_min is not None or h_max is not None) and item.get("totalLiveHours") is None
-                if need_f or need_h:
+                if self._stats_entry_needs_refresh(stats_snapshot.get(cid), item.get("liveId"), now_ts=now_ts):
                     seen_missing.add(cid)
                     missing_stats_cids.append(cid)
             if missing_stats_cids and not is_partial:
@@ -965,12 +995,95 @@ class Api:
         return ret_payload
 
     @staticmethod
+    def _compute_effective_total_hours(
+        base_hours: Any,
+        updated_at: Any,
+        stream_live_id: Any = 0,
+        cached_live_id: Any = 0,
+        now_ts: float | None = None,
+    ) -> int | None:
+        if base_hours is None or isinstance(base_hours, bool) or not isinstance(base_hours, (int, float)):
+            return None
+        base = max(0, int(base_hours))
+        try:
+            s_lid = int(stream_live_id or 0)
+        except (TypeError, ValueError):
+            s_lid = 0
+        try:
+            c_lid = int(cached_live_id or 0)
+        except (TypeError, ValueError):
+            c_lid = 0
+        if s_lid > 0 and c_lid > 0 and s_lid != c_lid:
+            return base
+        try:
+            upd = float(updated_at or 0.0)
+        except (TypeError, ValueError):
+            upd = 0.0
+        if upd <= 0:
+            return base
+        ref_now = time.time() if now_ts is None else float(now_ts)
+        return base + int(max(0.0, ref_now - upd) // 3600.0)
+
+    @staticmethod
+    def _stats_entry_needs_refresh(
+        entry: dict[str, Any] | None,
+        stream_live_id: Any = 0,
+        now_ts: float | None = None,
+        ttl_seconds: float = CHANNEL_STATS_TTL_SECONDS,
+    ) -> bool:
+        if not isinstance(entry, dict):
+            return True
+        if entry.get("followerCount") is None and entry.get("totalLiveHours") is None:
+            return True
+        ref_now = time.time() if now_ts is None else float(now_ts)
+        updated_at = float(entry.get("updatedAt") or 0.0)
+        if (ref_now - updated_at) > ttl_seconds:
+            return True
+        try:
+            s_lid = int(stream_live_id or 0)
+        except (TypeError, ValueError):
+            s_lid = 0
+        try:
+            c_lid = int(entry.get("liveId") or 0)
+        except (TypeError, ValueError):
+            c_lid = 0
+        if s_lid > 0 and c_lid != s_lid:
+            return True
+        return False
+
+    def _find_stream_stats_meta(self, channel_ids: list[str] | set[str]) -> dict[str, dict[str, Any]]:
+        wanted = {str(c or "").strip() for c in channel_ids if c}
+        meta: dict[str, dict[str, Any]] = {}
+        if not wanted:
+            return meta
+        with self._cache_lock:
+            sources = [entry.get("streams") or [] for entry in self._cache.values()]
+            sources.extend(self._partial_streams.values())
+            for slist in sources:
+                for item in slist:
+                    cid = str(item.get("channelId") or "").strip()
+                    if cid not in wanted or cid in meta:
+                        continue
+                    try:
+                        lid = int(item.get("liveId") or 0)
+                    except (TypeError, ValueError):
+                        lid = 0
+                    open_ts = _parse_open_timestamp(str(item.get("openDate") or "")) or 0.0
+                    meta[cid] = {"liveId": max(0, lid), "openTimestamp": float(open_ts)}
+                    if len(meta) >= len(wanted):
+                        return meta
+        return meta
+
+    @classmethod
     def _attach_channel_stats_to_items(
+        cls,
         items: list[dict[str, Any]],
         stats_snapshot: dict[str, dict[str, Any]],
+        now_ts: float | None = None,
     ) -> list[dict[str, Any]]:
         if not items or not stats_snapshot:
             return list(items)
+        ref_now = time.time() if now_ts is None else float(now_ts)
         out: list[dict[str, Any]] = []
         for item in items:
             cid = str(item.get("channelId") or "")
@@ -980,7 +1093,19 @@ class Api:
                 if copied.get("followerCount") is None and cached.get("followerCount") is not None:
                     copied["followerCount"] = cached["followerCount"]
                 if copied.get("totalLiveHours") is None and cached.get("totalLiveHours") is not None:
-                    copied["totalLiveHours"] = cached["totalLiveHours"]
+                    base_h = cached["totalLiveHours"]
+                    upd_at = float(cached.get("updatedAt") or 0.0)
+                    c_lid = int(cached.get("liveId") or 0)
+                    copied["baseTotalLiveHours"] = base_h
+                    copied["statsUpdatedAt"] = upd_at
+                    copied["statsLiveId"] = c_lid
+                    copied["totalLiveHours"] = cls._compute_effective_total_hours(
+                        base_h,
+                        upd_at,
+                        copied.get("liveId"),
+                        c_lid,
+                        now_ts=ref_now,
+                    )
                 out.append(copied)
             else:
                 out.append(item)
@@ -999,6 +1124,12 @@ class Api:
                             item["followerCount"] = st["followerCount"]
                         if st.get("totalLiveHours") is not None:
                             item["totalLiveHours"] = st["totalLiveHours"]
+                        if st.get("baseTotalLiveHours") is not None:
+                            item["baseTotalLiveHours"] = st["baseTotalLiveHours"]
+                        if st.get("statsUpdatedAt") is not None:
+                            item["statsUpdatedAt"] = st["statsUpdatedAt"]
+                        if st.get("statsLiveId") is not None:
+                            item["statsLiveId"] = st["statsLiveId"]
             for plist in self._partial_streams.values():
                 for item in plist:
                     cid = str(item.get("channelId") or "")
@@ -1008,6 +1139,12 @@ class Api:
                             item["followerCount"] = st["followerCount"]
                         if st.get("totalLiveHours") is not None:
                             item["totalLiveHours"] = st["totalLiveHours"]
+                        if st.get("baseTotalLiveHours") is not None:
+                            item["baseTotalLiveHours"] = st["baseTotalLiveHours"]
+                        if st.get("statsUpdatedAt") is not None:
+                            item["statsUpdatedAt"] = st["statsUpdatedAt"]
+                        if st.get("statsLiveId") is not None:
+                            item["statsLiveId"] = st["statsLiveId"]
 
     def _adjust_channel_follower_delta(self, channel_id: str, delta: int) -> dict[str, Any] | None:
         cid = str(channel_id or "").strip()
@@ -1030,15 +1167,35 @@ class Api:
                     if found_count is not None:
                         break
             if found_count is not None:
+                s_meta = (self._find_stream_stats_meta([cid]).get(cid) or {})
                 written = self._storage.upsert_channel_stats(
-                    {cid: {"followerCount": found_count, "totalLiveHours": found_hours}}
+                    {
+                        cid: {
+                            "followerCount": found_count,
+                            "totalLiveHours": found_hours,
+                            "liveId": int(s_meta.get("liveId") or 0),
+                            "openTimestamp": float(s_meta.get("openTimestamp") or 0.0),
+                        }
+                    }
                 )
-                updated = written.get(cid) or {"followerCount": found_count, "totalLiveHours": found_hours}
+                updated = written.get(cid) or {
+                    "followerCount": found_count,
+                    "totalLiveHours": found_hours,
+                    "liveId": int(s_meta.get("liveId") or 0),
+                    "updatedAt": time.time(),
+                }
         if updated is not None:
+            stream_lid = int((self._find_stream_stats_meta([cid]).get(cid) or {}).get("liveId") or 0)
+            base_h = updated.get("totalLiveHours")
+            upd_at = float(updated.get("updatedAt") or 0.0)
+            c_lid = int(updated.get("liveId") or 0)
             payload = {
                 cid: {
                     "followerCount": updated.get("followerCount"),
-                    "totalLiveHours": updated.get("totalLiveHours"),
+                    "baseTotalLiveHours": base_h,
+                    "totalLiveHours": self._compute_effective_total_hours(base_h, upd_at, stream_lid, c_lid),
+                    "statsUpdatedAt": upd_at,
+                    "statsLiveId": c_lid,
                 }
             }
             self._apply_stats_updates_to_memory(payload)
@@ -1069,12 +1226,43 @@ class Api:
             def _on_batch(batch_map: dict[str, dict[str, Any]], done: int, total: int) -> None:
                 if cancel_ev.is_set():
                     return
+                batch_now = time.time()
+                stream_meta = self._find_stream_stats_meta(list(batch_map.keys()))
+                persist_map: dict[str, dict[str, Any]] = {}
+                ui_updates: dict[str, dict[str, Any]] = {}
+                for raw_cid, raw_st in batch_map.items():
+                    cid_s = str(raw_cid or "").strip()
+                    if not cid_s or not isinstance(raw_st, dict):
+                        continue
+                    s_meta = stream_meta.get(cid_s) or {}
+                    s_lid = int(s_meta.get("liveId") or 0)
+                    s_ots = float(s_meta.get("openTimestamp") or 0.0)
+                    base_h = raw_st.get("totalLiveHours")
+                    persist_map[cid_s] = {
+                        "followerCount": raw_st.get("followerCount"),
+                        "totalLiveHours": base_h,
+                        "liveId": s_lid,
+                        "openTimestamp": s_ots,
+                    }
+                    ui_updates[cid_s] = {
+                        "followerCount": raw_st.get("followerCount"),
+                        "baseTotalLiveHours": base_h,
+                        "totalLiveHours": self._compute_effective_total_hours(
+                            base_h,
+                            batch_now,
+                            s_lid,
+                            s_lid,
+                            now_ts=batch_now,
+                        ),
+                        "statsUpdatedAt": batch_now,
+                        "statsLiveId": s_lid,
+                    }
                 try:
-                    self._storage.upsert_channel_stats(batch_map)
+                    self._storage.upsert_channel_stats(persist_map, now_ts=batch_now)
                 except OSError:
                     pass
-                self._apply_stats_updates_to_memory(batch_map)
-                self._push_js_event("__onChannelStatsUpdated", batch_map)
+                self._apply_stats_updates_to_memory(ui_updates)
+                self._push_js_event("__onChannelStatsUpdated", ui_updates)
                 prog_snap: dict[str, Any] | None = None
                 with self._stats_enrich_lock:
                     if job_id == self._stats_enrich_job_id:
@@ -1106,21 +1294,36 @@ class Api:
         return {"started": True, "running": True, "done": 0, "total": len(unique_cids), "mode": mode}
 
     def enrich_channel_stats(self, channel_ids: list[str] | None = None) -> dict[str, Any]:
-        """Return cached stats immediately and fetch uncached visible channels in the background."""
+        """Return cached stats immediately and fetch missing, stale, or restarted-live channels."""
         cids = list(dict.fromkeys(str(c or "").strip() for c in (channel_ids or []) if CHANNEL_ID_RE.match(str(c or "").strip())))
         if not cids:
             return {"cached": {}, "pendingCount": 0}
-        snap = self._storage.get_channel_stats_snapshot()
+        now_ts = time.time()
+        snap = self._storage.get_channel_stats_snapshot(now_ts=now_ts)
+        stream_meta = self._find_stream_stats_meta(cids)
         cached_hit: dict[str, dict[str, Any]] = {}
         missing: list[str] = []
         for cid in cids:
             entry = snap.get(cid)
+            s_lid = int((stream_meta.get(cid) or {}).get("liveId") or 0)
             if entry and (entry.get("followerCount") is not None or entry.get("totalLiveHours") is not None):
+                base_h = entry.get("totalLiveHours")
+                upd_at = float(entry.get("updatedAt") or 0.0)
+                c_lid = int(entry.get("liveId") or 0)
                 cached_hit[cid] = {
                     "followerCount": entry.get("followerCount"),
-                    "totalLiveHours": entry.get("totalLiveHours"),
+                    "baseTotalLiveHours": base_h,
+                    "totalLiveHours": self._compute_effective_total_hours(
+                        base_h,
+                        upd_at,
+                        s_lid,
+                        c_lid,
+                        now_ts=now_ts,
+                    ),
+                    "statsUpdatedAt": upd_at,
+                    "statsLiveId": c_lid,
                 }
-            else:
+            if self._stats_entry_needs_refresh(entry, s_lid, now_ts=now_ts):
                 missing.append(cid)
         if missing:
             self._start_stats_enrichment(missing, mode="visible")
@@ -1161,7 +1364,12 @@ class Api:
             saved = _normalize_settings(merged)
         self._live_panes.set_theme(str(saved.get("theme") or "dark"))
         self._live_panes.set_slot_count(int(saved.get("live_slot_count") or 2))
-        self._live_panes.set_latency_config(saved)
+        with self._server_clock_lock:
+            offset_ms = self._server_clock_offset_ms
+        lat_cfg = dict(saved)
+        if offset_ms is not None:
+            lat_cfg["serverClockOffsetMs"] = offset_ms
+        self._live_panes.set_latency_config(lat_cfg)
         self._live_panes.set_hide_chat_ranking(bool(saved.get("hide_chat_ranking", False)))
         return {"settings": saved}
 
@@ -1205,6 +1413,8 @@ class Api:
         slot_count: int | None = None,
         preserve_saved_slots: bool = False,
     ) -> dict[str, Any]:
+        if enabled:
+            self._sync_server_clock_offset_async()
         res = {
             "state": self._live_panes.set_live_mode(
                 bool(enabled),
@@ -1239,6 +1449,7 @@ class Api:
         live_title: str = "",
         layout: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        self._sync_server_clock_offset_async()
         res = self._live_panes.load_slot(
             slot_idx=slot_idx,
             channel_id=channel_id,
@@ -1444,6 +1655,7 @@ class Api:
                     res["autoNotificationError"] = str(notif_res.get("error") or "")
             elif is_now_following is False:
                 res["notification"] = False
+                self._remove_channel_from_live_notifications(cid)
             delta = (1 if is_now_following and not was_followed else (-1 if not is_now_following and was_followed else 0))
             if delta != 0:
                 self._adjust_channel_follower_delta(cid, delta)
@@ -1459,15 +1671,54 @@ class Api:
             with self._followed_lock:
                 self._followed_notifications[cid] = applied
             self._live_panes.sync_slot_notification_state(cid, applied)
+            if not applied:
+                self._remove_channel_from_live_notifications(cid)
         return res
 
+    @staticmethod
+    def _notif_item_key(cid: str, lid: int, open_date: str) -> str:
+        if lid > 0:
+            return f"{cid}:{lid}"
+        return f"{cid}:{open_date}"
+
+    def _remove_channel_from_live_notifications(self, cid: str) -> None:
+        target = str(cid or "").strip()
+        if not target:
+            return
+        updated: dict[str, Any] | None = None
+        with self._notif_lock:
+            cur_items = list(self._live_notifications.get("items") or [])
+            next_items = [it for it in cur_items if str(it.get("channelId") or "") != target]
+            if len(next_items) != len(cur_items):
+                active_keys = {
+                    str(it.get("notifKey") or self._notif_item_key(str(it.get("channelId") or ""), int(it.get("liveId") or 0), str(it.get("openDate") or "")))
+                    for it in next_items
+                }
+                self._notif_read_keys &= active_keys
+                next_unread = any(k not in self._notif_read_keys for k in active_keys)
+                self._live_notifications = {"items": next_items, "unread": next_unread}
+                updated = {"items": list(next_items), "unread": next_unread}
+        if updated is not None:
+            self._push_js_event("__onLiveNotificationsUpdated", updated)
+
     def get_live_notifications(self) -> dict[str, Any]:
-        return self._storage.get_live_notifications()
+        with self._notif_lock:
+            return {
+                "items": [dict(it) for it in (self._live_notifications.get("items") or [])],
+                "unread": bool(self._live_notifications.get("unread", False)),
+            }
 
     def mark_live_notifications_read(self) -> dict[str, Any]:
-        return self._storage.mark_live_notifications_read()
+        with self._notif_lock:
+            items = [dict(it) for it in (self._live_notifications.get("items") or [])]
+            for it in items:
+                key = str(it.get("notifKey") or self._notif_item_key(str(it.get("channelId") or ""), int(it.get("liveId") or 0), str(it.get("openDate") or "")))
+                if key:
+                    self._notif_read_keys.add(key)
+            self._live_notifications = {"items": items, "unread": False}
+            return {"items": list(items), "unread": False}
 
-    def _poll_live_notifications_once(self, *, is_baseline: bool = False) -> dict[str, Any] | None:
+    def _poll_live_notifications_once(self) -> dict[str, Any] | None:
         if not self._client.has_cookies():
             return None
         with self._followed_lock:
@@ -1483,68 +1734,90 @@ class Api:
         with self._followed_lock:
             notif_map = dict(self._followed_notifications)
 
-        with self._notif_lock:
-            cur_data = self._storage.get_live_notifications()
-            existing_items = list(cur_data.get("items") or [])
-            seen_ids_list = list(cur_data.get("seen_live_ids") or [])
-            seen_ids_set = set(seen_ids_list)
-            existing_cids_dates = {
-                (str(it.get("channelId") or ""), str(it.get("openDate") or ""))
-                for it in existing_items
-            }
-            new_entries: list[dict[str, Any]] = []
-            added_lids: list[int] = []
-            now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+        live_items: list[dict[str, Any]] = []
+        active_keys: set[str] = set()
+        seen_cids: set[str] = set()
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
 
-            for st in streams:
-                cid = str(st.get("channelId") or "").strip()
-                if not cid:
-                    continue
-                inline_notif = st.get("notification")
-                is_noti = inline_notif if isinstance(inline_notif, bool) else notif_map.get(cid)
-                if is_noti is not True:
-                    continue
-                lid = int(st.get("liveId") or 0)
-                open_date = str(st.get("openDate") or "")
-                if lid > 0:
-                    if lid in seen_ids_set:
-                        continue
-                    seen_ids_set.add(lid)
-                    added_lids.append(lid)
-                elif (cid, open_date) in existing_cids_dates:
-                    continue
-
-                new_entries.append(
-                    {
-                        "liveId": lid,
-                        "channelId": cid,
-                        "channelName": str(st.get("channelName") or cid),
-                        "channelImageUrl": str(st.get("channelImageUrl") or ""),
-                        "liveTitle": str(st.get("liveTitle") or ""),
-                        "openDate": open_date,
-                        "liveCategoryValue": str(st.get("liveCategoryValue") or ""),
-                        "detectedAt": now_str,
-                        "liveUrl": str(st.get("liveUrl") or f"https://chzzk.naver.com/live/{cid}"),
-                    }
-                )
-
-            if not new_entries:
-                return cur_data
-
-            new_entries.sort(key=lambda it: str(it.get("openDate") or ""), reverse=True)
-            merged_items = (new_entries + existing_items)[:50]
-            merged_seen = (added_lids + seen_ids_list)[:200]
-            next_unread = bool(cur_data.get("unread", False)) if is_baseline else True
-            saved = self._storage.set_live_notifications(
+        for st in streams:
+            cid = str(st.get("channelId") or "").strip()
+            if not cid or cid in seen_cids:
+                continue
+            inline_notif = st.get("notification")
+            is_noti = inline_notif if isinstance(inline_notif, bool) else notif_map.get(cid)
+            if is_noti is not True:
+                continue
+            seen_cids.add(cid)
+            lid = int(st.get("liveId") or 0)
+            open_date = str(st.get("openDate") or "")
+            raw_ots = st.get("openTimestamp")
+            open_ts = (
+                float(raw_ots)
+                if isinstance(raw_ots, (int, float)) and not isinstance(raw_ots, bool)
+                else float(_parse_open_timestamp(open_date) or 0.0)
+            )
+            key = self._notif_item_key(cid, lid, open_date)
+            active_keys.add(key)
+            live_items.append(
                 {
-                    "items": merged_items,
-                    "seen_live_ids": merged_seen,
-                    "unread": next_unread,
+                    "notifKey": key,
+                    "liveId": lid,
+                    "channelId": cid,
+                    "channelName": str(st.get("channelName") or cid),
+                    "channelImageUrl": str(st.get("channelImageUrl") or ""),
+                    "liveTitle": str(st.get("liveTitle") or ""),
+                    "openDate": open_date,
+                    "openTimestamp": open_ts,
+                    "liveCategoryValue": str(st.get("liveCategoryValue") or ""),
+                    "detectedAt": now_str,
+                    "liveUrl": str(st.get("liveUrl") or f"https://chzzk.naver.com/live/{cid}"),
                 }
             )
 
-        self._push_js_event("__onLiveNotificationsUpdated", saved)
-        return saved
+        # Shortest uptime first -> largest openTimestamp first; missing/0 timestamps last
+        live_items.sort(
+            key=lambda it: (
+                0 if float(it.get("openTimestamp") or 0.0) > 0 else 1,
+                -float(it.get("openTimestamp") or 0.0),
+                -int(it.get("liveId") or 0),
+                str(it.get("channelName") or ""),
+            )
+        )
+        live_items = live_items[:50]
+        active_keys = {str(it["notifKey"]) for it in live_items}
+
+        with self._notif_lock:
+            prev_payload = {
+                "items": [dict(it) for it in (self._live_notifications.get("items") or [])],
+                "unread": bool(self._live_notifications.get("unread", False)),
+            }
+            self._notif_read_keys &= active_keys
+            next_unread = any(str(it["notifKey"]) not in self._notif_read_keys for it in live_items)
+            next_payload = {
+                "items": live_items,
+                "unread": next_unread,
+            }
+            changed = (
+                [str(it.get("notifKey") or "") for it in prev_payload["items"]]
+                != [str(it.get("notifKey") or "") for it in live_items]
+                or [
+                    (it.get("liveTitle"), it.get("liveCategoryValue"), it.get("channelName"))
+                    for it in prev_payload["items"]
+                ]
+                != [
+                    (it.get("liveTitle"), it.get("liveCategoryValue"), it.get("channelName"))
+                    for it in live_items
+                ]
+                or prev_payload["unread"] != next_unread
+            )
+            self._live_notifications = next_payload
+
+        if changed:
+            self._push_js_event("__onLiveNotificationsUpdated", next_payload)
+        return {
+            "items": [dict(it) for it in live_items],
+            "unread": next_unread,
+        }
 
     def _notification_poll_loop(self) -> None:
         # Short initial delay so UI finishes startup before optional notification push
@@ -1553,14 +1826,7 @@ class Api:
         while not self._notif_stop_event.is_set():
             try:
                 if self._client.has_cookies():
-                    with self._notif_lock:
-                        is_base = not self._notif_baseline_done
-                    self._poll_live_notifications_once(is_baseline=is_base)
-                    with self._notif_lock:
-                        self._notif_baseline_done = True
-                else:
-                    with self._notif_lock:
-                        self._notif_baseline_done = False
+                    self._poll_live_notifications_once()
             except Exception:
                 pass
             if self._notif_stop_event.wait(25.0):
@@ -1701,7 +1967,10 @@ class Api:
             self._clear_caches()
             self.refresh_followed_channels()
             with self._notif_lock:
-                self._notif_baseline_done = False
+                self._notif_read_keys.clear()
+                self._live_notifications = {"items": [], "unread": False}
+            if not self._smoke_mode:
+                threading.Thread(target=self._poll_live_notifications_once, daemon=True).start()
 
         return self._login_manager.open_naver_login_window(on_success=_on_login_success)
 
@@ -1719,7 +1988,10 @@ class Api:
             self._clear_caches()
             self.refresh_followed_channels()
             with self._notif_lock:
-                self._notif_baseline_done = False
+                self._notif_read_keys.clear()
+                self._live_notifications = {"items": [], "unread": False}
+            if not self._smoke_mode:
+                threading.Thread(target=self._poll_live_notifications_once, daemon=True).start()
             with self._followed_lock:
                 res["followedChannelIds"] = sorted(self._followed_channel_ids)
                 res["followedNotifications"] = dict(self._followed_notifications)
@@ -1733,7 +2005,9 @@ class Api:
             self._followed_notifications = {}
             self._followed_loaded = False
         with self._notif_lock:
-            self._notif_baseline_done = False
+            self._notif_read_keys.clear()
+            self._live_notifications = {"items": [], "unread": False}
+        self._push_js_event("__onLiveNotificationsUpdated", {"items": [], "unread": False})
         return {"user": user}
 
 
@@ -2000,7 +2274,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("blueAccentApplied") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("themeRestoredDark") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("accentRestoredGreen") is True
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.05"
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.06"
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("loginModalSubRemoved") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusHiddenBefore") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusVisibleAfter") is True
@@ -2098,6 +2372,12 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (date_ui.get("v105Checks") or {}).get("dropdownOpenedOnClick") is True
             and (date_ui.get("v105Checks") or {}).get("redDotClearedOnOpen") is True
             and (date_ui.get("v105Checks") or {}).get("dropdownClosedOnBtn") is True
+            and (date_ui.get("v106Checks") or {}).get("badgeViewersRedDotPresent") is True
+            and (date_ui.get("v106Checks") or {}).get("followerCountNoAccentBorder") is True
+            and (date_ui.get("v106Checks") or {}).get("cardHeartAccentBorderPreserved") is True
+            and (date_ui.get("v106Checks") or {}).get("notifDropdownOpaque") is True
+            and (date_ui.get("v106Checks") or {}).get("notifOrderShortestFirst") is True
+            and (date_ui.get("v106Checks") or {}).get("notifTimeUptimeOnly") is True
         )
         report["steps"]["js_query"] = js_res
         report["steps"]["rendered_cards"] = int(rendered_count or 0)
@@ -2215,7 +2495,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and l_ui.get("smoothCatchupActiveOrLive") is True
             and isinstance(real_lat.get("latencySec"), (int, float))
             and float(real_lat.get("latencySec")) >= 0
-            and real_lat.get("source") in ("liveInfo", "pdt", "buffer")
+            and real_lat.get("source") in ("liveInfo", "pdt")
             and ar_12.get("atExact12") is True
             and ar_12.get("below12") is True
             and ar_12.get("wide1360x880") is True
@@ -2397,6 +2677,9 @@ def main() -> None:
         smoke_cfg = Path(tempfile.gettempdir()) / "chzzk_explorer_smoke_config.json"
         if smoke_cfg.exists():
             smoke_cfg.unlink()
+        smoke_stats = smoke_cfg.parent / "channel_stats_cache.json"
+        if smoke_stats.exists():
+            smoke_stats.unlink()
         api = Api(storage=AppStorage(config_path=smoke_cfg), smoke_mode=True)
         storage_dir = Path(tempfile.gettempdir()) / "chzzk_explorer_smoke_webview"
         storage_dir.mkdir(parents=True, exist_ok=True)

@@ -42,73 +42,14 @@ html[data-chzzk-hide-chat-ranking="1"] div:has(> strong[class*="_ranking_"]) {
 _RANKING_CSS_JSON = json.dumps(LIVE_CHAT_RANKING_CSS)
 
 LIVE_CHAT_POPUP_CSS = r"""
-aside#aside-chatting:has([role="alertdialog"], [role="dialog"]) {
-  overflow: visible !important;
-}
-aside#aside-chatting > div:has([role="alertdialog"], [role="dialog"]) {
-  overflow: visible !important;
-  z-index: 1005 !important;
-}
-aside#aside-chatting > div:last-child [role="alertdialog"]:not(:has([role="tablist"])),
-aside#aside-chatting > div > div[class*="_emoticon_"],
-aside#aside-chatting [role="alertdialog"][class*="_emoticon_"],
-aside#aside-chatting > div:last-child > div[class*="_layer_"]:not(:has([role="tablist"])) {
+aside#aside-chatting div[class*="_emoticon_"] {
   max-height: calc(100vh - 110px) !important;
-  z-index: 1006 !important;
 }
-aside#aside-chatting [role="dialog"],
-aside#aside-chatting div[class*="_layer_"]:has([role="tablist"]) {
-  max-height: calc(100vh - 8px) !important;
-  display: flex !important;
-  flex-direction: column !important;
-  overflow: hidden !important;
-  z-index: 1007 !important;
+aside#aside-chatting [role="alertdialog"]:has([class*="_profile_"] [class*="_thumbnail_"]) {
+  max-height: calc(100vh - 110px) !important;
 }
-aside#aside-chatting [role="dialog"] [role="alertdialog"],
-aside#aside-chatting div[class*="_layer_"]:has([role="tablist"]) [role="alertdialog"],
-aside#aside-chatting [role="alertdialog"]:has([role="tablist"]) {
-  max-height: 100% !important;
-  min-height: 0 !important;
-  flex: 1 1 auto !important;
-  display: flex !important;
-  flex-direction: column !important;
-  overflow: hidden !important;
-  z-index: 1007 !important;
-}
-aside#aside-chatting [role="dialog"] [role="alertdialog"] > div[class*="_header_"],
-aside#aside-chatting [role="dialog"] [role="alertdialog"] > div[class*="_footer_"],
-aside#aside-chatting [role="alertdialog"]:has([role="tablist"]) > div[class*="_header_"],
-aside#aside-chatting [role="alertdialog"]:has([role="tablist"]) > div[class*="_footer_"] {
-  flex: none !important;
-  position: relative !important;
-  z-index: 2 !important;
-  background-color: var(--sem-color-surface-neutral-weaker, inherit) !important;
-}
-aside#aside-chatting [role="dialog"] [role="alertdialog"] > div[class*="_contents_"],
-aside#aside-chatting [role="alertdialog"]:has([role="tablist"]) > div[class*="_contents_"],
-aside#aside-chatting div[class*="_container_"]:has(> div[class*="_header_"] > button[class*="_back_button_"]) > div[class*="_content_"] {
-  flex: 1 1 auto !important;
-  max-height: none !important;
-  min-height: 0 !important;
-  overflow-y: auto !important;
-}
-div[role="alertdialog"]:has([class*="_information_"] [class*="_thumbnail_"]),
-div[role="alertdialog"]:has([class*="_history_"]):has([class*="_thumbnail_"]) {
-  max-height: calc(100vh - 12px) !important;
-  z-index: 1008 !important;
-}
-div[role="alertdialog"]:has([class*="_history_"]):has([class*="_thumbnail_"]) > div[class*="_contents_"],
-div[role="alertdialog"]:has([class*="_information_"] [class*="_thumbnail_"]) > div[class*="_contents_"] {
-  overflow-y: auto !important;
-  min-height: 0 !important;
-}
-@media (max-height: 600px) {
-  div[class*="_dimmed_"]:has(> div[role="alertdialog"]) {
-    padding: 8px !important;
-  }
-  div[class*="_dimmed_"] > div[role="alertdialog"] {
-    max-height: calc(100vh - 16px) !important;
-  }
+aside#aside-chatting [role="dialog"] > [role="alertdialog"] {
+  max-height: calc(100vh - 16px) !important;
 }
 """.strip()
 
@@ -1013,6 +954,40 @@ LIVE_LATENCY_MONITOR_JS = r"""
   let highConsecutive = 0;
   let lastAutoTriggeredAt = 0;
   let reloadRequestedAt = 0;
+  let localClockOffsetMs = null;
+  let lastTrackedVideo = null;
+  const latWindow = [];
+
+  const getServerNowMs = () => {
+    const cfgOff = Number(window.__chzzkLatencyConfig?.serverClockOffsetMs);
+    if (Number.isFinite(cfgOff) && Math.abs(cfgOff) < 86400000) {
+      return Date.now() + cfgOff;
+    }
+    if (typeof localClockOffsetMs === 'number' && Number.isFinite(localClockOffsetMs)) {
+      return Date.now() + localClockOffsetMs;
+    }
+    return Date.now();
+  };
+
+  // Fallback client-side clock sync if backend offset was not injected yet
+  if (
+    window.__chzzkLatencyConfig?.serverClockOffsetMs == null &&
+    typeof fetch === 'function'
+  ) {
+    try {
+      const t0 = Date.now();
+      fetch('https://api.chzzk.naver.com/service/v1/server-time', { cache: 'no-store' })
+        .then((r) => (r && r.ok ? r.json() : null))
+        .then((d) => {
+          const t1 = Date.now();
+          const st = Number(d?.content?.serverTimestamp);
+          if (Number.isFinite(st) && st > 1e12) {
+            localClockOffsetMs = st - (t0 + t1) * 0.5;
+          }
+        })
+        .catch(() => {});
+    } catch {}
+  }
 
   const getActiveVideo = () => {
     const all = Array.from(document.querySelectorAll('video')).filter(
@@ -1042,6 +1017,70 @@ LIVE_LATENCY_MONITOR_JS = r"""
     }
   };
 
+  const readIngestTimestampFromTracks = (v) => {
+    if (!v || !v.textTracks) return null;
+    try {
+      let bestUtcMs = null;
+      for (let i = 0; i < v.textTracks.length; i++) {
+        const track = v.textTracks[i];
+        if (!track) continue;
+        const cues = track.activeCues || track.cues;
+        if (track.mode === 'disabled') {
+          try { track.mode = 'hidden'; } catch {}
+        }
+        const active = track.activeCues;
+        if (!active || !active.length) continue;
+        for (let j = active.length - 1; j >= 0; j--) {
+          const cue = active[j];
+          const rawText = String(cue?.text || cue?.value?.data || '');
+          if (!rawText) continue;
+          if (!rawText.includes('ingest-utc') && !String(track.label || track.id || '').includes('nmss')) {
+            continue;
+          }
+          const m = rawText.match(/ingest-utc["']?\s*[:=]\s*["']?([0-9.]{10,16})/i);
+          if (m) {
+            const num = Number(m[1]);
+            if (Number.isFinite(num) && num > 1e9) {
+              bestUtcMs = num > 1e12 ? num : num * 1000;
+              break;
+            }
+          }
+          const isoM = rawText.match(/ingest-utc["']?\s*[:=]\s*["']([^"']+)["']/i);
+          if (isoM) {
+            const parsed = Date.parse(isoM[1]);
+            if (Number.isFinite(parsed) && parsed > 1e12) {
+              bestUtcMs = parsed;
+              break;
+            }
+          }
+        }
+        if (bestUtcMs !== null) break;
+        void cues;
+      }
+      if (bestUtcMs !== null) {
+        const diffSec = (getServerNowMs() - bestUtcMs) / 1000;
+        if (Number.isFinite(diffSec) && diffSec >= 0 && diffSec < 300) {
+          return diffSec;
+        }
+      }
+    } catch {}
+    return null;
+  };
+
+  const smoothLatencySample = (v, rawSec) => {
+    if (v !== lastTrackedVideo) {
+      lastTrackedVideo = v;
+      latWindow.length = 0;
+    }
+    if (typeof rawSec !== 'number' || !Number.isFinite(rawSec)) {
+      return null;
+    }
+    latWindow.push(rawSec);
+    if (latWindow.length > 3) latWindow.shift();
+    const sorted = latWindow.slice().sort((a, b) => a - b);
+    return sorted[Math.floor(sorted.length / 2)];
+  };
+
   const readMetrics = () => {
     const v = getActiveVideo();
     const bufAhead = getVideoBufferAhead(v);
@@ -1051,7 +1090,19 @@ LIVE_LATENCY_MONITOR_JS = r"""
     let fps = '';
     let bitrate = null;
 
-    // 1. Primary: window.__getLiveInfo()
+    if (!v || v.readyState < 2 || v.seeking) {
+      return {
+        v,
+        latencySec: null,
+        bufferSec: typeof bufAhead === 'number' ? Number(bufAhead.toFixed(2)) : null,
+        source: '',
+        resolution,
+        fps,
+        bitrate,
+      };
+    }
+
+    // 1. Primary: window.__getLiveInfo() (read metadata even if latency calc throws on ABR)
     try {
       if (typeof window.__getLiveInfo === 'function') {
         const info = window.__getLiveInfo();
@@ -1059,7 +1110,7 @@ LIVE_LATENCY_MONITOR_JS = r"""
           resolution = String(info.resolution || '');
           fps = info.fps !== undefined && info.fps !== null ? String(info.fps) : '';
           bitrate = typeof info.bitrate === 'number' && Number.isFinite(info.bitrate) ? info.bitrate : null;
-          if (typeof info.latency === 'number' && Number.isFinite(info.latency) && info.latency >= 0) {
+          if (typeof info.latency === 'number' && Number.isFinite(info.latency) && info.latency >= 0 && info.latency < 300000) {
             latencySec = info.latency / 1000;
             source = 'liveInfo';
           }
@@ -1067,7 +1118,49 @@ LIVE_LATENCY_MONITOR_JS = r"""
       }
     } catch {}
 
-    // 2. Secondary fallback: window.__getPlayerPdt()
+    // 2. Direct LL-HLS textTrack metadata (com.navercorp.nmss.timestamp / ingest-utc) + server clock
+    if (latencySec === null) {
+      const trackSec = readIngestTimestampFromTracks(v);
+      if (typeof trackSec === 'number') {
+        latencySec = trackSec;
+        source = 'pdt';
+      }
+    }
+
+    // 3. Direct srcObject._getLiveLatency() (bypasses encodingTrack bug in __getLiveInfo)
+    if (latencySec === null) {
+      try {
+        if (v.srcObject && typeof v.srcObject._getLiveLatency === 'function') {
+          const rawLat = v.srcObject._getLiveLatency();
+          if (typeof rawLat === 'number' && Number.isFinite(rawLat) && rawLat >= 0) {
+            const sec = rawLat > 120 ? rawLat / 1000 : rawLat;
+            if (sec >= 0 && sec < 300) {
+              latencySec = sec;
+              source = 'liveInfo';
+            }
+          }
+        }
+      } catch {}
+    }
+
+    // 4. Millisecond startDate on active corePlayer + server clock
+    if (latencySec === null) {
+      try {
+        const core = v._corePlayer || v.__corePlayer;
+        const startDate = core && typeof core.getStartDate === 'function' ? core.getStartDate() : null;
+        const startMs = startDate instanceof Date ? startDate.getTime() : Number(startDate);
+        if (Number.isFinite(startMs) && startMs > 1e12 && Number.isFinite(v.currentTime)) {
+          const playbackMs = startMs + v.currentTime * 1000;
+          const diff = (getServerNowMs() - playbackMs) / 1000;
+          if (Number.isFinite(diff) && diff >= 0 && diff < 300) {
+            latencySec = diff;
+            source = 'pdt';
+          }
+        }
+      } catch {}
+    }
+
+    // 5. Fallback: window.__getPlayerPdt() compensated by CHZZK server clock offset
     if (latencySec === null) {
       try {
         if (typeof window.__getPlayerPdt === 'function') {
@@ -1075,7 +1168,7 @@ LIVE_LATENCY_MONITOR_JS = r"""
           const rawPdt = typeof pdtObj === 'number' ? pdtObj : (pdtObj && typeof pdtObj.pdt === 'number' ? pdtObj.pdt : null);
           if (typeof rawPdt === 'number' && rawPdt > 1e9) {
             const pdtMs = rawPdt > 1e12 ? rawPdt : rawPdt * 1000;
-            const diff = (Date.now() - pdtMs) / 1000;
+            const diff = (getServerNowMs() - pdtMs) / 1000;
             if (Number.isFinite(diff) && diff >= 0 && diff < 300) {
               latencySec = diff;
               source = 'pdt';
@@ -1085,17 +1178,14 @@ LIVE_LATENCY_MONITOR_JS = r"""
       } catch {}
     }
 
-    // 3. Tertiary fallback: <video> buffered ahead
-    if (latencySec === null && typeof bufAhead === 'number' && Number.isFinite(bufAhead)) {
-      latencySec = bufAhead;
-      source = 'buffer';
-    }
+    // Never fall back to <video> bufAhead as fake latency; keep '--' until real latency is measured.
+    const smoothed = smoothLatencySample(v, latencySec);
 
     return {
       v,
-      latencySec: typeof latencySec === 'number' ? Number(latencySec.toFixed(2)) : null,
+      latencySec: typeof smoothed === 'number' ? Number(smoothed.toFixed(2)) : null,
       bufferSec: typeof bufAhead === 'number' ? Number(bufAhead.toFixed(2)) : null,
-      source,
+      source: typeof smoothed === 'number' ? source : '',
       resolution,
       fps,
       bitrate,
@@ -1351,11 +1441,22 @@ def _normalize_latency_config(cfg: dict[str, Any] | None) -> dict[str, Any]:
         except (TypeError, ValueError):
             pass
 
+    raw_offset = raw.get("serverClockOffsetMs")
+    clock_offset_ms: float | None = None
+    if not isinstance(raw_offset, bool) and raw_offset is not None:
+        try:
+            off_val = float(raw_offset)
+            if off_val == off_val and abs(off_val) < 86_400_000:
+                clock_offset_ms = round(off_val, 1)
+        except (TypeError, ValueError):
+            pass
+
     return {
         "mode": mode,
         "smoothSpeed": speed,
         "autoEnabled": auto_enabled,
         "autoThreshold": thresh,
+        "serverClockOffsetMs": clock_offset_ms,
     }
 
 
@@ -2434,6 +2535,8 @@ class LivePaneManager:
         """Update latency monitoring/auto-correction config and push to active WebView2 slots."""
         norm = _normalize_latency_config(config)
         with self._lock:
+            if (not isinstance(config, dict) or "serverClockOffsetMs" not in config) and self._latency_config.get("serverClockOffsetMs") is not None:
+                norm["serverClockOffsetMs"] = self._latency_config.get("serverClockOffsetMs")
             self._latency_config = norm
             webviews = [
                 s["webview"]
