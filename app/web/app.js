@@ -5939,7 +5939,11 @@
       const slot1Rect = $("liveSlot1").getBoundingClientRect();
 
       const cards = Array.from(document.querySelectorAll(".stream-card"));
-      const nonAdultCards = cards.filter((c) => !c.querySelector(".badge-adult"));
+      const nonAdultAll = cards.filter((c) => !c.querySelector(".badge-adult"));
+      const globallyPlayable = nonAdultAll.filter(
+        (c) => String(c.__streamItem?.categoryType || "").toUpperCase() !== "SPORTS"
+      );
+      const nonAdultCards = globallyPlayable.length >= 2 ? globallyPlayable : nonAdultAll;
       const card1 = nonAdultCards[0] || cards[0];
       const card2 = nonAdultCards[1] || cards[1];
       if (!card1 || !card2) {
