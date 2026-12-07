@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 import random
 from typing import Any, Iterable
 
@@ -151,6 +152,25 @@ def _is_talk_stream(stream: dict[str, Any]) -> bool:
     return cat == "talk" or cat_val == "talk"
 
 
+def _matches_category_norm(
+    stream: dict[str, Any],
+    ctype_lower: str,
+    cid_lower: str,
+    talk_only: bool,
+) -> bool:
+    if cid_lower:
+        stream_cat = str(stream.get("liveCategory") or "").strip().lower()
+        if stream_cat != cid_lower:
+            return False
+        stream_ctype = str(stream.get("categoryType") or "").strip().lower()
+        if ctype_lower and stream_ctype and stream_ctype != ctype_lower:
+            return False
+        return True
+    if talk_only:
+        return _is_talk_stream(stream)
+    return True
+
+
 def _matches_category(
     stream: dict[str, Any],
     category_type: str,
@@ -159,28 +179,32 @@ def _matches_category(
 ) -> bool:
     cid = str(category_id or "").strip().lower()
     ctype = str(category_type or "").strip().lower()
-    if cid:
-        stream_cat = str(stream.get("liveCategory") or "").strip().lower()
-        if stream_cat != cid:
-            return False
-        stream_ctype = str(stream.get("categoryType") or "").strip().lower()
-        if ctype and stream_ctype and stream_ctype != ctype:
-            return False
-        return True
-    if talk_only:
-        return _is_talk_stream(stream)
-    return True
+    return _matches_category_norm(stream, ctype, cid, talk_only)
 
 
+@lru_cache(maxsize=8192)
 def _parse_open_timestamp(open_date: str) -> float:
     if not open_date:
         return 0.0
+    raw = str(open_date).strip()[:19]
+    if len(raw) >= 19:
+        try:
+            return datetime.fromisoformat(raw.replace(" ", "T", 1)).replace(tzinfo=KST).timestamp()
+        except ValueError:
+            pass
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
         try:
-            return datetime.strptime(open_date[:19], fmt).replace(tzinfo=KST).timestamp()
+            return datetime.strptime(raw, fmt).replace(tzinfo=KST).timestamp()
         except ValueError:
             continue
     return 0.0
+
+
+def _stream_open_ts(stream: dict[str, Any]) -> float:
+    cached = stream.get("openTimestamp")
+    if isinstance(cached, (int, float)) and not isinstance(cached, bool) and cached > 0.0:
+        return float(cached)
+    return _parse_open_timestamp(str(stream.get("openDate") or ""))
 
 
 def apply_filters_and_sort(
@@ -191,6 +215,10 @@ def apply_filters_and_sort(
     category_id: str = "",
     min_viewers: int | None = None,
     max_viewers: int | None = None,
+    min_followers: int | None = None,
+    max_followers: int | None = None,
+    min_total_live_hours: int | None = None,
+    max_total_live_hours: int | None = None,
     first_broadcast_start: str = "",
     first_broadcast_end: str = "",
     uptime_min_minutes: int | None = None,
@@ -211,6 +239,16 @@ def apply_filters_and_sort(
     """Filter and sort live stream items according to user preferences."""
     if min_viewers is not None and max_viewers is not None and min_viewers > max_viewers:
         return []
+    if min_followers is not None and max_followers is not None and min_followers > max_followers:
+        return []
+    if (
+        min_total_live_hours is not None
+        and max_total_live_hours is not None
+        and min_total_live_hours > max_total_live_hours
+    ):
+        return []
+    has_follower_filter = min_followers is not None or max_followers is not None
+    has_total_hours_filter = min_total_live_hours is not None or max_total_live_hours is not None
 
     fb_start = str(first_broadcast_start or "").strip()[:10]
     fb_end = str(first_broadcast_end or "").strip()[:10]
@@ -249,8 +287,11 @@ def apply_filters_and_sort(
     blocked = blocked_channel_ids or set()
     norm_follow_filter = follow_filter if follow_filter in ("following", "not_following") else "all"
     followed_set = followed_channel_ids
+    cid_lower = str(category_id or "").strip().lower()
+    ctype_lower = str(category_type or "").strip().lower()
     query = str(search_query or "").strip().lower()
     inc_mode = "and" if include_mode == "and" else "or"
+    need_tags = bool(exc_tag_set or inc_set_groups or query)
 
     filtered: list[dict[str, Any]] = []
     for stream in streams:
@@ -265,7 +306,7 @@ def apply_filters_and_sort(
             if cid and cid in followed_set:
                 continue
 
-        if not _matches_category(stream, category_type, category_id, talk_only):
+        if not _matches_category_norm(stream, ctype_lower, cid_lower, talk_only):
             continue
 
         viewers = int(stream.get("concurrentUserCount") or 0)
@@ -273,6 +314,26 @@ def apply_filters_and_sort(
             continue
         if max_viewers is not None and viewers > max_viewers:
             continue
+
+        if has_follower_filter:
+            f_cnt = stream.get("followerCount")
+            if not isinstance(f_cnt, (int, float)) or isinstance(f_cnt, bool):
+                continue
+            f_val = int(f_cnt)
+            if min_followers is not None and f_val < min_followers:
+                continue
+            if max_followers is not None and f_val > max_followers:
+                continue
+
+        if has_total_hours_filter:
+            t_hrs = stream.get("totalLiveHours")
+            if not isinstance(t_hrs, (int, float)) or isinstance(t_hrs, bool):
+                continue
+            h_val = int(t_hrs)
+            if min_total_live_hours is not None and h_val < min_total_live_hours:
+                continue
+            if max_total_live_hours is not None and h_val > max_total_live_hours:
+                continue
 
         if has_fb_filter:
             fb_date = str(stream.get("firstBroadcastDate") or "").strip()[:10]
@@ -284,7 +345,7 @@ def apply_filters_and_sort(
                 continue
 
         if has_uptime_filter:
-            open_ts = _parse_open_timestamp(str(stream.get("openDate") or ""))
+            open_ts = _stream_open_ts(stream)
             if open_ts <= 0.0:
                 continue
             uptime_mins = max(0, int((ref_now - open_ts) // 60))
@@ -293,32 +354,33 @@ def apply_filters_and_sort(
             if uptime_max_minutes is not None and uptime_mins > uptime_max_minutes:
                 continue
 
-        stream_tags = _normalize_tag_list(stream.get("tags") or [])
-        stream_tag_set = set(stream_tags)
+        if need_tags:
+            stream_tags = _normalize_tag_list(stream.get("tags") or [])
+            stream_tag_set = set(stream_tags)
 
-        # Exclude tagsets (including exclude custom tagset) take precedence over include tagsets.
-        if exc_tag_set and not stream_tag_set.isdisjoint(exc_tag_set):
-            continue
-
-        if inc_set_groups:
-            if inc_mode == "and":
-                if not all(not stream_tag_set.isdisjoint(group) for group in inc_set_groups):
-                    continue
-            else:
-                if not any(not stream_tag_set.isdisjoint(group) for group in inc_set_groups):
-                    continue
-
-        if query:
-            title = str(stream.get("liveTitle") or "").lower()
-            cname = str(stream.get("channelName") or "").lower()
-            cat_val = str(stream.get("liveCategoryValue") or "").lower()
-            if (
-                query not in title
-                and query not in cname
-                and query not in cat_val
-                and not any(query in st for st in stream_tags)
-            ):
+            # Exclude tagsets (including exclude custom tagset) take precedence over include tagsets.
+            if exc_tag_set and not stream_tag_set.isdisjoint(exc_tag_set):
                 continue
+
+            if inc_set_groups:
+                if inc_mode == "and":
+                    if not all(not stream_tag_set.isdisjoint(group) for group in inc_set_groups):
+                        continue
+                else:
+                    if not any(not stream_tag_set.isdisjoint(group) for group in inc_set_groups):
+                        continue
+
+            if query:
+                title = str(stream.get("liveTitle") or "").lower()
+                cname = str(stream.get("channelName") or "").lower()
+                cat_val = str(stream.get("liveCategoryValue") or "").lower()
+                if (
+                    query not in title
+                    and query not in cname
+                    and query not in cat_val
+                    and not any(query in st for st in stream_tags)
+                ):
+                    continue
 
         filtered.append(stream)
 
@@ -326,20 +388,20 @@ def apply_filters_and_sort(
         filtered.sort(
             key=lambda s: (
                 int(s.get("concurrentUserCount") or 0),
-                -_parse_open_timestamp(str(s.get("openDate") or "")),
+                -_stream_open_ts(s),
                 -int(s.get("liveId") or 0),
             )
         )
     elif sort_by == "latest":
         filtered.sort(
             key=lambda s: (
-                -_parse_open_timestamp(str(s.get("openDate") or "")),
+                -_stream_open_ts(s),
                 -int(s.get("liveId") or 0),
             )
         )
     elif sort_by == "oldest":
         def _oldest_key(s: dict[str, Any]) -> tuple[bool, float, int]:
-            ts = _parse_open_timestamp(str(s.get("openDate") or ""))
+            ts = _stream_open_ts(s)
             return (ts <= 0.0, ts, int(s.get("liveId") or 0))
 
         filtered.sort(key=_oldest_key)
@@ -351,7 +413,7 @@ def apply_filters_and_sort(
         filtered.sort(
             key=lambda s: (
                 -int(s.get("concurrentUserCount") or 0),
-                -_parse_open_timestamp(str(s.get("openDate") or "")),
+                -_stream_open_ts(s),
                 -int(s.get("liveId") or 0),
             )
         )

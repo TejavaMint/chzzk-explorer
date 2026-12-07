@@ -52,6 +52,34 @@
           <span id="blockedCountBadge" class="pill-count">0</span>
         </button>
 
+        <div id="notifBellWrap" class="notif-bell-wrap hidden">
+          <button
+            id="notifBellBtn"
+            type="button"
+            class="btn btn-secondary notif-bell-btn"
+            aria-label="알림 수신함"
+            aria-expanded="false"
+            title="라이브 알림 수신함"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"></path>
+              <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+            </svg>
+            <span id="notifUnreadDot" class="notif-unread-dot hidden" aria-hidden="true"></span>
+          </button>
+
+          <div id="notifDropdown" class="notif-dropdown hidden" role="dialog" aria-label="알림 수신함">
+            <div class="notif-dropdown-header">
+              <strong>수신함</strong>
+              <button id="notifCloseBtn" type="button" class="modal-close notif-close-btn" aria-label="수신함 닫기">×</button>
+            </div>
+            <div id="notifList" class="notif-list"></div>
+            <div id="notifEmptyState" class="notif-empty-state hidden">
+              알림 설정한 채널의 라이브 시작 내역이 아직 없습니다.
+            </div>
+          </div>
+        </div>
+
         <div id="authArea" class="auth-area">
           <button id="loginOpenBtn" class="btn btn-primary">로그인</button>
         </div>
@@ -90,284 +118,444 @@
         </section>
 
           <!-- Category Filter -->
-        <section class="filter-section" id="categoryFilterSection">
+        <section class="filter-section" id="categoryFilterSection" data-filter-section="category">
           <div class="section-title-row">
-            <h3 id="currentCategoryTitle" class="category-title">
-              현재 카테고리 : <span id="currentCategoryValue" class="category-value">미지정</span>
-            </h3>
+            <button type="button" class="section-collapse-btn" data-collapse-section="category" aria-expanded="true">
+              <svg class="section-collapse-chevron" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"/>
+              </svg>
+              <h3 id="currentCategoryTitle" class="category-title">
+                현재 카테고리 : <span id="currentCategoryValue" class="category-value">미지정</span>
+              </h3>
+            </button>
             <button id="clearCategoryBtn" type="button" class="text-btn section-clear-btn hidden" title="카테고리 필터 해제">삭제</button>
           </div>
-          <div class="category-action-row">
-            <button id="talkCategoryBtn" type="button" class="category-action-btn">talk 방송만 보기</button>
-            <button id="openCategoryModalBtn" type="button" class="category-action-btn category-find-btn">찾기</button>
+          <div class="filter-section-body">
+            <div class="category-action-row">
+              <button id="talkCategoryBtn" type="button" class="category-action-btn">talk 방송만 보기</button>
+              <button id="openCategoryModalBtn" type="button" class="category-action-btn category-find-btn">찾기</button>
+            </div>
           </div>
         </section>
 
         <!-- Viewer Count Range -->
-        <section class="filter-section">
+        <section class="filter-section" data-filter-section="viewers">
           <div class="section-title-row">
-            <h3>시청자수 범위</h3>
+            <button type="button" class="section-collapse-btn" data-collapse-section="viewers" aria-expanded="true">
+              <svg class="section-collapse-chevron" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"/>
+              </svg>
+              <h3>시청자수 범위</h3>
+            </button>
             <button id="clearViewerRangeBtn" type="button" class="text-btn section-clear-btn hidden">삭제</button>
           </div>
-          <div class="range-inputs">
-            <input id="minViewersInput" type="text" inputmode="numeric" value="0" aria-label="시청자수 하한" />
-            <span class="range-sep">~</span>
-            <input id="maxViewersInput" type="text" inputmode="numeric" value="무제한" aria-label="시청자수 상한" />
-          </div>
-          <div id="rangeWarning" class="field-warning hidden">
-            하한이 상한보다 클 수 없습니다.
-          </div>
-          <div class="viewer-preset-group">
-            <div class="preset-group-label-row">
-              <span class="preset-group-label">하한</span>
-              <button id="clearMinViewerBtn" type="button" class="text-btn section-clear-btn hidden" title="시청자수 하한 해제">삭제</button>
+          <div class="filter-section-body">
+            <div class="range-inputs">
+              <input id="minViewersInput" type="text" inputmode="numeric" value="0" aria-label="시청자수 하한" />
+              <span class="range-sep">~</span>
+              <input id="maxViewersInput" type="text" inputmode="numeric" value="무제한" aria-label="시청자수 상한" />
             </div>
-            <div class="viewer-preset-grid" id="minViewerPresets">
-              <button type="button" class="preset-btn" data-value="1">1</button>
-              <button type="button" class="preset-btn" data-value="3">3</button>
-              <button type="button" class="preset-btn" data-value="5">5</button>
-              <button type="button" class="preset-btn" data-value="10">10</button>
-              <button type="button" class="preset-btn" data-value="20">20</button>
-              <button type="button" class="preset-btn" data-value="30">30</button>
-              <button type="button" class="preset-btn" data-value="50">50</button>
-              <button type="button" class="preset-btn" data-value="100">100</button>
-              <button type="button" class="preset-btn" data-value="300">300</button>
-              <button type="button" class="preset-btn" data-value="1000">1000</button>
+            <div id="rangeWarning" class="field-warning hidden">
+              하한이 상한보다 클 수 없습니다.
+            </div>
+            <div class="viewer-preset-group">
+              <div class="preset-group-label-row">
+                <span class="preset-group-label">하한</span>
+                <button id="clearMinViewerBtn" type="button" class="text-btn section-clear-btn hidden" title="시청자수 하한 해제">삭제</button>
+              </div>
+              <div class="viewer-preset-grid" id="minViewerPresets">
+                <button type="button" class="preset-btn" data-value="1">1</button>
+                <button type="button" class="preset-btn" data-value="3">3</button>
+                <button type="button" class="preset-btn" data-value="5">5</button>
+                <button type="button" class="preset-btn" data-value="10">10</button>
+                <button type="button" class="preset-btn" data-value="20">20</button>
+                <button type="button" class="preset-btn" data-value="30">30</button>
+                <button type="button" class="preset-btn" data-value="50">50</button>
+                <button type="button" class="preset-btn" data-value="100">100</button>
+                <button type="button" class="preset-btn" data-value="300">300</button>
+                <button type="button" class="preset-btn" data-value="1000">1000</button>
+              </div>
+            </div>
+            <div class="viewer-preset-group">
+              <div class="preset-group-label-row">
+                <span class="preset-group-label">상한</span>
+                <button id="clearMaxViewerBtn" type="button" class="text-btn section-clear-btn hidden" title="시청자수 상한 해제">삭제</button>
+              </div>
+              <div class="viewer-preset-grid" id="maxViewerPresets">
+                <button type="button" class="preset-btn" data-value="1">1</button>
+                <button type="button" class="preset-btn" data-value="3">3</button>
+                <button type="button" class="preset-btn" data-value="5">5</button>
+                <button type="button" class="preset-btn" data-value="10">10</button>
+                <button type="button" class="preset-btn" data-value="20">20</button>
+                <button type="button" class="preset-btn" data-value="30">30</button>
+                <button type="button" class="preset-btn" data-value="50">50</button>
+                <button type="button" class="preset-btn" data-value="100">100</button>
+                <button type="button" class="preset-btn" data-value="300">300</button>
+                <button type="button" class="preset-btn" data-value="1000">1000</button>
+              </div>
             </div>
           </div>
-          <div class="viewer-preset-group">
-            <div class="preset-group-label-row">
-              <span class="preset-group-label">상한</span>
-              <button id="clearMaxViewerBtn" type="button" class="text-btn section-clear-btn hidden" title="시청자수 상한 해제">삭제</button>
+        </section>
+
+        <!-- Follower Count Range -->
+        <section class="filter-section" data-filter-section="followers">
+          <div class="section-title-row">
+            <button type="button" class="section-collapse-btn" data-collapse-section="followers" aria-expanded="true">
+              <svg class="section-collapse-chevron" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"/>
+              </svg>
+              <h3>팔로워 수</h3>
+            </button>
+            <button id="clearFollowersRangeBtn" type="button" class="text-btn section-clear-btn hidden">삭제</button>
+          </div>
+          <div class="filter-section-body">
+            <div class="range-inputs">
+              <input id="minFollowersInput" type="text" inputmode="numeric" value="0" aria-label="팔로워 수 하한" />
+              <span class="range-sep">~</span>
+              <input id="maxFollowersInput" type="text" inputmode="numeric" value="무제한" aria-label="팔로워 수 상한" />
             </div>
-            <div class="viewer-preset-grid" id="maxViewerPresets">
-              <button type="button" class="preset-btn" data-value="1">1</button>
-              <button type="button" class="preset-btn" data-value="3">3</button>
-              <button type="button" class="preset-btn" data-value="5">5</button>
-              <button type="button" class="preset-btn" data-value="10">10</button>
-              <button type="button" class="preset-btn" data-value="20">20</button>
-              <button type="button" class="preset-btn" data-value="30">30</button>
-              <button type="button" class="preset-btn" data-value="50">50</button>
-              <button type="button" class="preset-btn" data-value="100">100</button>
-              <button type="button" class="preset-btn" data-value="300">300</button>
-              <button type="button" class="preset-btn" data-value="1000">1000</button>
+            <div id="followerRangeWarning" class="field-warning hidden">
+              하한이 상한보다 클 수 없습니다.
+            </div>
+            <div class="viewer-preset-group">
+              <div class="preset-group-label-row">
+                <span class="preset-group-label">하한</span>
+                <button id="clearMinFollowersBtn" type="button" class="text-btn section-clear-btn hidden" title="팔로워 수 하한 해제">삭제</button>
+              </div>
+              <div class="viewer-preset-grid" id="minFollowerPresets">
+                <button type="button" class="preset-btn" data-value="10">10</button>
+                <button type="button" class="preset-btn" data-value="50">50</button>
+                <button type="button" class="preset-btn" data-value="150">150</button>
+                <button type="button" class="preset-btn" data-value="300">300</button>
+                <button type="button" class="preset-btn" data-value="500">500</button>
+                <button type="button" class="preset-btn" data-value="1000">1,000</button>
+                <button type="button" class="preset-btn" data-value="3000">3,000</button>
+                <button type="button" class="preset-btn" data-value="5000">5,000</button>
+                <button type="button" class="preset-btn" data-value="10000">1만</button>
+                <button type="button" class="preset-btn" data-value="50000">5만</button>
+              </div>
+            </div>
+            <div class="viewer-preset-group">
+              <div class="preset-group-label-row">
+                <span class="preset-group-label">상한</span>
+                <button id="clearMaxFollowersBtn" type="button" class="text-btn section-clear-btn hidden" title="팔로워 수 상한 해제">삭제</button>
+              </div>
+              <div class="viewer-preset-grid" id="maxFollowerPresets">
+                <button type="button" class="preset-btn" data-value="10">10</button>
+                <button type="button" class="preset-btn" data-value="50">50</button>
+                <button type="button" class="preset-btn" data-value="150">150</button>
+                <button type="button" class="preset-btn" data-value="300">300</button>
+                <button type="button" class="preset-btn" data-value="500">500</button>
+                <button type="button" class="preset-btn" data-value="1000">1,000</button>
+                <button type="button" class="preset-btn" data-value="3000">3,000</button>
+                <button type="button" class="preset-btn" data-value="5000">5,000</button>
+                <button type="button" class="preset-btn" data-value="10000">1만</button>
+                <button type="button" class="preset-btn" data-value="50000">5만</button>
+              </div>
             </div>
           </div>
         </section>
 
         <!-- Channel First Broadcast Date Filter -->
-        <section class="filter-section">
+        <section class="filter-section" data-filter-section="first_broadcast">
           <div class="section-title-row">
-            <h3>방송 시작 날짜</h3>
+            <button type="button" class="section-collapse-btn" data-collapse-section="first_broadcast" aria-expanded="true">
+              <svg class="section-collapse-chevron" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"/>
+              </svg>
+              <h3>방송 시작 날짜</h3>
+            </button>
             <button id="clearFirstBroadcastBtn" type="button" class="text-btn section-clear-btn hidden">삭제</button>
           </div>
-          <div class="range-inputs">
-            <div class="date-input-wrap">
-              <input id="firstBroadcastStartInput" type="text" placeholder="년-월-일" aria-label="방송 시작 날짜 하한" autocomplete="off" />
-              <button id="firstBroadcastStartPickerBtn" type="button" class="date-picker-btn" title="달력에서 선택" aria-label="하한 날짜 선택">
-                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="3" y="4" width="18" height="18" rx="2"/>
-                  <line x1="16" y1="2" x2="16" y2="6"/>
-                  <line x1="8" y1="2" x2="8" y2="6"/>
-                  <line x1="3" y1="10" x2="21" y2="10"/>
-                </svg>
-              </button>
-              <input id="firstBroadcastStartPicker" type="date" class="date-picker-native" tabindex="-1" aria-hidden="true" />
+          <div class="filter-section-body">
+            <div class="range-inputs">
+              <div class="date-input-wrap">
+                <input id="firstBroadcastStartInput" type="text" placeholder="년-월-일" aria-label="방송 시작 날짜 하한" autocomplete="off" />
+                <button id="firstBroadcastStartPickerBtn" type="button" class="date-picker-btn" title="달력에서 선택" aria-label="하한 날짜 선택">
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="4" width="18" height="18" rx="2"/>
+                    <line x1="16" y1="2" x2="16" y2="6"/>
+                    <line x1="8" y1="2" x2="8" y2="6"/>
+                    <line x1="3" y1="10" x2="21" y2="10"/>
+                  </svg>
+                </button>
+                <input id="firstBroadcastStartPicker" type="date" class="date-picker-native" tabindex="-1" aria-hidden="true" />
+              </div>
+              <span class="range-sep">~</span>
+              <div class="date-input-wrap">
+                <input id="firstBroadcastEndInput" type="text" placeholder="년-월-일" aria-label="방송 시작 날짜 상한" autocomplete="off" />
+                <button id="firstBroadcastEndPickerBtn" type="button" class="date-picker-btn" title="달력에서 선택" aria-label="상한 날짜 선택">
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="4" width="18" height="18" rx="2"/>
+                    <line x1="16" y1="2" x2="16" y2="6"/>
+                    <line x1="8" y1="2" x2="8" y2="6"/>
+                    <line x1="3" y1="10" x2="21" y2="10"/>
+                  </svg>
+                </button>
+                <input id="firstBroadcastEndPicker" type="date" class="date-picker-native" tabindex="-1" aria-hidden="true" />
+              </div>
             </div>
-            <span class="range-sep">~</span>
-            <div class="date-input-wrap">
-              <input id="firstBroadcastEndInput" type="text" placeholder="년-월-일" aria-label="방송 시작 날짜 상한" autocomplete="off" />
-              <button id="firstBroadcastEndPickerBtn" type="button" class="date-picker-btn" title="달력에서 선택" aria-label="상한 날짜 선택">
-                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="3" y="4" width="18" height="18" rx="2"/>
-                  <line x1="16" y1="2" x2="16" y2="6"/>
-                  <line x1="8" y1="2" x2="8" y2="6"/>
-                  <line x1="3" y1="10" x2="21" y2="10"/>
-                </svg>
-              </button>
-              <input id="firstBroadcastEndPicker" type="date" class="date-picker-native" tabindex="-1" aria-hidden="true" />
+            <div id="dateRangeWarning" class="field-warning hidden">
+              시작일이 종료일보다 늦을 수 없습니다.
             </div>
-          </div>
-          <div id="dateRangeWarning" class="field-warning hidden">
-            시작일이 종료일보다 늦을 수 없습니다.
-          </div>
-          <div class="viewer-preset-group">
-            <div class="preset-group-label-row">
-              <span class="preset-group-label">하한</span>
-              <button id="clearFirstBroadcastMinBtn" type="button" class="text-btn section-clear-btn hidden" title="방송 시작 날짜 하한 해제">삭제</button>
+            <div class="viewer-preset-group">
+              <div class="preset-group-label-row">
+                <span class="preset-group-label">하한</span>
+                <button id="clearFirstBroadcastMinBtn" type="button" class="text-btn section-clear-btn hidden" title="방송 시작 날짜 하한 해제">삭제</button>
+              </div>
+              <div class="viewer-preset-grid" id="minDatePresets">
+                <button type="button" class="preset-btn" data-preset="today">오늘</button>
+                <button type="button" class="preset-btn" data-preset="3days">3일</button>
+                <button type="button" class="preset-btn" data-preset="week">1주</button>
+                <button type="button" class="preset-btn" data-preset="2weeks">2주</button>
+                <button type="button" class="preset-btn" data-preset="month">1개월</button>
+                <button type="button" class="preset-btn" data-preset="2months">2개월</button>
+                <button type="button" class="preset-btn" data-preset="3months">3개월</button>
+                <button type="button" class="preset-btn" data-preset="6months">6개월</button>
+                <button type="button" class="preset-btn" data-preset="year">1년</button>
+                <button type="button" class="preset-btn" data-preset="2years">2년</button>
+              </div>
             </div>
-            <div class="viewer-preset-grid" id="minDatePresets">
-              <button type="button" class="preset-btn" data-preset="today">오늘</button>
-              <button type="button" class="preset-btn" data-preset="3days">3일</button>
-              <button type="button" class="preset-btn" data-preset="week">1주</button>
-              <button type="button" class="preset-btn" data-preset="2weeks">2주</button>
-              <button type="button" class="preset-btn" data-preset="month">1개월</button>
-              <button type="button" class="preset-btn" data-preset="2months">2개월</button>
-              <button type="button" class="preset-btn" data-preset="3months">3개월</button>
-              <button type="button" class="preset-btn" data-preset="6months">6개월</button>
-              <button type="button" class="preset-btn" data-preset="year">1년</button>
-              <button type="button" class="preset-btn" data-preset="2years">2년</button>
-            </div>
-          </div>
-          <div class="viewer-preset-group">
-            <div class="preset-group-label-row">
-              <span class="preset-group-label">상한</span>
-              <button id="clearFirstBroadcastMaxBtn" type="button" class="text-btn section-clear-btn hidden" title="방송 시작 날짜 상한 해제">삭제</button>
-            </div>
-            <div class="viewer-preset-grid" id="maxDatePresets">
-              <button type="button" class="preset-btn" data-preset="today">오늘</button>
-              <button type="button" class="preset-btn" data-preset="3days">3일</button>
-              <button type="button" class="preset-btn" data-preset="week">1주</button>
-              <button type="button" class="preset-btn" data-preset="2weeks">2주</button>
-              <button type="button" class="preset-btn" data-preset="month">1개월</button>
-              <button type="button" class="preset-btn" data-preset="2months">2개월</button>
-              <button type="button" class="preset-btn" data-preset="3months">3개월</button>
-              <button type="button" class="preset-btn" data-preset="6months">6개월</button>
-              <button type="button" class="preset-btn" data-preset="year">1년</button>
-              <button type="button" class="preset-btn" data-preset="2years">2년</button>
+            <div class="viewer-preset-group">
+              <div class="preset-group-label-row">
+                <span class="preset-group-label">상한</span>
+                <button id="clearFirstBroadcastMaxBtn" type="button" class="text-btn section-clear-btn hidden" title="방송 시작 날짜 상한 해제">삭제</button>
+              </div>
+              <div class="viewer-preset-grid" id="maxDatePresets">
+                <button type="button" class="preset-btn" data-preset="today">오늘</button>
+                <button type="button" class="preset-btn" data-preset="3days">3일</button>
+                <button type="button" class="preset-btn" data-preset="week">1주</button>
+                <button type="button" class="preset-btn" data-preset="2weeks">2주</button>
+                <button type="button" class="preset-btn" data-preset="month">1개월</button>
+                <button type="button" class="preset-btn" data-preset="2months">2개월</button>
+                <button type="button" class="preset-btn" data-preset="3months">3개월</button>
+                <button type="button" class="preset-btn" data-preset="6months">6개월</button>
+                <button type="button" class="preset-btn" data-preset="year">1년</button>
+                <button type="button" class="preset-btn" data-preset="2years">2년</button>
+              </div>
             </div>
           </div>
         </section>
 
         <!-- Stream Uptime Filter -->
-        <section class="filter-section">
+        <section class="filter-section" data-filter-section="uptime">
           <div class="section-title-row">
-            <h3>방송 시간</h3>
+            <button type="button" class="section-collapse-btn" data-collapse-section="uptime" aria-expanded="true">
+              <svg class="section-collapse-chevron" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"/>
+              </svg>
+              <h3>업타임</h3>
+            </button>
             <button id="clearUptimeBtn" type="button" class="text-btn section-clear-btn hidden">삭제</button>
           </div>
-          <div class="range-inputs">
-            <input id="minUptimeInput" type="text" value="0분" aria-label="방송 시간 하한" />
-            <span class="range-sep">~</span>
-            <input id="maxUptimeInput" type="text" value="무제한" aria-label="방송 시간 상한" />
-          </div>
-          <div id="uptimeRangeWarning" class="field-warning hidden">
-            최소 시간이 최대 시간보다 클 수 없습니다.
-          </div>
-          <div class="viewer-preset-group">
-            <div class="preset-group-label-row">
-              <span class="preset-group-label">하한</span>
-              <button id="clearMinUptimeBtn" type="button" class="text-btn section-clear-btn hidden" title="방송 시간 하한 해제">삭제</button>
+          <div class="filter-section-body">
+            <div class="range-inputs">
+              <input id="minUptimeInput" type="text" value="0분" aria-label="업타임 하한" />
+              <span class="range-sep">~</span>
+              <input id="maxUptimeInput" type="text" value="무제한" aria-label="업타임 상한" />
             </div>
-            <div class="viewer-preset-grid" id="minUptimePresets">
-              <button type="button" class="preset-btn" data-minutes="5">5분</button>
-              <button type="button" class="preset-btn" data-minutes="10">10분</button>
-              <button type="button" class="preset-btn" data-minutes="30">30분</button>
-              <button type="button" class="preset-btn" data-minutes="60">1시간</button>
-              <button type="button" class="preset-btn" data-minutes="120">2시간</button>
-              <button type="button" class="preset-btn" data-minutes="180">3시간</button>
-              <button type="button" class="preset-btn" data-minutes="360">6시간</button>
-              <button type="button" class="preset-btn" data-minutes="720">12시간</button>
-              <button type="button" class="preset-btn" data-minutes="1440">1일</button>
-              <button type="button" class="preset-btn" data-minutes="2880">2일</button>
+            <div id="uptimeRangeWarning" class="field-warning hidden">
+              최소 시간이 최대 시간보다 클 수 없습니다.
+            </div>
+            <div class="viewer-preset-group">
+              <div class="preset-group-label-row">
+                <span class="preset-group-label">하한</span>
+                <button id="clearMinUptimeBtn" type="button" class="text-btn section-clear-btn hidden" title="업타임 하한 해제">삭제</button>
+              </div>
+              <div class="viewer-preset-grid" id="minUptimePresets">
+                <button type="button" class="preset-btn" data-minutes="5">5분</button>
+                <button type="button" class="preset-btn" data-minutes="10">10분</button>
+                <button type="button" class="preset-btn" data-minutes="30">30분</button>
+                <button type="button" class="preset-btn" data-minutes="60">1시간</button>
+                <button type="button" class="preset-btn" data-minutes="120">2시간</button>
+                <button type="button" class="preset-btn" data-minutes="180">3시간</button>
+                <button type="button" class="preset-btn" data-minutes="360">6시간</button>
+                <button type="button" class="preset-btn" data-minutes="720">12시간</button>
+                <button type="button" class="preset-btn" data-minutes="1440">1일</button>
+                <button type="button" class="preset-btn" data-minutes="2880">2일</button>
+              </div>
+            </div>
+            <div class="viewer-preset-group">
+              <div class="preset-group-label-row">
+                <span class="preset-group-label">상한</span>
+                <button id="clearMaxUptimeBtn" type="button" class="text-btn section-clear-btn hidden" title="업타임 상한 해제">삭제</button>
+              </div>
+              <div class="viewer-preset-grid" id="maxUptimePresets">
+                <button type="button" class="preset-btn" data-minutes="5">5분</button>
+                <button type="button" class="preset-btn" data-minutes="10">10분</button>
+                <button type="button" class="preset-btn" data-minutes="30">30분</button>
+                <button type="button" class="preset-btn" data-minutes="60">1시간</button>
+                <button type="button" class="preset-btn" data-minutes="120">2시간</button>
+                <button type="button" class="preset-btn" data-minutes="180">3시간</button>
+                <button type="button" class="preset-btn" data-minutes="360">6시간</button>
+                <button type="button" class="preset-btn" data-minutes="720">12시간</button>
+                <button type="button" class="preset-btn" data-minutes="1440">1일</button>
+                <button type="button" class="preset-btn" data-minutes="2880">2일</button>
+              </div>
             </div>
           </div>
-          <div class="viewer-preset-group">
-            <div class="preset-group-label-row">
-              <span class="preset-group-label">상한</span>
-              <button id="clearMaxUptimeBtn" type="button" class="text-btn section-clear-btn hidden" title="방송 시간 상한 해제">삭제</button>
+        </section>
+
+        <!-- Total Broadcast Hours Filter -->
+        <section class="filter-section" data-filter-section="total_hours">
+          <div class="section-title-row">
+            <button type="button" class="section-collapse-btn" data-collapse-section="total_hours" aria-expanded="true">
+              <svg class="section-collapse-chevron" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"/>
+              </svg>
+              <h3>총 방송시간</h3>
+            </button>
+            <button id="clearTotalHoursBtn" type="button" class="text-btn section-clear-btn hidden">삭제</button>
+          </div>
+          <div class="filter-section-body">
+            <div class="range-inputs">
+              <input id="minTotalHoursInput" type="text" value="0시간" aria-label="총 방송시간 하한" />
+              <span class="range-sep">~</span>
+              <input id="maxTotalHoursInput" type="text" value="무제한" aria-label="총 방송시간 상한" />
             </div>
-            <div class="viewer-preset-grid" id="maxUptimePresets">
-              <button type="button" class="preset-btn" data-minutes="5">5분</button>
-              <button type="button" class="preset-btn" data-minutes="10">10분</button>
-              <button type="button" class="preset-btn" data-minutes="30">30분</button>
-              <button type="button" class="preset-btn" data-minutes="60">1시간</button>
-              <button type="button" class="preset-btn" data-minutes="120">2시간</button>
-              <button type="button" class="preset-btn" data-minutes="180">3시간</button>
-              <button type="button" class="preset-btn" data-minutes="360">6시간</button>
-              <button type="button" class="preset-btn" data-minutes="720">12시간</button>
-              <button type="button" class="preset-btn" data-minutes="1440">1일</button>
-              <button type="button" class="preset-btn" data-minutes="2880">2일</button>
+            <div id="totalHoursRangeWarning" class="field-warning hidden">
+              최소 시간이 최대 시간보다 클 수 없습니다.
+            </div>
+            <div class="viewer-preset-group">
+              <div class="preset-group-label-row">
+                <span class="preset-group-label">하한</span>
+                <button id="clearMinTotalHoursBtn" type="button" class="text-btn section-clear-btn hidden" title="총 방송시간 하한 해제">삭제</button>
+              </div>
+              <div class="viewer-preset-grid" id="minTotalHoursPresets">
+                <button type="button" class="preset-btn" data-hours="5">5</button>
+                <button type="button" class="preset-btn" data-hours="10">10</button>
+                <button type="button" class="preset-btn" data-hours="20">20</button>
+                <button type="button" class="preset-btn" data-hours="50">50</button>
+                <button type="button" class="preset-btn" data-hours="100">100</button>
+                <button type="button" class="preset-btn" data-hours="200">200</button>
+                <button type="button" class="preset-btn" data-hours="500">500</button>
+                <button type="button" class="preset-btn" data-hours="1000">1,000</button>
+                <button type="button" class="preset-btn" data-hours="2000">2,000</button>
+                <button type="button" class="preset-btn" data-hours="5000">5,000</button>
+              </div>
+            </div>
+            <div class="viewer-preset-group">
+              <div class="preset-group-label-row">
+                <span class="preset-group-label">상한</span>
+                <button id="clearMaxTotalHoursBtn" type="button" class="text-btn section-clear-btn hidden" title="총 방송시간 상한 해제">삭제</button>
+              </div>
+              <div class="viewer-preset-grid" id="maxTotalHoursPresets">
+                <button type="button" class="preset-btn" data-hours="5">5</button>
+                <button type="button" class="preset-btn" data-hours="10">10</button>
+                <button type="button" class="preset-btn" data-hours="20">20</button>
+                <button type="button" class="preset-btn" data-hours="50">50</button>
+                <button type="button" class="preset-btn" data-hours="100">100</button>
+                <button type="button" class="preset-btn" data-hours="200">200</button>
+                <button type="button" class="preset-btn" data-hours="500">500</button>
+                <button type="button" class="preset-btn" data-hours="1000">1,000</button>
+                <button type="button" class="preset-btn" data-hours="2000">2,000</button>
+                <button type="button" class="preset-btn" data-hours="5000">5,000</button>
+              </div>
             </div>
           </div>
         </section>
 
         <!-- Include Tags -->
-        <section class="filter-section">
+        <section class="filter-section" data-filter-section="include_tags">
           <div class="section-title-row">
-            <h3>포함 태그셋</h3>
+            <button type="button" class="section-collapse-btn" data-collapse-section="include_tags" aria-expanded="true">
+              <svg class="section-collapse-chevron" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"/>
+              </svg>
+              <h3>포함 태그셋</h3>
+            </button>
             <button id="clearIncludeTagsBtn" type="button" class="text-btn section-clear-btn hidden" title="포함 태그 적용 해제">삭제</button>
           </div>
-          <div class="tagset-row" id="includeTagSets">
-            <label class="check-tile">
-              <input type="checkbox" data-tagset="virtual" />
-              <span>버츄얼</span>
-            </label>
-            <label class="check-tile">
-              <input type="checkbox" data-tagset="cam" />
-              <span>캠방</span>
-            </label>
-            <label class="check-tile">
-              <input type="checkbox" data-tagset="male" />
-              <span>남성</span>
-            </label>
-            <label class="check-tile">
-              <input type="checkbox" data-tagset="female" />
-              <span>여성</span>
-            </label>
-            <label class="check-tile">
-              <input type="checkbox" data-tagset="custom" />
-              <span>커스텀</span>
-            </label>
-          </div>
-          <div class="tag-toggle-row">
-            <button id="toggleIncludeTagsBtn" type="button" class="tag-toggle-btn">
-              <span class="tag-toggle-label">▼ 커스텀 태그 설정</span>
-              <span id="includeTagCount" class="tag-count-badge"></span>
-            </button>
-            <button id="clearIncludeCustomTagsBtn" type="button" class="text-btn section-clear-btn hidden" title="포함 커스텀 태그 일괄 삭제">삭제</button>
-          </div>
-          <div id="includeTagsDrawer" class="tag-drawer hidden">
-            <p class="hint-text">방송 태그 좌클릭 : 포함 커스텀 태그 추가</p>
-            <div class="tag-input-wrap">
-              <input id="includeTagInput" type="text" placeholder="포함 커스텀 태그 입력 후 Enter" />
-              <button id="addIncludeTagBtn" type="button" class="btn-add-tag">+</button>
+          <div class="filter-section-body">
+            <div class="tagset-row" id="includeTagSets">
+              <label class="check-tile">
+                <input type="checkbox" data-tagset="virtual" />
+                <span>버츄얼</span>
+              </label>
+              <label class="check-tile">
+                <input type="checkbox" data-tagset="cam" />
+                <span>캠방</span>
+              </label>
+              <label class="check-tile">
+                <input type="checkbox" data-tagset="male" />
+                <span>남성</span>
+              </label>
+              <label class="check-tile">
+                <input type="checkbox" data-tagset="female" />
+                <span>여성</span>
+              </label>
+              <label class="check-tile">
+                <input type="checkbox" data-tagset="custom" />
+                <span>커스텀</span>
+              </label>
             </div>
-            <div id="includeTagChips" class="chip-list"></div>
+            <div class="tag-toggle-row">
+              <button id="toggleIncludeTagsBtn" type="button" class="tag-toggle-btn">
+                <span class="tag-toggle-label">▼ 커스텀 태그 설정</span>
+                <span id="includeTagCount" class="tag-count-badge"></span>
+              </button>
+              <button id="clearIncludeCustomTagsBtn" type="button" class="text-btn section-clear-btn hidden" title="포함 커스텀 태그 일괄 삭제">삭제</button>
+            </div>
+            <div id="includeTagsDrawer" class="tag-drawer hidden">
+              <p class="hint-text">방송 태그 좌클릭 : 포함 커스텀 태그 추가</p>
+              <div class="tag-input-wrap">
+                <input id="includeTagInput" type="text" placeholder="포함 커스텀 태그 입력 후 Enter" />
+                <button id="addIncludeTagBtn" type="button" class="btn-add-tag">+</button>
+              </div>
+              <div id="includeTagChips" class="chip-list"></div>
+            </div>
           </div>
         </section>
 
         <!-- Exclude Tags -->
-        <section class="filter-section">
+        <section class="filter-section" data-filter-section="exclude_tags">
           <div class="section-title-row">
-            <h3>제외 태그셋</h3>
+            <button type="button" class="section-collapse-btn" data-collapse-section="exclude_tags" aria-expanded="true">
+              <svg class="section-collapse-chevron" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"/>
+              </svg>
+              <h3>제외 태그셋</h3>
+            </button>
             <button id="clearExcludeTagsBtn" type="button" class="text-btn section-clear-btn hidden" title="제외 태그 적용 해제">삭제</button>
           </div>
-          <div class="tagset-row" id="excludeTagSets">
-            <label class="check-tile">
-              <input type="checkbox" data-tagset="virtual" />
-              <span>버츄얼</span>
-            </label>
-            <label class="check-tile">
-              <input type="checkbox" data-tagset="cam" />
-              <span>캠방</span>
-            </label>
-            <label class="check-tile">
-              <input type="checkbox" data-tagset="male" />
-              <span>남성</span>
-            </label>
-            <label class="check-tile">
-              <input type="checkbox" data-tagset="female" />
-              <span>여성</span>
-            </label>
-            <label class="check-tile">
-              <input type="checkbox" data-tagset="custom" />
-              <span>커스텀</span>
-            </label>
-          </div>
-          <div class="tag-toggle-row">
-            <button id="toggleExcludeTagsBtn" type="button" class="tag-toggle-btn">
-              <span class="tag-toggle-label">▼ 커스텀 태그 설정</span>
-              <span id="excludeTagCount" class="tag-count-badge"></span>
-            </button>
-            <button id="clearExcludeCustomTagsBtn" type="button" class="text-btn section-clear-btn hidden" title="제외 커스텀 태그 일괄 삭제">삭제</button>
-          </div>
-          <div id="excludeTagsDrawer" class="tag-drawer hidden">
-            <p class="hint-text">방송 태그 우클릭 : 제외 커스텀 태그 추가</p>
-            <div class="tag-input-wrap">
-              <input id="excludeTagInput" type="text" placeholder="제외 커스텀 태그 입력 후 Enter" />
-              <button id="addExcludeTagBtn" type="button" class="btn-add-tag">+</button>
+          <div class="filter-section-body">
+            <div class="tagset-row" id="excludeTagSets">
+              <label class="check-tile">
+                <input type="checkbox" data-tagset="virtual" />
+                <span>버츄얼</span>
+              </label>
+              <label class="check-tile">
+                <input type="checkbox" data-tagset="cam" />
+                <span>캠방</span>
+              </label>
+              <label class="check-tile">
+                <input type="checkbox" data-tagset="male" />
+                <span>남성</span>
+              </label>
+              <label class="check-tile">
+                <input type="checkbox" data-tagset="female" />
+                <span>여성</span>
+              </label>
+              <label class="check-tile">
+                <input type="checkbox" data-tagset="custom" />
+                <span>커스텀</span>
+              </label>
             </div>
-            <div id="excludeTagChips" class="chip-list"></div>
+            <div class="tag-toggle-row">
+              <button id="toggleExcludeTagsBtn" type="button" class="tag-toggle-btn">
+                <span class="tag-toggle-label">▼ 커스텀 태그 설정</span>
+                <span id="excludeTagCount" class="tag-count-badge"></span>
+              </button>
+              <button id="clearExcludeCustomTagsBtn" type="button" class="text-btn section-clear-btn hidden" title="제외 커스텀 태그 일괄 삭제">삭제</button>
+            </div>
+            <div id="excludeTagsDrawer" class="tag-drawer hidden">
+              <p class="hint-text">방송 태그 우클릭 : 제외 커스텀 태그 추가</p>
+              <div class="tag-input-wrap">
+                <input id="excludeTagInput" type="text" placeholder="제외 커스텀 태그 입력 후 Enter" />
+                <button id="addExcludeTagBtn" type="button" class="btn-add-tag">+</button>
+              </div>
+              <div id="excludeTagChips" class="chip-list"></div>
+            </div>
           </div>
         </section>
 
@@ -384,21 +572,24 @@
           <button id="liveModeSlotBtn1" type="button" class="sidebar-live-mode-btn" data-slot-count="1" title="라이브 모드 1화면" aria-label="라이브 모드 1화면" aria-pressed="false">
             <svg class="sidebar-live-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="2" y="4" width="20" height="15" rx="2"/>
+              <line x1="12" y1="4" x2="12" y2="19"/>
             </svg>
             <span class="sidebar-live-count">1</span>
           </button>
           <button id="liveModeSlotBtn2" type="button" class="sidebar-live-mode-btn" data-slot-count="2" title="라이브 모드 2화면" aria-label="라이브 모드 2화면" aria-pressed="false">
             <svg class="sidebar-live-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="2" y="4" width="20" height="15" rx="2"/>
-              <line x1="2" y1="11.5" x2="22" y2="11.5"/>
+              <line x1="12" y1="4" x2="12" y2="19"/>
+              <line x1="12" y1="11.5" x2="22" y2="11.5"/>
             </svg>
             <span class="sidebar-live-count">2</span>
           </button>
           <button id="liveModeSlotBtn3" type="button" class="sidebar-live-mode-btn" data-slot-count="3" title="라이브 모드 3화면" aria-label="라이브 모드 3화면" aria-pressed="false">
             <svg class="sidebar-live-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="2" y="4" width="20" height="15" rx="2"/>
-              <line x1="2" y1="9" x2="22" y2="9"/>
-              <line x1="2" y1="14" x2="22" y2="14"/>
+              <line x1="12" y1="4" x2="12" y2="19"/>
+              <line x1="12" y1="9" x2="22" y2="9"/>
+              <line x1="12" y1="14" x2="22" y2="14"/>
             </svg>
             <span class="sidebar-live-count">3</span>
           </button>

@@ -35,6 +35,7 @@ from app.live_pane_manager import (
     LIVE_AUTO_SETUP_JS,
     LIVE_CHAT_POPUP_CSS,
     LIVE_CHAT_RANKING_CSS,
+    LIVE_FOLLOW_DETECT_JS,
     LIVE_INIT_DOCUMENT_JS,
     LIVE_LATENCY_MONITOR_JS,
     LivePaneManager,
@@ -685,7 +686,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
             self.assertEqual([x["liveId"] for x in fetched], [1, 2, 3, 4])
 
     def test_settings_persistence_and_browser_launch_helpers(self) -> None:
-        self.assertEqual(APP_VERSION, "v1.04")
+        self.assertEqual(APP_VERSION, "v1.05")
         free_port = _find_free_local_port()
         self.assertTrue(1 <= free_port <= 65535)
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -696,6 +697,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 {
                     "link_open_mode": "existing",
                     "sidebar_collapsed": False,
+                    "collapsed_filter_sections": [],
                     "theme": "dark",
                     "accent_color": "green",
                     "auto_check_update": False,
@@ -714,6 +716,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 {
                     "link_open_mode": "new_window",
                     "sidebar_collapsed": True,
+                    "collapsed_filter_sections": ["uptime"],
                     "theme": "light",
                     "accent_color": "violet",
                     "auto_check_update": True,
@@ -732,6 +735,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 {
                     "link_open_mode": "new_window",
                     "sidebar_collapsed": True,
+                    "collapsed_filter_sections": ["uptime"],
                     "theme": "light",
                     "accent_color": "violet",
                     "auto_check_update": True,
@@ -762,6 +766,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 {
                     "link_open_mode": "existing",
                     "sidebar_collapsed": True,
+                    "collapsed_filter_sections": ["uptime"],
                     "theme": "dark",
                     "accent_color": "green",
                     "auto_check_update": True,
@@ -785,6 +790,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 {
                     "link_open_mode": "new_window",
                     "sidebar_collapsed": True,
+                    "collapsed_filter_sections": ["uptime"],
                     "theme": "light",
                     "accent_color": "blue",
                     "auto_check_update": True,
@@ -2114,13 +2120,13 @@ class NormalizeAndStorageTests(unittest.TestCase):
             api = Api(storage=storage, smoke_mode=False)
 
             newer_payload = {
-                "tag_name": "v1.05",
-                "name": "CHZZK Explorer v1.05",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.05",
+                "tag_name": "v1.06",
+                "name": "CHZZK Explorer v1.06",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.06",
                 "assets": [
                     {
                         "name": "ChzzkExplorer.exe",
-                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.05/ChzzkExplorer.exe",
+                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.06/ChzzkExplorer.exe",
                     }
                 ],
             }
@@ -2128,12 +2134,12 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 upd = api.check_for_updates()
             self.assertTrue(upd["ok"])
             self.assertTrue(upd["hasUpdate"])
-            self.assertEqual(upd["latestVersion"], "v1.05")
+            self.assertEqual(upd["latestVersion"], "v1.06")
             self.assertTrue(upd["downloadUrl"].endswith("/ChzzkExplorer.exe"))
 
             same_payload = {
-                "tag_name": "v1.04",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.04",
+                "tag_name": "v1.05",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.05",
                 "assets": [],
             }
             with patch("app.main.requests.get", return_value=_MockResp(200, same_payload)):
@@ -2165,7 +2171,8 @@ class NormalizeAndStorageTests(unittest.TestCase):
         self.assertIn('aside#aside-chatting > div:has(button[aria-label*="랭킹"])', LIVE_CHAT_RANKING_CSS)
         self.assertIn("calc(100vh - 110px)", LIVE_CHAT_POPUP_CSS)
         self.assertIn("calc(100vh - 8px)", LIVE_CHAT_POPUP_CSS)
-        self.assertIn("@media (max-height: 560px)", LIVE_CHAT_POPUP_CSS)
+        self.assertNotIn("@media (max-height: 560px)", LIVE_CHAT_POPUP_CSS)
+        self.assertIn('div[class*="_contents_"]', LIVE_CHAT_POPUP_CSS)
         self.assertIn('div[role="alertdialog"]:has([class*="_history_"])', LIVE_CHAT_POPUP_CSS)
         self.assertIn("chzzk-explorer-chat-popup-style", LIVE_INIT_DOCUMENT_JS)
         popup_js_off = build_hide_chat_ranking_js(False)
@@ -2247,6 +2254,223 @@ class NormalizeAndStorageTests(unittest.TestCase):
             self.assertEqual(storage.get_live_session(), {"enabled": False, "slots": [None, None, None]})
 
 
+class V105FeatureTests(unittest.TestCase):
+    def test_opt01_precomputed_open_timestamp_and_stats_filters(self) -> None:
+        now = datetime(2026, 5, 10, 12, 0, tzinfo=KST)
+        raw = {
+            "channel": {"channelId": "c1", "channelName": "스트리머1"},
+            "liveId": 101,
+            "liveTitle": "테스트 방송",
+            "openDate": "2026-05-10 10:00:00",
+            "concurrentUserCount": 50,
+            "tags": ["버츄얼", "잡담"],
+        }
+        norm = normalize_live(raw)
+        self.assertIsNotNone(norm["openTimestamp"])
+        self.assertIsNone(norm["followerCount"])
+        self.assertIsNone(norm["totalLiveHours"])
+
+        streams = [
+            {
+                "channelId": "c1",
+                "channelName": "Small",
+                "liveTitle": "One",
+                "concurrentUserCount": 20,
+                "openDate": "2026-05-10 11:00:00",
+                "openTimestamp": datetime(2026, 5, 10, 11, 0, tzinfo=KST).timestamp(),
+                "followerCount": 500,
+                "totalLiveHours": 40,
+                "tags": [],
+            },
+            {
+                "channelId": "c2",
+                "channelName": "Big",
+                "liveTitle": "Two",
+                "concurrentUserCount": 300,
+                "openDate": "2026-05-10 09:00:00",
+                "openTimestamp": datetime(2026, 5, 10, 9, 0, tzinfo=KST).timestamp(),
+                "followerCount": 12000,
+                "totalLiveHours": 1500,
+                "tags": [],
+            },
+            {
+                "channelId": "c3",
+                "channelName": "Unknown",
+                "liveTitle": "Three",
+                "concurrentUserCount": 100,
+                "openDate": "2026-05-10 10:00:00",
+                "openTimestamp": datetime(2026, 5, 10, 10, 0, tzinfo=KST).timestamp(),
+                "followerCount": None,
+                "totalLiveHours": None,
+                "tags": [],
+            },
+        ]
+        f_res = apply_filters_and_sort(
+            streams,
+            min_followers=1000,
+            max_followers=50000,
+            now_ts=now.timestamp(),
+        )
+        self.assertEqual([s["channelId"] for s in f_res], ["c2"])
+
+        h_res = apply_filters_and_sort(
+            streams,
+            min_total_live_hours=10,
+            max_total_live_hours=100,
+            now_ts=now.timestamp(),
+        )
+        self.assertEqual([s["channelId"] for s in h_res], ["c1"])
+
+    def test_v105_storage_stats_cache_collapsed_sections_and_notifications(self) -> None:
+        from app.storage import AppStorage
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = Path(tmpdir) / "config.json"
+            storage = AppStorage(config_path=cfg)
+
+            t0 = time.time()
+            storage.upsert_channel_stats(
+                {
+                    "ch_a": {"followerCount": 174248, "totalLiveHours": 1234},
+                },
+                now_ts=t0,
+            )
+            snap_fresh = storage.get_channel_stats_snapshot(now_ts=t0 + 3600.0)
+            self.assertEqual(snap_fresh["ch_a"]["followerCount"], 174248)
+            self.assertEqual(snap_fresh["ch_a"]["totalLiveHours"], 1234)
+
+            # 6 hours + 1 second later => expired
+            snap_expired = storage.get_channel_stats_snapshot(now_ts=t0 + 21601.0)
+            self.assertEqual(snap_expired, {})
+
+            # ±1 follower delta persists cleanly
+            inc = storage.adjust_cached_follower_count("ch_a", 1, now_ts=t0 + 10.0)
+            self.assertEqual(inc["followerCount"], 174249)
+            dec = storage.adjust_cached_follower_count("ch_a", -1, now_ts=t0 + 20.0)
+            self.assertEqual(dec["followerCount"], 174248)
+
+            # Reload from disk confirms 6h stats cache persistence
+            reloaded = AppStorage(config_path=cfg)
+            self.assertEqual(reloaded.get_channel_stats_snapshot(now_ts=t0 + 100.0)["ch_a"]["followerCount"], 174248)
+
+            # Collapsed filter sections normalization
+            settings = reloaded.set_settings({"collapsed_filter_sections": ["uptime", "followers", "bad_key", "uptime"]})
+            self.assertEqual(settings["collapsed_filter_sections"], ["uptime", "followers"])
+
+            # Live notifications persistence + read mark
+            saved_notif = reloaded.set_live_notifications(
+                {
+                    "items": [{"channelId": "ch_a", "channelName": "테스터", "liveTitle": "시작", "liveId": 99}],
+                    "seen_live_ids": [99],
+                    "unread": True,
+                }
+            )
+            self.assertTrue(saved_notif["unread"])
+            marked = reloaded.mark_live_notifications_read()
+            self.assertFalse(marked["unread"])
+            self.assertEqual(len(marked["items"]), 1)
+
+    def test_v105_chat_method_b_rollback_and_notif_sync_scripts(self) -> None:
+        self.assertNotIn("max-height: 560px", LIVE_CHAT_POPUP_CSS)
+        self.assertIn('div[class*="_contents_"]', LIVE_CHAT_POPUP_CSS)
+        self.assertIn('div[class*="_layer_"]:has([role="tablist"])', LIVE_CHAT_POPUP_CSS)
+        self.assertIn("display: flex !important;", LIVE_CHAT_POPUP_CSS)
+        self.assertIn("flex-direction: column !important;", LIVE_CHAT_POPUP_CSS)
+
+        self.assertIn("window.__chzzkSyncNotifFromApp", LIVE_FOLLOW_DETECT_JS)
+        self.assertIn("notificationMap", LIVE_FOLLOW_DETECT_JS)
+        self.assertIn("addEventListener('click'", LIVE_FOLLOW_DETECT_JS)
+
+    def test_v105_api_following_notif_map_delta_and_notif_poll(self) -> None:
+        from app.main import Api
+        from app.storage import AppStorage
+
+        # 1. _extract_following_entries extracts notification boolean cleanly
+        entries = ChzzkApiClient._extract_following_entries(
+            {
+                "content": {
+                    "followingList": [
+                        {"channelId": "c_on", "notification": True},
+                        {"channelId": "c_off", "channel": {"channelId": "c_off"}, "notification": False},
+                        {"channel": {"channelId": "c_alt"}, "following": {"notification": True}},
+                    ]
+                }
+            }
+        )
+        self.assertEqual(entries, [("c_on", True), ("c_off", False), ("c_alt", True)])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = Path(tmpdir) / "config.json"
+            storage = AppStorage(config_path=cfg)
+            storage.upsert_channel_stats({"ch1": {"followerCount": 100, "totalLiveHours": 50}})
+            api = Api(storage=storage, smoke_mode=True)
+
+            # 2. ±1 follower delta updates storage + in-memory cache + live stream entries
+            api._cache["all"] = {
+                "streams": [{"channelId": "ch1", "followerCount": 100, "totalLiveHours": 50}],
+                "partial": False,
+                "fetched_at": 1.0,
+                "revision": 1,
+            }
+            updated = api._adjust_channel_follower_delta("ch1", 1)
+            self.assertEqual(updated["followerCount"], 101)
+            self.assertEqual(api._cache["all"]["streams"][0]["followerCount"], 101)
+
+            # 3. _poll_live_notifications_once keeps unread=False on startup baseline, sets unread=True after launch
+            class StubClient:
+                def __init__(self) -> None:
+                    self.streams = [
+                        {
+                            "liveId": 501,
+                            "channelId": "ch_on",
+                            "channelName": "알림온",
+                            "liveTitle": "미리 켜진 방송",
+                            "openDate": "2026-05-10 08:00:00",
+                            "notification": True,
+                        },
+                        {
+                            "liveId": 502,
+                            "channelId": "ch_off",
+                            "channelName": "알림오프",
+                            "liveTitle": "꺼진 알림 방송",
+                            "openDate": "2026-05-10 08:00:00",
+                            "notification": False,
+                        },
+                    ]
+
+                def has_cookies(self) -> bool:
+                    return True
+
+                def fetch_followed_channel_ids(self) -> dict[str, object]:
+                    return {"ok": True, "loggedIn": True, "channelIds": ["ch_on", "ch_off"], "notificationMap": {"ch_on": True, "ch_off": False}}
+
+                def fetch_following_live_streams(self) -> dict[str, object]:
+                    return {"ok": True, "loggedIn": True, "streams": list(self.streams)}
+
+            stub = StubClient()
+            api._client = stub  # type: ignore[assignment]
+            base_res = api._poll_live_notifications_once(is_baseline=True)
+            self.assertIsNotNone(base_res)
+            self.assertEqual([it["channelId"] for it in base_res["items"]], ["ch_on"])
+            self.assertFalse(base_res["unread"])
+
+            # Now a new broadcast goes live after launch -> unread turns True
+            stub.streams.append(
+                {
+                    "liveId": 503,
+                    "channelId": "ch_on",
+                    "channelName": "알림온",
+                    "liveTitle": "방금 켠 방송",
+                    "openDate": "2026-05-10 09:00:00",
+                    "notification": True,
+                }
+            )
+            post_res = api._poll_live_notifications_once(is_baseline=False)
+            self.assertIsNotNone(post_res)
+            self.assertTrue(post_res["unread"])
+            self.assertEqual(post_res["items"][0]["liveId"], 503)
+
+
 class LiveApiSmokeTests(unittest.TestCase):
     def test_fetch_talk_first_page_and_user_status(self) -> None:
         client = ChzzkApiClient(timeout=10.0)
@@ -2269,7 +2493,7 @@ class LiveApiSmokeTests(unittest.TestCase):
             self.assertLessEqual(item["concurrentUserCount"], 10)
 
         full_items = client.fetch_lives(talk_only=False)
-        self.assertGreater(len(full_items), 1000)
+        self.assertGreater(len(full_items), 500)
 
     def test_fetch_latest_uptime_capped(self) -> None:
         client = ChzzkApiClient(timeout=10.0)

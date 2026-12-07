@@ -22,6 +22,8 @@ LIVES_URL = "https://api.chzzk.naver.com/service/v1/lives"
 TALK_LIVES_URL = "https://api.chzzk.naver.com/service/v2/categories/ETC/talk/lives"
 CATEGORIES_LIVE_URL = "https://api.chzzk.naver.com/service/v1/categories/live"
 CHANNEL_INFO_URL_TMPL = "https://api.chzzk.naver.com/service/v1/channels/{channel_id}"
+CHANNEL_FOLLOWERS_COUNT_URL_TMPL = "https://api.chzzk.naver.com/service/v1/channels/{channel_id}/followers/count"
+CHANNEL_DATA_URL_TMPL = "https://api.chzzk.naver.com/service/v1/channels/{channel_id}/data"
 CHANNEL_FOLLOW_URL_TMPL = "https://api.chzzk.naver.com/service/v1/channels/{channel_id}/follow"
 CHANNEL_NOTIFICATION_URL_TMPL = "https://api.chzzk.naver.com/service/v1/channels/{channel_id}/notification"
 USER_STATUS_URL = "https://comm-api.game.naver.com/nng_main/v1/user/getUserStatus"
@@ -85,12 +87,28 @@ def _compute_parallel_buckets(
 def _parse_open_timestamp(open_date: str) -> float | None:
     if not open_date:
         return None
+    raw = str(open_date).strip()[:19]
+    if len(raw) >= 19:
+        try:
+            return datetime.fromisoformat(raw.replace(" ", "T", 1)).replace(tzinfo=KST).timestamp()
+        except ValueError:
+            pass
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
         try:
-            return datetime.strptime(open_date[:19], fmt).replace(tzinfo=KST).timestamp()
+            return datetime.strptime(raw, fmt).replace(tzinfo=KST).timestamp()
         except ValueError:
             continue
     return None
+
+
+def _parse_optional_nonneg_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        parsed = int(val)
+        return max(0, parsed)
+    except (TypeError, ValueError):
+        return None
 
 
 def normalize_live(item: dict[str, Any]) -> dict[str, Any]:
@@ -125,6 +143,15 @@ def normalize_live(item: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError):
         live_id = 0
 
+    open_date = str(item.get("openDate") or "")
+    open_ts = _parse_open_timestamp(open_date) or 0.0
+    follower_count = _parse_optional_nonneg_int(
+        item.get("followerCount") if item.get("followerCount") is not None else channel.get("followerCount")
+    )
+    total_live_hours = _parse_optional_nonneg_int(
+        item.get("totalLiveHours") if item.get("totalLiveHours") is not None else channel.get("totalLiveHours")
+    )
+
     return {
         "liveId": live_id,
         "liveTitle": str(item.get("liveTitle") or ""),
@@ -132,7 +159,8 @@ def normalize_live(item: dict[str, Any]) -> dict[str, Any]:
         "adultThumbnailHidden": adult_thumbnail_hidden,
         "concurrentUserCount": viewers,
         "cvExposure": bool(item.get("cvExposure", True)),
-        "openDate": str(item.get("openDate") or ""),
+        "openDate": open_date,
+        "openTimestamp": open_ts,
         "adult": adult,
         "tags": tags,
         "categoryType": str(item.get("categoryType") or ""),
@@ -144,6 +172,8 @@ def normalize_live(item: dict[str, Any]) -> dict[str, Any]:
         "verifiedMark": bool(channel.get("verifiedMark", False)),
         "verifiedMarkType": str(channel.get("verifiedMarkType") or ""),
         "firstBroadcastDate": str(channel.get("firstBroadcastDate") or ""),
+        "followerCount": follower_count,
+        "totalLiveHours": total_live_hours,
         "liveUrl": f"https://chzzk.naver.com/live/{channel_id}" if channel_id else "https://chzzk.naver.com/",
     }
 
@@ -283,6 +313,7 @@ class ChzzkApiClient:
         next_cursor: dict[str, Any] = {}
         pages = 0
         req_on_conn = 0
+        last_partial_ts = 0.0
         fetch_session, cookie_snapshot = self._create_fetch_session()
 
         try:
@@ -394,6 +425,7 @@ class ChzzkApiClient:
 
         pages = 0
         req_on_conn = 0
+        last_partial_ts = 0.0
         fetch_session, cookie_snapshot = self._create_fetch_session()
 
         try:
@@ -469,8 +501,11 @@ class ChzzkApiClient:
                 pages += 1
                 if progress_cb:
                     progress_cb(pages, len(items))
-                if partial_cb and (pages == 1 or pages % 2 == 0) and items:
-                    partial_cb(list(items))
+                if partial_cb and items:
+                    now_mono = time.monotonic()
+                    if last_partial_ts == 0.0 or (now_mono - last_partial_ts) >= 0.8:
+                        last_partial_ts = now_mono
+                        partial_cb(list(items))
 
                 if sort_type == "LATEST":
                     if older_count_in_page >= 3 or (new_in_page > 0 and older_count_in_page == new_in_page):
@@ -593,7 +628,7 @@ class ChzzkApiClient:
         bucket_pages = [0] * len(buckets)
         bucket_counts = [0] * len(buckets)
         bucket_snapshots: list[list[dict[str, Any]]] = [[] for _ in buckets]
-        last_partial_total_pages = 0
+        last_partial_ts = 0.0
 
         def _run_bucket(b_idx: int, b_min: int | None, b_max: int | None) -> list[dict[str, Any]]:
             def _b_progress(p: int, c: int) -> None:
@@ -605,15 +640,15 @@ class ChzzkApiClient:
                     progress_cb(sum(bucket_pages), sum(bucket_counts))
 
             def _b_partial(snapshot: list[dict[str, Any]]) -> None:
-                nonlocal last_partial_total_pages
+                nonlocal last_partial_ts
                 if not partial_cb:
                     return
                 merged_snap: list[dict[str, Any]] | None = None
+                now_mono = time.monotonic()
                 with agg_lock:
                     bucket_snapshots[b_idx] = snapshot
-                    total_p = sum(bucket_pages)
-                    if last_partial_total_pages == 0 or total_p - last_partial_total_pages >= 3:
-                        last_partial_total_pages = max(1, total_p)
+                    if last_partial_ts == 0.0 or (now_mono - last_partial_ts) >= 0.8:
+                        last_partial_ts = now_mono
                         merged_snap = self._merge_stream_batches(bucket_snapshots)
                 if merged_snap:
                     partial_cb(merged_snap)
@@ -651,8 +686,8 @@ class ChzzkApiClient:
             raise first_error
         return merged
 
-    @staticmethod
-    def _extract_following_channel_ids(payload: Any) -> list[str]:
+    @classmethod
+    def _extract_following_entries(cls, payload: Any) -> list[tuple[str, bool | None]]:
         if not isinstance(payload, dict):
             return []
         content = payload.get("content")
@@ -665,7 +700,7 @@ class ChzzkApiClient:
             rows = content.get("list")
         if not isinstance(rows, list):
             return []
-        out: list[str] = []
+        out: list[tuple[str, bool | None]] = []
         for entry in rows:
             if not isinstance(entry, dict):
                 continue
@@ -676,20 +711,26 @@ class ChzzkApiClient:
             )
             cid = str(entry.get("channelId") or (ch or {}).get("channelId") or "").strip()
             if cid:
-                out.append(cid)
+                notif = cls._extract_notification_flag(entry)
+                out.append((cid, notif))
         return out
 
+    @classmethod
+    def _extract_following_channel_ids(cls, payload: Any) -> list[str]:
+        return [cid for cid, _notif in cls._extract_following_entries(payload)]
+
     def fetch_followed_channel_ids(self, max_pages: int = 30) -> dict[str, Any]:
-        """Fetch all followed channel IDs for the currently logged-in account."""
+        """Fetch all followed channel IDs and notification settings for the logged-in account."""
         if not self.has_cookies():
-            return {"ok": True, "loggedIn": False, "channelIds": []}
+            return {"ok": True, "loggedIn": False, "channelIds": [], "notificationMap": {}}
         with self._lock:
             cookie_snapshot = dict(self._cookies)
         if not cookie_snapshot:
-            return {"ok": True, "loggedIn": False, "channelIds": []}
+            return {"ok": True, "loggedIn": False, "channelIds": [], "notificationMap": {}}
 
         collected: list[str] = []
         seen: set[str] = set()
+        notif_map: dict[str, bool] = {}
         page_size = 500
         use_sort_param = True
 
@@ -720,14 +761,16 @@ class ChzzkApiClient:
                             use_sort_param = fallback_sort
                             break
                 if resp.status_code == 401:
-                    return {"ok": True, "loggedIn": False, "channelIds": []}
+                    return {"ok": True, "loggedIn": False, "channelIds": [], "notificationMap": {}}
                 resp.raise_for_status()
                 payload = resp.json() if getattr(resp, "text", "1") else {}
                 if isinstance(payload, dict) and payload.get("code") == 401:
-                    return {"ok": True, "loggedIn": False, "channelIds": []}
-                ids = self._extract_following_channel_ids(payload)
+                    return {"ok": True, "loggedIn": False, "channelIds": [], "notificationMap": {}}
+                entries = self._extract_following_entries(payload)
                 added_on_page = 0
-                for cid in ids:
+                for cid, notif in entries:
+                    if isinstance(notif, bool):
+                        notif_map[cid] = notif
                     if cid not in seen:
                         seen.add(cid)
                         collected.append(cid)
@@ -751,11 +794,11 @@ class ChzzkApiClient:
                         except (TypeError, ValueError):
                             total_pages = None
                 if (
-                    len(ids) == 0
+                    len(entries) == 0
                     or added_on_page == 0
                     or (total_count is not None and len(collected) >= total_count)
-                    or (total_pages is not None and page_idx + 1 >= total_pages and len(ids) < page_size)
-                    or (total_count is None and total_pages is None and len(ids) < page_size)
+                    or (total_pages is not None and page_idx + 1 >= total_pages and len(entries) < page_size)
+                    or (total_count is None and total_pages is None and len(entries) < page_size)
                 ):
                     break
 
@@ -773,16 +816,231 @@ class ChzzkApiClient:
                     )
                     if live_resp.ok:
                         live_payload = live_resp.json()
-                        for cid in self._extract_following_channel_ids(live_payload):
+                        for cid, notif in self._extract_following_entries(live_payload):
+                            if isinstance(notif, bool) and cid not in notif_map:
+                                notif_map[cid] = notif
                             if cid not in seen:
                                 seen.add(cid)
                                 collected.append(cid)
                 except Exception:
                     pass
 
-            return {"ok": True, "loggedIn": True, "channelIds": collected}
+            return {"ok": True, "loggedIn": True, "channelIds": collected, "notificationMap": notif_map}
         except Exception as exc:
-            return {"ok": False, "loggedIn": self.has_cookies(), "channelIds": collected, "error": str(exc)}
+            return {"ok": False, "loggedIn": self.has_cookies(), "channelIds": collected, "notificationMap": notif_map, "error": str(exc)}
+
+    def fetch_following_live_streams(self) -> dict[str, Any]:
+        """Fetch currently live followed channels for notification detection."""
+        if not self.has_cookies():
+            return {"ok": True, "loggedIn": False, "streams": []}
+        with self._lock:
+            cookie_snapshot = dict(self._cookies)
+        if not cookie_snapshot:
+            return {"ok": True, "loggedIn": False, "streams": []}
+
+        streams: list[dict[str, Any]] = []
+        seen_cids: set[str] = set()
+        for url, params in (
+            (FOLLOWINGS_LIVE_URL, None),
+            (FOLLOWINGS_LIVES_URL, {"sortType": "LATEST"}),
+        ):
+            try:
+                resp = self.session.get(url, params=params, cookies=cookie_snapshot, timeout=self.timeout)
+                if resp.status_code == 401:
+                    return {"ok": True, "loggedIn": False, "streams": []}
+                if not resp.ok:
+                    continue
+                payload = resp.json() if getattr(resp, "text", "1") else {}
+                if isinstance(payload, dict) and payload.get("code") == 401:
+                    return {"ok": True, "loggedIn": False, "streams": []}
+                content = payload.get("content") if isinstance(payload, dict) else {}
+                if not isinstance(content, dict):
+                    continue
+                rows = content.get("followingList")
+                if not isinstance(rows, list):
+                    rows = content.get("data")
+                if not isinstance(rows, list):
+                    rows = content.get("list")
+                if not isinstance(rows, list):
+                    continue
+                for entry in rows:
+                    if not isinstance(entry, dict):
+                        continue
+                    ch = (
+                        entry.get("channel")
+                        if isinstance(entry.get("channel"), dict)
+                        else (entry.get("streamer") if isinstance(entry.get("streamer"), dict) else {})
+                    )
+                    live = entry.get("liveInfo") if isinstance(entry.get("liveInfo"), dict) else entry
+                    cid = str(entry.get("channelId") or ch.get("channelId") or live.get("channelId") or "").strip()
+                    if not cid or cid in seen_cids:
+                        continue
+                    open_live = ch.get("openLive") if isinstance(ch, dict) else None
+                    if open_live is False:
+                        continue
+                    try:
+                        live_id = int(live.get("liveId") or entry.get("liveId") or 0)
+                    except (TypeError, ValueError):
+                        live_id = 0
+                    notif = self._extract_notification_flag(entry)
+                    cname = str(ch.get("channelName") or entry.get("channelName") or cid)
+                    cimg = str(ch.get("channelImageUrl") or entry.get("channelImageUrl") or "")
+                    title = str(live.get("liveTitle") or entry.get("liveTitle") or "")
+                    open_date = str(live.get("openDate") or entry.get("openDate") or "")
+                    cat_val = str(live.get("liveCategoryValue") or entry.get("liveCategoryValue") or "")
+                    seen_cids.add(cid)
+                    streams.append(
+                        {
+                            "liveId": live_id,
+                            "channelId": cid,
+                            "channelName": cname,
+                            "channelImageUrl": cimg,
+                            "liveTitle": title,
+                            "openDate": open_date,
+                            "liveCategoryValue": cat_val,
+                            "notification": notif,
+                            "liveUrl": f"https://chzzk.naver.com/live/{cid}",
+                        }
+                    )
+                if streams:
+                    break
+            except Exception:
+                continue
+
+        return {"ok": True, "loggedIn": True, "streams": streams}
+
+    def fetch_channel_stats(
+        self,
+        channel_id: str,
+        sess: requests.Session | None = None,
+        cookie_snapshot: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Fetch followerCount and totalLiveHours for a single channel."""
+        cid = str(channel_id or "").strip()
+        if not cid:
+            return {"channelId": cid, "followerCount": None, "totalLiveHours": None}
+
+        encoded_cid = quote(cid, safe="")
+        owns_session = sess is None
+        active_sess = sess
+        cookies = cookie_snapshot
+        if active_sess is None:
+            active_sess, cookies = self._create_fetch_session()
+
+        follower_count: int | None = None
+        total_live_hours: int | None = None
+        try:
+            try:
+                f_payload = self._request_page_with_retry(
+                    active_sess,
+                    CHANNEL_FOLLOWERS_COUNT_URL_TMPL.format(channel_id=encoded_cid),
+                    {},
+                    cookies or {},
+                )
+                f_content = f_payload.get("content") if isinstance(f_payload, dict) else None
+                if isinstance(f_content, dict):
+                    follower_count = _parse_optional_nonneg_int(f_content.get("followerCount"))
+            except Exception:
+                follower_count = None
+
+            try:
+                d_payload = self._request_page_with_retry(
+                    active_sess,
+                    CHANNEL_DATA_URL_TMPL.format(channel_id=encoded_cid),
+                    {"fields": "channelHistory"},
+                    cookies or {},
+                )
+                d_content = d_payload.get("content") if isinstance(d_payload, dict) else None
+                ch_hist = d_content.get("channelHistory") if isinstance(d_content, dict) else None
+                if isinstance(ch_hist, dict):
+                    total_live_hours = _parse_optional_nonneg_int(ch_hist.get("totalLiveHours"))
+            except Exception:
+                total_live_hours = None
+        finally:
+            if owns_session:
+                active_sess.close()
+
+        return {
+            "channelId": cid,
+            "followerCount": follower_count,
+            "totalLiveHours": total_live_hours,
+        }
+
+    def fetch_channels_stats_batch(
+        self,
+        channel_ids: list[str],
+        *,
+        max_workers: int = 4,
+        cancel_event: threading.Event | None = None,
+        batch_cb: Callable[[dict[str, dict[str, Any]], int, int], None] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Fetch followerCount and totalLiveHours for multiple channels in parallel batches."""
+        unique_cids = list(dict.fromkeys(str(c or "").strip() for c in (channel_ids or []) if str(c or "").strip()))
+        total = len(unique_cids)
+        if total == 0:
+            return {}
+
+        workers = max(1, min(int(max_workers or 4), total))
+        chunk_size = max(1, (total + workers - 1) // workers)
+        chunks = [unique_cids[i : i + chunk_size] for i in range(0, total, chunk_size)]
+
+        results_lock = threading.Lock()
+        all_stats: dict[str, dict[str, Any]] = {}
+        pending_batch: dict[str, dict[str, Any]] = {}
+        done_count = 0
+        last_flush_ts = time.monotonic()
+
+        def _worker(sub_cids: list[str]) -> None:
+            nonlocal done_count, last_flush_ts
+            sess, cookie_snap = self._create_fetch_session()
+            reqs = 0
+            try:
+                for cid in sub_cids:
+                    if cancel_event and cancel_event.is_set():
+                        break
+                    if reqs >= 24:
+                        sess.close()
+                        reqs = 0
+                    stats = self.fetch_channel_stats(cid, sess=sess, cookie_snapshot=cookie_snap)
+                    reqs += 2
+                    entry = {
+                        "followerCount": stats.get("followerCount"),
+                        "totalLiveHours": stats.get("totalLiveHours"),
+                    }
+                    flush_payload: dict[str, dict[str, Any]] | None = None
+                    flush_done = 0
+                    now_mono = time.monotonic()
+                    with results_lock:
+                        all_stats[cid] = entry
+                        pending_batch[cid] = entry
+                        done_count += 1
+                        if batch_cb and (
+                            len(pending_batch) >= 16
+                            or done_count == total
+                            or (now_mono - last_flush_ts) >= 0.5
+                        ):
+                            flush_payload = dict(pending_batch)
+                            pending_batch.clear()
+                            flush_done = done_count
+                            last_flush_ts = now_mono
+                    if flush_payload and batch_cb:
+                        batch_cb(flush_payload, flush_done, total)
+            finally:
+                sess.close()
+
+        with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+            futs = [pool.submit(_worker, chunk) for chunk in chunks]
+            for fut in as_completed(futs):
+                fut.result()
+
+        with results_lock:
+            leftover = dict(pending_batch)
+            pending_batch.clear()
+            final_done = done_count
+        if leftover and batch_cb:
+            batch_cb(leftover, final_done, total)
+
+        return all_stats
 
     @classmethod
     def _extract_following_flag(cls, val: Any) -> bool | None:

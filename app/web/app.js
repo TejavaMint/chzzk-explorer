@@ -32,6 +32,10 @@
       uptime_preset: "",
       uptime_min_minutes: null,
       uptime_max_minutes: null,
+      min_followers: null,
+      max_followers: null,
+      min_total_live_hours: null,
+      max_total_live_hours: null,
       auto_refresh_enabled: false,
       auto_refresh_seconds: 60,
       auto_refresh_skip_random: true,
@@ -54,6 +58,7 @@
     settings: {
       link_open_mode: "existing",
       sidebar_collapsed: false,
+      collapsed_filter_sections: [],
       theme: "dark",
       accent_color: "green",
       auto_check_update: false,
@@ -66,7 +71,7 @@
       auto_disable_follow_notification: false,
       hide_chat_ranking: false,
     },
-    appVersion: "v1.04",
+    appVersion: "v1.05",
     updateInfo: null,
     pollGen: 0,
     settingsSeq: 0,
@@ -80,12 +85,20 @@
     searchQuery: "",
     blockedChannels: {},
     followedChannelIds: new Set(),
+    followedNotifications: {},
     followPendingChannels: new Set(),
+    channelStats: {},
+    liveNotifications: { items: [], seen_live_ids: [], unread: false },
+    notifDropdownOpen: false,
+    statsEnrichment: { running: false, done: 0, total: 0, mode: "" },
+    statsEnrichTimer: null,
+    statsRequeryTimer: null,
     user: { loggedIn: false, nickname: "", profileImageUrl: "" },
     baseFilteredItems: [],
     allFilteredItems: [],
     localRandomSeed: 1,
     renderedCount: 0,
+    renderedCardsByChannel: new Map(),
     totalCached: 0,
     lastUpdatedAt: "",
     lastFetchRevision: -1,
@@ -103,6 +116,11 @@
     searchDebounceTimer: null,
     dateDebounceTimer: null,
     uptimeDebounceTimer: null,
+    followerDebounceTimer: null,
+    totalHoursDebounceTimer: null,
+    categorySearchTimer: null,
+    blockedSearchTimer: null,
+    mainScrollRaf: null,
     observer: null,
     isLoadingMore: false,
     loadMoreTimer: null,
@@ -427,6 +445,17 @@
     const clearMaxV = $("clearMaxViewerBtn");
     if (clearMaxV) clearMaxV.classList.toggle("hidden", !hasMaxV);
 
+    const fMin = state.filters.min_followers;
+    const fMax = state.filters.max_followers;
+    const hasMinF = fMin !== null && fMin !== undefined && fMin > 0;
+    const hasMaxF = fMax !== null && fMax !== undefined;
+    const clearFollowers = $("clearFollowersRangeBtn");
+    if (clearFollowers) clearFollowers.classList.toggle("hidden", !hasMinF && !hasMaxF);
+    const clearMinF = $("clearMinFollowersBtn");
+    if (clearMinF) clearMinF.classList.toggle("hidden", !hasMinF);
+    const clearMaxF = $("clearMaxFollowersBtn");
+    if (clearMaxF) clearMaxF.classList.toggle("hidden", !hasMaxF);
+
     const hasDateMin = Boolean(
       state.filters.first_broadcast_min_preset ||
       state.filters.first_broadcast_preset ||
@@ -457,6 +486,17 @@
     const clearUptimeMax = $("clearMaxUptimeBtn");
     if (clearUptimeMax) clearUptimeMax.classList.toggle("hidden", !hasUptimeMax);
 
+    const hMin = state.filters.min_total_live_hours;
+    const hMax = state.filters.max_total_live_hours;
+    const hasHoursMin = hMin !== null && hMin !== undefined && hMin > 0;
+    const hasHoursMax = hMax !== null && hMax !== undefined;
+    const clearHours = $("clearTotalHoursBtn");
+    if (clearHours) clearHours.classList.toggle("hidden", !hasHoursMin && !hasHoursMax);
+    const clearMinHours = $("clearMinTotalHoursBtn");
+    if (clearMinHours) clearMinHours.classList.toggle("hidden", !hasHoursMin);
+    const clearMaxHours = $("clearMaxTotalHoursBtn");
+    if (clearMaxHours) clearMaxHours.classList.toggle("hidden", !hasHoursMax);
+
     const clearInc = $("clearIncludeTagsBtn");
     if (clearInc) {
       clearInc.classList.toggle("hidden", (state.filters.include_tag_sets || []).length === 0);
@@ -482,10 +522,108 @@
     syncSectionClearButtons();
   }
 
+  function parseMinFollowerInput(val) {
+    const digits = String(val || "").replace(/[^\d]/g, "");
+    if (!digits) return 0;
+    const num = Number.parseInt(digits, 10);
+    return Number.isNaN(num) ? 0 : Math.max(0, num);
+  }
+
+  function parseMaxFollowerInput(val) {
+    const trimmed = String(val || "").trim();
+    if (trimmed === "" || trimmed === "무제한") return null;
+    const digits = trimmed.replace(/[^\d]/g, "");
+    if (!digits) return null;
+    const num = Number.parseInt(digits, 10);
+    return Number.isNaN(num) ? null : Math.max(0, num);
+  }
+
+  function formatFollowerInput(val, isMax) {
+    if (val === null || val === undefined) {
+      return isMax ? "무제한" : "0";
+    }
+    const n = Math.max(0, Number.parseInt(val, 10) || 0);
+    if (!isMax && n <= 0) return "0";
+    return formatNumber(n);
+  }
+
+  function syncFollowerInputs(skipTextInputs = false) {
+    const fMin = state.filters.min_followers;
+    const fMax = state.filters.max_followers;
+    document.querySelectorAll("#minFollowerPresets .preset-btn").forEach((btn) => {
+      const target = Number.parseInt(btn.dataset.value, 10);
+      btn.classList.toggle("active", fMin !== null && fMin !== undefined && fMin > 0 && target === fMin);
+    });
+    document.querySelectorAll("#maxFollowerPresets .preset-btn").forEach((btn) => {
+      const target = Number.parseInt(btn.dataset.value, 10);
+      btn.classList.toggle("active", fMax !== null && fMax !== undefined && target === fMax);
+    });
+    if (!skipTextInputs) {
+      if ($("minFollowersInput")) $("minFollowersInput").value = formatFollowerInput(fMin, false);
+      if ($("maxFollowersInput")) $("maxFollowersInput").value = formatFollowerInput(fMax, true);
+    }
+    syncSectionClearButtons();
+  }
+
+  function parseTotalHoursInput(val, isMax) {
+    const trimmed = String(val || "").trim();
+    if (!trimmed) return isMax ? null : 0;
+    if (trimmed === "무제한") return isMax ? null : 0;
+    const digits = trimmed.replace(/[^\d]/g, "");
+    if (!digits) return isMax ? null : 0;
+    const num = Number.parseInt(digits, 10);
+    return Number.isNaN(num) ? (isMax ? null : 0) : Math.max(0, num);
+  }
+
+  function formatTotalHoursInput(val, isMax) {
+    if (val === null || val === undefined) {
+      return isMax ? "무제한" : "0시간";
+    }
+    const n = Math.max(0, Number.parseInt(val, 10) || 0);
+    if (!isMax && n <= 0) return "0시간";
+    return `${formatNumber(n)}시간`;
+  }
+
+  function syncTotalHoursInputs(skipTextInputs = false) {
+    const hMin = state.filters.min_total_live_hours;
+    const hMax = state.filters.max_total_live_hours;
+    document.querySelectorAll("#minTotalHoursPresets .preset-btn").forEach((btn) => {
+      const target = Number.parseInt(btn.dataset.hours, 10);
+      btn.classList.toggle("active", hMin !== null && hMin !== undefined && hMin > 0 && target === hMin);
+    });
+    document.querySelectorAll("#maxTotalHoursPresets .preset-btn").forEach((btn) => {
+      const target = Number.parseInt(btn.dataset.hours, 10);
+      btn.classList.toggle("active", hMax !== null && hMax !== undefined && target === hMax);
+    });
+    if (!skipTextInputs) {
+      if ($("minTotalHoursInput")) $("minTotalHoursInput").value = formatTotalHoursInput(hMin, false);
+      if ($("maxTotalHoursInput")) $("maxTotalHoursInput").value = formatTotalHoursInput(hMax, true);
+    }
+    syncSectionClearButtons();
+  }
+
+  function syncCollapsedFilterSectionsUi() {
+    const collapsed = new Set(
+      Array.isArray(state.settings.collapsed_filter_sections)
+        ? state.settings.collapsed_filter_sections
+        : []
+    );
+    document.querySelectorAll(".filter-section[data-filter-section]").forEach((sec) => {
+      const key = sec.dataset.filterSection;
+      const isCollapsed = collapsed.has(key);
+      sec.classList.toggle("section-collapsed", isCollapsed);
+      const btn = sec.querySelector(`.section-collapse-btn[data-collapse-section="${key}"]`);
+      if (btn) {
+        btn.setAttribute("aria-expanded", isCollapsed ? "false" : "true");
+      }
+    });
+  }
+
   function syncSidebarInputsFromState() {
     syncCategoryUi();
     syncFollowFilterUi();
     syncViewerInputsFromState();
+    syncFollowerInputs();
 
     document.querySelectorAll("#sortTabs .sort-tab").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.sort === state.filters.sort_by);
@@ -495,9 +633,11 @@
     highlightMatchingPreset();
     syncFirstBroadcastInputs();
     syncUptimeInputs();
+    syncTotalHoursInputs();
     syncTagSetInputs();
     syncAutoRefreshUi();
     renderTagChips();
+    syncCollapsedFilterSectionsUi();
     syncSectionClearButtons();
   }
 
@@ -1028,9 +1168,11 @@
       logoutBtn.addEventListener("click", async () => {
         const res = await apiCall("logout");
         state.user = res.user;
-        setFollowedChannelIds([]);
+        setFollowedChannelIds([], {});
         state.filters.follow_filter = "all";
+        closeNotifDropdown();
         renderAuthArea();
+        renderNotificationsBellAndList();
         syncFollowFilterUi();
         syncCardFollowButtons();
         refreshAllLiveSlotFollows();
@@ -1048,10 +1190,29 @@
       btn.addEventListener("click", openLoginModal);
       root.appendChild(btn);
     }
+    renderNotificationsBellAndList();
   }
 
-  function setFollowedChannelIds(ids) {
+  function setFollowedChannelIds(ids, notificationMap = null) {
     state.followedChannelIds = new Set(Array.isArray(ids) ? ids.filter(Boolean).map(String) : []);
+    if (notificationMap && typeof notificationMap === "object") {
+      const nextMap = {};
+      for (const [k, v] of Object.entries(notificationMap)) {
+        const cid = String(k || "").trim();
+        if (cid && state.followedChannelIds.has(cid) && typeof v === "boolean") {
+          nextMap[cid] = v;
+        }
+      }
+      state.followedNotifications = nextMap;
+    } else {
+      const pruned = {};
+      for (const cid of state.followedChannelIds) {
+        if (typeof state.followedNotifications?.[cid] === "boolean") {
+          pruned[cid] = state.followedNotifications[cid];
+        }
+      }
+      state.followedNotifications = pruned;
+    }
   }
 
   function applyFollowedChannelMembership(channelId, isFollowing) {
@@ -1060,6 +1221,9 @@
       state.followedChannelIds.add(channelId);
     } else {
       state.followedChannelIds.delete(channelId);
+      if (state.followedNotifications) {
+        delete state.followedNotifications[channelId];
+      }
     }
   }
 
@@ -1076,6 +1240,7 @@
       btn.disabled = isBusy;
       btn.setAttribute("aria-pressed", isFollowing ? "true" : "false");
       btn.title = isFollowing ? "팔로우 취소" : "팔로우하기";
+      card.querySelector(".card-follow-pill")?.classList.toggle("is-following", isFollowing);
     });
   }
 
@@ -1132,7 +1297,7 @@
 
   async function refreshFollowedChannelsFromServer(rerenderIfFiltered = false) {
     if (!state.user || !state.user.loggedIn) {
-      setFollowedChannelIds([]);
+      setFollowedChannelIds([], {});
       syncFollowFilterUi();
       syncCardFollowButtons();
       return [];
@@ -1140,13 +1305,13 @@
     try {
       const res = await apiCall("refresh_followed_channels");
       if (res && res.loggedIn === false) {
-        setFollowedChannelIds([]);
+        setFollowedChannelIds([], {});
         syncFollowFilterUi();
         syncCardFollowButtons();
         return [];
       }
       if (res && Array.isArray(res.channelIds)) {
-        setFollowedChannelIds(res.channelIds);
+        setFollowedChannelIds(res.channelIds, res.notificationMap || null);
         syncFollowFilterUi();
         syncCardFollowButtons();
         if (rerenderIfFiltered && state.filters.follow_filter !== "all") {
@@ -1188,12 +1353,20 @@
       }
 
       if (Array.isArray(res.followedChannelIds)) {
-        setFollowedChannelIds(res.followedChannelIds);
+        setFollowedChannelIds(res.followedChannelIds, res.followedNotifications || null);
       } else {
         applyFollowedChannelMembership(channelId, Boolean(res.following));
       }
       const appliedState = res.following ? "following" : "not_following";
       const nextNotif = res.following ? (typeof res.notification === "boolean" ? res.notification : true) : false;
+      if (res.following) {
+        state.followedNotifications[channelId] = nextNotif;
+      } else {
+        delete state.followedNotifications[channelId];
+      }
+      if (typeof res.followerCount === "number" && typeof window.__onChannelStatsUpdated === "function") {
+        window.__onChannelStatsUpdated({ [channelId]: { followerCount: res.followerCount } });
+      }
       for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
         if (state.liveSlots[idx] && state.liveSlots[idx].channelId === channelId) {
           state.liveFollowSeq[idx] += 1;
@@ -1258,10 +1431,221 @@
     $("blockedCountBadge").textContent = String(count);
   }
 
+  function hasActiveStatsFilter() {
+    return (
+      (state.filters.min_followers != null && state.filters.min_followers > 0) ||
+      state.filters.max_followers != null ||
+      (state.filters.min_total_live_hours != null && state.filters.min_total_live_hours > 0) ||
+      state.filters.max_total_live_hours != null
+    );
+  }
+
+  function resolveChannelStats(item) {
+    if (!item || !item.channelId) return { followerCount: null, totalLiveHours: null };
+    const cached = state.channelStats?.[item.channelId];
+    const followerCount =
+      typeof cached?.followerCount === "number"
+        ? cached.followerCount
+        : typeof item.followerCount === "number"
+          ? item.followerCount
+          : null;
+    const totalLiveHours =
+      typeof cached?.totalLiveHours === "number"
+        ? cached.totalLiveHours
+        : typeof item.totalLiveHours === "number"
+          ? item.totalLiveHours
+          : null;
+    return { followerCount, totalLiveHours };
+  }
+
+  function updateCardStatsDom(card, item) {
+    if (!card || !item) return;
+    const { followerCount, totalLiveHours } = resolveChannelStats(item);
+    const fcEl = card.querySelector(".card-follower-count");
+    if (fcEl) {
+      if (typeof followerCount === "number" && followerCount >= 0) {
+        fcEl.textContent = `${formatNumber(followerCount)}명`;
+        fcEl.classList.remove("hidden");
+      } else {
+        fcEl.textContent = "";
+        fcEl.classList.add("hidden");
+      }
+    }
+    const thEl = card.querySelector(".badge-total-hours");
+    if (thEl) {
+      if (typeof totalLiveHours === "number" && totalLiveHours >= 0) {
+        thEl.textContent = `${formatNumber(totalLiveHours)}시간`;
+        thEl.title = `누적 총 방송시간: ${formatNumber(totalLiveHours)}시간`;
+        thEl.classList.remove("hidden");
+      } else {
+        thEl.textContent = "";
+        thEl.classList.add("hidden");
+      }
+    }
+  }
+
+  function mergeChannelStatsMap(statsMap) {
+    if (!statsMap || typeof statsMap !== "object") return false;
+    let changed = false;
+    for (const [cid, entry] of Object.entries(statsMap)) {
+      if (!cid || !entry || typeof entry !== "object") continue;
+      const prev = state.channelStats[cid] || {};
+      const next = { ...prev };
+      if (typeof entry.followerCount === "number" && Number.isFinite(entry.followerCount)) {
+        next.followerCount = Math.max(0, Math.trunc(entry.followerCount));
+      }
+      if (typeof entry.totalLiveHours === "number" && Number.isFinite(entry.totalLiveHours)) {
+        next.totalLiveHours = Math.max(0, Math.trunc(entry.totalLiveHours));
+      }
+      if (next.followerCount !== prev.followerCount || next.totalLiveHours !== prev.totalLiveHours) {
+        state.channelStats[cid] = next;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function scheduleVisibleStatsEnrichment(items) {
+    if (state.smokeMode || !Array.isArray(items) || items.length === 0) return;
+    const missingIds = [];
+    for (let i = 0; i < items.length && missingIds.length < 60; i += 1) {
+      const it = items[i];
+      if (!it || !it.channelId) continue;
+      const { followerCount, totalLiveHours } = resolveChannelStats(it);
+      if (followerCount === null || totalLiveHours === null) {
+        missingIds.push(it.channelId);
+      }
+    }
+    if (missingIds.length === 0) return;
+    clearTimeout(state.statsEnrichTimer);
+    state.statsEnrichTimer = setTimeout(async () => {
+      try {
+        const res = await apiCall("enrich_channel_stats", missingIds);
+        if (res && res.cached && typeof window.__onChannelStatsUpdated === "function") {
+          window.__onChannelStatsUpdated(res.cached);
+        }
+      } catch {}
+    }, 120);
+  }
+
+  window.__onChannelStatsUpdated = (statsMap) => {
+    const changed = mergeChannelStatsMap(statsMap);
+    if (!changed) return;
+    for (const list of [state.baseFilteredItems, state.allFilteredItems]) {
+      if (!Array.isArray(list)) continue;
+      for (const it of list) {
+        if (!it || !it.channelId) continue;
+        const st = state.channelStats[it.channelId];
+        if (st) {
+          if (typeof st.followerCount === "number") it.followerCount = st.followerCount;
+          if (typeof st.totalLiveHours === "number") it.totalLiveHours = st.totalLiveHours;
+        }
+      }
+    }
+    for (const [cid, entry] of Object.entries(statsMap)) {
+      if (!cid || !entry) continue;
+      const card = state.renderedCardsByChannel?.get(cid);
+      if (card) {
+        const curItem = card.__streamItem || { channelId: cid };
+        if (typeof entry.followerCount === "number") curItem.followerCount = entry.followerCount;
+        if (typeof entry.totalLiveHours === "number") curItem.totalLiveHours = entry.totalLiveHours;
+        updateCardStatsDom(card, curItem);
+      }
+    }
+    if (hasActiveStatsFilter()) {
+      clearTimeout(state.statsRequeryTimer);
+      state.statsRequeryTimer = setTimeout(() => {
+        runQuery({ skipAutoFetch: true, preserveScroll: true });
+      }, 300);
+    }
+  };
+
+  window.__onStatsEnrichProgress = (info) => {
+    if (!info || typeof info !== "object") return;
+    const prevRunning = Boolean(state.statsEnrichment?.running);
+    state.statsEnrichment = {
+      running: Boolean(info.running),
+      done: Number(info.done) || 0,
+      total: Number(info.total) || 0,
+      mode: String(info.mode || ""),
+    };
+    updateResultSummary(state.allFilteredItems.length, false);
+    if (prevRunning && !state.statsEnrichment.running && hasActiveStatsFilter()) {
+      clearTimeout(state.statsRequeryTimer);
+      state.statsRequeryTimer = setTimeout(() => {
+        runQuery({ skipAutoFetch: true, preserveScroll: true });
+      }, 150);
+    }
+  };
+
+  function updateStreamCard(card, item) {
+    card.__streamItem = item;
+    card.dataset.channelId = item.channelId;
+
+    const thumbWrap = card.querySelector(".thumb-wrap");
+    if (thumbWrap) {
+      const existingImg = thumbWrap.querySelector("img.thumb-img");
+      const existingPlaceholder = thumbWrap.querySelector(".thumb-placeholder");
+      if (item.thumbnailUrl) {
+        if (existingImg) {
+          if (existingImg.src !== item.thumbnailUrl) existingImg.src = item.thumbnailUrl;
+          existingImg.alt = item.liveTitle || item.channelName;
+        } else {
+          const img = document.createElement("img");
+          img.className = "thumb-img";
+          img.draggable = false;
+          img.src = item.thumbnailUrl;
+          img.alt = item.liveTitle || item.channelName;
+          img.loading = "lazy";
+          img.decoding = "async";
+          img.referrerPolicy = "no-referrer";
+          img.addEventListener("error", () => {
+            img.replaceWith(makeThumbPlaceholder(card.__streamItem?.adult));
+          });
+          if (existingPlaceholder) {
+            existingPlaceholder.replaceWith(img);
+          } else {
+            thumbWrap.prepend(img);
+          }
+        }
+      } else if (existingImg) {
+        existingImg.replaceWith(makeThumbPlaceholder(item.adult));
+      }
+    }
+
+    const viewerBadge = card.querySelector(".badge-viewers");
+    if (viewerBadge) {
+      viewerBadge.textContent = item.cvExposure === false
+        ? "비공개"
+        : `${formatNumber(item.concurrentUserCount)}명`;
+    }
+
+    const upEl = card.querySelector(".badge-uptime");
+    const uptime = formatUptime(item.openDate);
+    if (upEl && uptime) {
+      upEl.textContent = uptime;
+    }
+
+    const titleEl = card.querySelector(".stream-title");
+    if (titleEl) {
+      titleEl.textContent = item.liveTitle || "(제목 없음)";
+      titleEl.title = item.liveTitle || "";
+    }
+    const chNameEl = card.querySelector(".channel-name");
+    if (chNameEl) {
+      chNameEl.textContent = item.channelName;
+    }
+
+    updateCardStatsDom(card, item);
+    syncCardFollowButtons(item.channelId);
+    return card;
+  }
+
   function buildStreamCard(item) {
     const card = document.createElement("article");
     card.className = "stream-card";
     card.dataset.channelId = item.channelId;
+    card.__streamItem = item;
 
     // Thumbnail container
     const thumbWrap = document.createElement("div");
@@ -1274,23 +1658,19 @@
       img.src = item.thumbnailUrl;
       img.alt = item.liveTitle || item.channelName;
       img.loading = "lazy";
+      img.decoding = "async";
       img.referrerPolicy = "no-referrer";
       img.addEventListener("error", () => {
-        img.replaceWith(makeThumbPlaceholder(item.adult));
+        img.replaceWith(makeThumbPlaceholder(card.__streamItem?.adult));
       });
       thumbWrap.appendChild(img);
     } else {
       thumbWrap.appendChild(makeThumbPlaceholder(item.adult));
     }
 
-    // Left badges
+    // Left badges (LIVE badge removed)
     const badgesLeft = document.createElement("div");
     badgesLeft.className = "thumb-badges-left";
-
-    const liveBadge = document.createElement("span");
-    liveBadge.className = "badge-live";
-    liveBadge.textContent = "LIVE";
-    badgesLeft.appendChild(liveBadge);
 
     const viewerBadge = document.createElement("span");
     viewerBadge.className = "badge-viewers";
@@ -1307,7 +1687,7 @@
     }
     thumbWrap.appendChild(badgesLeft);
 
-    // Right top badge (channel first broadcast date)
+    // Right top badges (channel first broadcast date + stacked total broadcast hours)
     const badgesRight = document.createElement("div");
     badgesRight.className = "thumb-badges-right";
 
@@ -1332,9 +1712,13 @@
       badgesRight.appendChild(fbBadge);
     }
 
+    const thBadge = document.createElement("span");
+    thBadge.className = "badge-total-hours hidden";
+    badgesRight.appendChild(thBadge);
+
     thumbWrap.appendChild(badgesRight);
 
-    // Hover block button positioned below top badges so live-mode cards don't overlap viewer badges
+    // Hover block button positioned below left viewer badges
     const blockBtn = document.createElement("button");
     blockBtn.type = "button";
     blockBtn.className = "card-block-btn";
@@ -1342,12 +1726,15 @@
     blockBtn.title = "이 탐색기에서만 채널 숨기기";
     blockBtn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
-      await blockChannel(item);
+      await blockChannel(card.__streamItem || item);
     });
     thumbWrap.appendChild(blockBtn);
 
-    // Bottom-left follow heart button
+    // Bottom-left fused follow pill: heart button + exact follower count capsule (0- 형태)
     const isFollowing = Boolean(state.user?.loggedIn) && state.followedChannelIds.has(item.channelId);
+    const followPill = document.createElement("div");
+    followPill.className = isFollowing ? "card-follow-pill is-following" : "card-follow-pill";
+
     const followBtn = document.createElement("button");
     followBtn.type = "button";
     followBtn.className = isFollowing ? "card-follow-btn following" : "card-follow-btn";
@@ -1357,9 +1744,15 @@
     followBtn.appendChild(makeHeartIconSvg());
     followBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      handleCardFollowClick(item);
+      handleCardFollowClick(card.__streamItem || item);
     });
-    thumbWrap.appendChild(followBtn);
+    followPill.appendChild(followBtn);
+
+    const followerCountEl = document.createElement("span");
+    followerCountEl.className = "card-follower-count hidden";
+    followPill.appendChild(followerCountEl);
+
+    thumbWrap.appendChild(followPill);
 
     // Uptime badge
     const uptime = formatUptime(item.openDate);
@@ -1382,7 +1775,8 @@
     avatarBtn.title = `${item.channelName} 채널 프로필 열기`;
     avatarBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      apiCall("open_channel", item.channelId, state.settings.link_open_mode).catch((err) => {
+      const cur = card.__streamItem || item;
+      apiCall("open_channel", cur.channelId, state.settings.link_open_mode).catch((err) => {
         showToast(`프로필 열기 실패: ${err.message}`);
       });
     });
@@ -1394,9 +1788,10 @@
       avatar.src = item.channelImageUrl;
       avatar.alt = item.channelName;
       avatar.loading = "lazy";
+      avatar.decoding = "async";
       avatar.referrerPolicy = "no-referrer";
       avatar.addEventListener("error", () => {
-        avatar.replaceWith(makeAvatarFallback(item.channelName));
+        avatar.replaceWith(makeAvatarFallback((card.__streamItem || item).channelName));
       });
       avatarBtn.appendChild(avatar);
     } else {
@@ -1439,14 +1834,15 @@
       cat.title = `클릭: '${item.liveCategoryValue}' 카테고리로 탐색`;
       cat.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        const catId = item.liveCategory || item.liveCategoryValue;
-        const catType = item.categoryType || (String(catId).toLowerCase() === "talk" ? "ETC" : "");
+        const cur = card.__streamItem || item;
+        const catId = cur.liveCategory || cur.liveCategoryValue;
+        const catType = cur.categoryType || (String(catId).toLowerCase() === "talk" ? "ETC" : "");
         selectCategory({
           categoryType: catType,
           categoryId: catId,
-          categoryValue: item.liveCategoryValue,
+          categoryValue: cur.liveCategoryValue,
         });
-        showToast(`'${item.liveCategoryValue}' 카테고리로 변경되었습니다.`);
+        showToast(`'${cur.liveCategoryValue}' 카테고리로 변경되었습니다.`);
       });
       tagsRow.appendChild(cat);
     }
@@ -1476,6 +1872,8 @@
     body.appendChild(meta);
     card.appendChild(body);
 
+    updateCardStatsDom(card, item);
+
     card.draggable = false;
     card.addEventListener("pointerdown", (ev) => {
       if (state.liveMode === "off" || ev.target.closest("button")) return;
@@ -1489,7 +1887,7 @@
         startY: ev.clientY,
         lastX: ev.clientX,
         lastY: ev.clientY,
-        item,
+        item: card.__streamItem || item,
         cardEl: card,
         active: false,
         hoverSlot: null,
@@ -1519,7 +1917,8 @@
         }
         return;
       }
-      apiCall("open_live", item.channelId, state.settings.link_open_mode).catch((err) => {
+      const cur = card.__streamItem || item;
+      apiCall("open_live", cur.channelId, state.settings.link_open_mode).catch((err) => {
         showToast(`링크 열기 실패: ${err.message}`);
       });
     });
@@ -1612,11 +2011,21 @@
     const end = Math.min(items.length, state.renderedCount + chunkSize);
     const frag = document.createDocumentFragment();
     for (let i = state.renderedCount; i < end; i++) {
-      frag.appendChild(buildStreamCard(items[i]));
+      const it = items[i];
+      if (!it || !it.channelId) continue;
+      let card = state.renderedCardsByChannel.get(it.channelId);
+      if (card) {
+        updateStreamCard(card, it);
+      } else {
+        card = buildStreamCard(it);
+        state.renderedCardsByChannel.set(it.channelId, card);
+      }
+      frag.appendChild(card);
     }
     grid.appendChild(frag);
     state.renderedCount = end;
     updateScrollSentinelUi();
+    scheduleVisibleStatsEnrichment(items.slice(0, end));
   }
 
   function ensureViewportFilled() {
@@ -1673,14 +2082,15 @@
     const prevRenderedCount = state.renderedCount;
 
     state.allFilteredItems = items || [];
-    state.renderedCount = 0;
     const grid = $("streamGrid");
-    grid.innerHTML = "";
 
     const hasHiddenAdult = !state.user?.loggedIn && state.allFilteredItems.some((x) => x.adultThumbnailHidden);
     $("adultNoticeBanner").classList.toggle("hidden", !hasHiddenAdult);
 
     if (state.allFilteredItems.length === 0) {
+      grid.innerHTML = "";
+      state.renderedCardsByChannel.clear();
+      state.renderedCount = 0;
       if (state.isFetching) {
         $("loadingState").classList.remove("hidden");
         $("emptyState").classList.add("hidden");
@@ -1692,8 +2102,39 @@
     } else {
       $("loadingState").classList.add("hidden");
       $("emptyState").classList.add("hidden");
-      const initialCount = preserveScroll ? Math.max(PAGE_CHUNK_SIZE, prevRenderedCount) : PAGE_CHUNK_SIZE;
-      renderMoreCards(initialCount);
+      const targetCount = Math.min(
+        state.allFilteredItems.length,
+        preserveScroll ? Math.max(PAGE_CHUNK_SIZE, prevRenderedCount) : PAGE_CHUNK_SIZE
+      );
+      const nextIds = new Set();
+      for (let i = 0; i < targetCount; i += 1) {
+        const it = state.allFilteredItems[i];
+        if (it?.channelId) nextIds.add(it.channelId);
+      }
+      for (const [cid, oldCard] of state.renderedCardsByChannel.entries()) {
+        if (!nextIds.has(cid)) {
+          oldCard.remove();
+          state.renderedCardsByChannel.delete(cid);
+        }
+      }
+      for (let i = 0; i < targetCount; i += 1) {
+        const it = state.allFilteredItems[i];
+        if (!it || !it.channelId) continue;
+        let card = state.renderedCardsByChannel.get(it.channelId);
+        if (card) {
+          updateStreamCard(card, it);
+        } else {
+          card = buildStreamCard(it);
+          state.renderedCardsByChannel.set(it.channelId, card);
+        }
+        const currentAtPos = grid.children[i] || null;
+        if (currentAtPos !== card) {
+          grid.insertBefore(card, currentAtPos);
+        }
+      }
+      state.renderedCount = targetCount;
+      updateScrollSentinelUi();
+      scheduleVisibleStatsEnrichment(state.allFilteredItems.slice(0, targetCount));
     }
 
     if (mainArea) {
@@ -1753,8 +2194,14 @@
   function updateResultSummary(totalFiltered, isPartial = false) {
     const summaryEl = $("resultSummary");
     if (!summaryEl) return;
+    const enrich = state.statsEnrichment;
     if (isPartial) {
       summaryEl.textContent = `${formatNumber(totalFiltered)}개 방송 표시 (수집 중 · 전체 ${formatNumber(state.totalCached)}개)`;
+      return;
+    }
+    if (enrich && enrich.running && enrich.total > 0) {
+      summaryEl.textContent =
+        `${formatNumber(totalFiltered)}개 방송 표시 (전체 ${formatNumber(state.totalCached)}개 · 채널 정보 ${formatNumber(enrich.done)}/${formatNumber(enrich.total)})`;
       return;
     }
     const timeLabel = state.lastUpdatedAt ? ` · ${state.lastUpdatedAt} 갱신` : "";
@@ -1877,13 +2324,41 @@
           state.localRandomSeed = Number(res.randomSeed) || state.localRandomSeed;
         }
         $("rangeWarning").classList.toggle("hidden", !res.invalidRange);
+        $("followerRangeWarning")?.classList.toggle("hidden", !res.invalidFollowerRange);
         $("dateRangeWarning").classList.toggle("hidden", !res.invalidDateRange);
         $("uptimeRangeWarning").classList.toggle("hidden", !res.invalidUptimeRange);
+        $("totalHoursRangeWarning")?.classList.toggle("hidden", !res.invalidTotalHoursRange);
 
         if (Array.isArray(res.followedChannelIds)) {
-          setFollowedChannelIds(res.followedChannelIds);
+          setFollowedChannelIds(res.followedChannelIds, res.followedNotifications || null);
+        }
+        if (res.statsEnrichment && typeof res.statsEnrichment === "object") {
+          state.statsEnrichment = {
+            running: Boolean(res.statsEnrichment.running),
+            done: Number(res.statsEnrichment.done) || 0,
+            total: Number(res.statsEnrichment.total) || 0,
+            mode: String(state.statsEnrichment?.mode || ""),
+          };
         }
         state.baseFilteredItems = Array.isArray(res.items) ? res.items : [];
+        for (const it of state.baseFilteredItems) {
+          if (it && it.channelId) {
+            if (typeof it.followerCount === "number" || typeof it.totalLiveHours === "number") {
+              mergeChannelStatsMap({
+                [it.channelId]: {
+                  followerCount: it.followerCount,
+                  totalLiveHours: it.totalLiveHours,
+                },
+              });
+            } else {
+              const st = state.channelStats[it.channelId];
+              if (st) {
+                if (typeof st.followerCount === "number") it.followerCount = st.followerCount;
+                if (typeof st.totalLiveHours === "number") it.totalLiveHours = st.totalLiveHours;
+              }
+            }
+          }
+        }
         applyLocalSearchAndSort({
           preserveScroll: Boolean(options.preserveScroll),
           reroll: Boolean(options.reroll),
@@ -2003,12 +2478,88 @@
     startProgressPolling();
   }
 
+  let partialQueryBusy = false;
+
+  async function handleFetchProgressPayload(prog) {
+    if (!prog || typeof prog !== "object") return;
+    const count = prog.count || 0;
+    const pages = prog.pages || 0;
+    if (prog.fetching) {
+      const isLatest = prog.strategy === "latest";
+      const isCat = Boolean(prog.categoryId) || prog.mode === "talk";
+      const catPrefix = prog.categoryLabel
+        ? `${prog.categoryLabel} `
+        : (prog.mode === "talk" ? "talk " : "");
+      const maxUp = prog.maxUptimeMinutes;
+      const estMax = isLatest
+        ? isCat
+          ? Math.max(2, Math.ceil(((maxUp || 10) + 3) / 8))
+          : Math.max(3, Math.ceil(((maxUp || 10) + 3) / 2))
+        : isCat
+          ? 8
+          : 55;
+      const pct = Math.min(92, Math.max(12, Math.round((pages / estMax) * 100)));
+      $("progressBarFill").style.width = `${pct}%`;
+      if (isLatest) {
+        const upLabel = formatUptimeMaxLabel(maxUp);
+        const prefix = `${catPrefix}${upLabel ? `${upLabel} ` : ""}`;
+        $("progressText").textContent =
+          `${prefix}라이브 수집 중... ${formatNumber(count)}개 (${pages}페이지)`;
+      } else {
+        const rangeLabel = formatRangeLabel(prog.minViewers, prog.maxViewers);
+        const hasRange = prog.minViewers !== null || prog.maxViewers !== null;
+        const prefix = `${catPrefix}${hasRange ? `${rangeLabel} ` : ""}`;
+        $("progressText").textContent =
+          `${prefix}라이브 수집 중... ${formatNumber(count)}개 (${pages}페이지)`;
+      }
+      const partialRev = prog.partialRevision || 0;
+      if (!partialQueryBusy && partialRev > 0 && partialRev > state.lastPartialRevision) {
+        state.lastPartialRevision = partialRev;
+        partialQueryBusy = true;
+        runQuery({ skipAutoFetch: true, preserveScroll: state.renderedCount > 0 })
+          .catch(() => {})
+          .finally(() => {
+            partialQueryBusy = false;
+          });
+      }
+      return;
+    }
+
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+    state.isFetching = false;
+    $("refreshIcon").classList.remove("spinning");
+    $("progressBanner").classList.add("hidden");
+
+    if (prog.error) {
+      $("errorBanner").textContent = prog.error;
+      $("errorBanner").classList.remove("hidden");
+      renderStreams(state.allFilteredItems, { preserveScroll: true });
+      return;
+    }
+
+    if (prog.revision !== state.lastFetchRevision) {
+      state.lastFetchRevision = prog.revision;
+      const mainArea = $("mainScrollArea");
+      const shouldPreserve = Boolean(mainArea && mainArea.scrollTop > 40 && state.renderedCount > 0);
+      await runQuery({ skipAutoFetch: true, preserveScroll: shouldPreserve });
+    } else {
+      renderStreams(state.allFilteredItems, { preserveScroll: true });
+    }
+  }
+
+  window.__onFetchProgress = (prog) => {
+    handleFetchProgressPayload(prog).catch(() => {});
+  };
+
   function startProgressPolling() {
     if (state.pollTimer) clearInterval(state.pollTimer);
     state.pollGen = (state.pollGen || 0) + 1;
     const myGen = state.pollGen;
     state.lastPartialRevision = -1;
-    let partialQueryBusy = false;
+    partialQueryBusy = false;
     let pollInFlight = false;
     state.pollTimer = setInterval(async () => {
       if (myGen !== state.pollGen || pollInFlight) return;
@@ -2016,70 +2567,7 @@
       try {
         const prog = await apiCall("get_fetch_progress");
         if (myGen !== state.pollGen) return;
-        const count = prog.count || 0;
-        const pages = prog.pages || 0;
-        if (prog.fetching) {
-          const isLatest = prog.strategy === "latest";
-          const isCat = Boolean(prog.categoryId) || prog.mode === "talk";
-          const catPrefix = prog.categoryLabel
-            ? `${prog.categoryLabel} `
-            : (prog.mode === "talk" ? "talk " : "");
-          const maxUp = prog.maxUptimeMinutes;
-          const estMax = isLatest
-            ? isCat
-              ? Math.max(2, Math.ceil(((maxUp || 10) + 3) / 8))
-              : Math.max(3, Math.ceil(((maxUp || 10) + 3) / 2))
-            : isCat
-              ? 8
-              : 55;
-          const pct = Math.min(92, Math.max(12, Math.round((pages / estMax) * 100)));
-          $("progressBarFill").style.width = `${pct}%`;
-          if (isLatest) {
-            const upLabel = formatUptimeMaxLabel(maxUp);
-            const prefix = `${catPrefix}${upLabel ? `${upLabel} ` : ""}`;
-            $("progressText").textContent =
-              `${prefix}라이브 수집 중... ${formatNumber(count)}개 (${pages}페이지)`;
-          } else {
-            const rangeLabel = formatRangeLabel(prog.minViewers, prog.maxViewers);
-            const hasRange = prog.minViewers !== null || prog.maxViewers !== null;
-            const prefix = `${catPrefix}${hasRange ? `${rangeLabel} ` : ""}`;
-            $("progressText").textContent =
-              `${prefix}라이브 수집 중... ${formatNumber(count)}개 (${pages}페이지)`;
-          }
-          const partialRev = prog.partialRevision || 0;
-          if (!partialQueryBusy && partialRev > 0 && partialRev > state.lastPartialRevision) {
-            state.lastPartialRevision = partialRev;
-            partialQueryBusy = true;
-            runQuery({ skipAutoFetch: true, preserveScroll: state.renderedCount > 0 })
-              .catch(() => {})
-              .finally(() => {
-                partialQueryBusy = false;
-              });
-          }
-          return;
-        }
-
-        clearInterval(state.pollTimer);
-        state.pollTimer = null;
-        state.isFetching = false;
-        $("refreshIcon").classList.remove("spinning");
-        $("progressBanner").classList.add("hidden");
-
-        if (prog.error) {
-          $("errorBanner").textContent = prog.error;
-          $("errorBanner").classList.remove("hidden");
-          renderStreams(state.allFilteredItems, { preserveScroll: true });
-          return;
-        }
-
-        if (prog.revision !== state.lastFetchRevision) {
-          state.lastFetchRevision = prog.revision;
-          const mainArea = $("mainScrollArea");
-          const shouldPreserve = Boolean(mainArea && mainArea.scrollTop > 40 && state.renderedCount > 0);
-          await runQuery({ skipAutoFetch: true, preserveScroll: shouldPreserve });
-        } else {
-          renderStreams(state.allFilteredItems, { preserveScroll: true });
-        }
+        await handleFetchProgressPayload(prog);
       } catch (err) {
         if (myGen !== state.pollGen) return;
         clearInterval(state.pollTimer);
@@ -2091,7 +2579,7 @@
       } finally {
         pollInFlight = false;
       }
-    }, 250);
+    }, 1000);
   }
 
   async function blockChannel(item) {
@@ -2278,9 +2766,41 @@
     return resolveAutoLiveLayout(width, height);
   }
 
+  function getLiveModeIconOrientation() {
+    if (state.liveMode === "horizontal" || state.liveMode === "vertical") {
+      return state.liveMode;
+    }
+    return resolveDesiredLiveLayout();
+  }
+
+  function renderLiveModeButtonIcons(orientation = getLiveModeIconOrientation()) {
+    const ori = orientation === "vertical" ? "vertical" : "horizontal";
+    const linesByCount = ori === "vertical"
+      ? {
+          1: '<rect x="2" y="4" width="20" height="15" rx="2"/><line x1="2" y1="11.5" x2="22" y2="11.5"/>',
+          2: '<rect x="2" y="4" width="20" height="15" rx="2"/><line x1="2" y1="11.5" x2="22" y2="11.5"/><line x1="12" y1="11.5" x2="12" y2="19"/>',
+          3: '<rect x="2" y="4" width="20" height="15" rx="2"/><line x1="2" y1="11.5" x2="22" y2="11.5"/><line x1="8.7" y1="11.5" x2="8.7" y2="19"/><line x1="15.3" y1="11.5" x2="15.3" y2="19"/>',
+        }
+      : {
+          1: '<rect x="2" y="4" width="20" height="15" rx="2"/><line x1="12" y1="4" x2="12" y2="19"/>',
+          2: '<rect x="2" y="4" width="20" height="15" rx="2"/><line x1="12" y1="4" x2="12" y2="19"/><line x1="12" y1="11.5" x2="22" y2="11.5"/>',
+          3: '<rect x="2" y="4" width="20" height="15" rx="2"/><line x1="12" y1="4" x2="12" y2="19"/><line x1="12" y1="9" x2="22" y2="9"/><line x1="12" y1="14" x2="22" y2="14"/>',
+        };
+    [1, 2, 3].forEach((n) => {
+      const btn = $(`liveModeSlotBtn${n}`);
+      if (!btn) return;
+      btn.dataset.iconOrientation = ori;
+      const svg = btn.querySelector("svg.sidebar-live-icon");
+      if (svg && linesByCount[n]) {
+        svg.innerHTML = linesByCount[n];
+      }
+    });
+  }
+
   function syncLiveModeButtonsUi() {
     const isActive = state.liveMode !== "off";
     const count = getLiveSlotCount();
+    renderLiveModeButtonIcons();
     [1, 2, 3].forEach((n) => {
       const btn = $(`liveModeSlotBtn${n}`);
       if (!btn) return;
@@ -2511,9 +3031,14 @@
     }
 
     const knownInSet = state.followedChannelIds.has(channelId);
+    const cachedNotif = state.followedNotifications?.[channelId];
     if (knownInSet) {
       current.followState = "following";
-      if (typeof current.notifyState !== "boolean") current.notifyState = "loading";
+      if (typeof cachedNotif === "boolean") {
+        current.notifyState = cachedNotif;
+      } else if (typeof current.notifyState !== "boolean") {
+        current.notifyState = "loading";
+      }
     } else if (current.followState !== "following") {
       current.followState = "loading";
       current.notifyState = "loading";
@@ -2528,7 +3053,7 @@
         latest.notifyState = false;
       } else {
         if (Array.isArray(res?.followedChannelIds)) {
-          setFollowedChannelIds(res.followedChannelIds);
+          setFollowedChannelIds(res.followedChannelIds, res.followedNotifications || null);
         }
         if (res && res.ok) {
           if (res.known === true || res.following === true) {
@@ -2536,8 +3061,12 @@
             latest.followState = isFollowing ? "following" : "not_following";
             if (!isFollowing) {
               latest.notifyState = false;
+              delete state.followedNotifications[channelId];
             } else if (typeof res.notification === "boolean") {
               latest.notifyState = res.notification;
+              state.followedNotifications[channelId] = res.notification;
+            } else if (typeof state.followedNotifications?.[channelId] === "boolean") {
+              latest.notifyState = state.followedNotifications[channelId];
             } else if (latest.notifyState === "loading") {
               latest.notifyState = false;
             }
@@ -2546,7 +3075,16 @@
           } else {
             const fallbackFollowed = state.followedChannelIds.has(channelId);
             latest.followState = fallbackFollowed ? "following" : "not_following";
-            latest.notifyState = fallbackFollowed && typeof res.notification === "boolean" ? res.notification : false;
+            if (!fallbackFollowed) {
+              latest.notifyState = false;
+            } else if (typeof res.notification === "boolean") {
+              latest.notifyState = res.notification;
+              state.followedNotifications[channelId] = res.notification;
+            } else if (typeof state.followedNotifications?.[channelId] === "boolean") {
+              latest.notifyState = state.followedNotifications[channelId];
+            } else {
+              latest.notifyState = false;
+            }
             syncCardFollowButtons(channelId);
           }
         } else {
@@ -2554,6 +3092,8 @@
           latest.followState = fallbackFollowed ? "following" : "not_following";
           if (!fallbackFollowed) {
             latest.notifyState = false;
+          } else if (typeof state.followedNotifications?.[channelId] === "boolean") {
+            latest.notifyState = state.followedNotifications[channelId];
           } else if (latest.notifyState === "loading") {
             latest.notifyState = false;
           }
@@ -2564,7 +3104,11 @@
       if (!latest || latest.channelId !== channelId || state.liveFollowSeq[slotIdx] !== seq) return;
       const fallbackFollowed = state.followedChannelIds.has(channelId);
       latest.followState = fallbackFollowed ? "following" : "not_following";
-      if (!fallbackFollowed || latest.notifyState === "loading") {
+      if (!fallbackFollowed) {
+        latest.notifyState = false;
+      } else if (typeof state.followedNotifications?.[channelId] === "boolean") {
+        latest.notifyState = state.followedNotifications[channelId];
+      } else if (latest.notifyState === "loading") {
         latest.notifyState = false;
       }
     }
@@ -2577,17 +3121,25 @@
     applyFollowedChannelMembership(channelId, following);
     syncCardFollowButtons(channelId);
     const nextState = following ? "following" : "not_following";
+    const resolvedBoolNotif = typeof notification === "boolean" ? notification : null;
+    if (!following) {
+      delete state.followedNotifications[channelId];
+    } else if (resolvedBoolNotif !== null) {
+      state.followedNotifications[channelId] = resolvedBoolNotif;
+    }
     for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
       const slot = state.liveSlots[idx];
       if (slot && slot.channelId === channelId && !slot.followBusy) {
-        if (idx === slotIdx) {
+        if (idx === slotIdx && (!following || resolvedBoolNotif !== null)) {
           state.liveFollowSeq[idx] += 1;
         }
         slot.followState = nextState;
         if (!following) {
           slot.notifyState = false;
-        } else if (typeof notification === "boolean" && !slot.notifyBusy) {
-          slot.notifyState = notification;
+        } else if (resolvedBoolNotif !== null && !slot.notifyBusy) {
+          slot.notifyState = resolvedBoolNotif;
+        } else if (slot.notifyState === "loading" && typeof state.followedNotifications?.[channelId] === "boolean") {
+          slot.notifyState = state.followedNotifications[channelId];
         }
         renderLiveSlotUi(idx);
       }
@@ -2636,17 +3188,26 @@
     renderLiveSlotUi(idx);
   };
 
-  window.__onFollowedListSynced = (channelIds) => {
+  window.__onFollowedListSynced = (channelIds, notificationMap = null) => {
     if (!state.user || !state.user.loggedIn || !Array.isArray(channelIds)) return;
-    setFollowedChannelIds(channelIds);
+    setFollowedChannelIds(channelIds, notificationMap);
     syncCardFollowButtons();
     for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
       const slot = state.liveSlots[idx];
       if (slot && slot.channelId && !slot.followBusy && state.followedChannelIds.has(slot.channelId)) {
+        let changed = false;
         if (slot.followState !== "following") {
           slot.followState = "following";
-          renderLiveSlotUi(idx);
+          changed = true;
         }
+        const mappedNotif = notificationMap && typeof notificationMap === "object"
+          ? notificationMap[slot.channelId]
+          : state.followedNotifications?.[slot.channelId];
+        if (typeof mappedNotif === "boolean" && !slot.notifyBusy && slot.notifyState !== mappedNotif) {
+          slot.notifyState = mappedNotif;
+          changed = true;
+        }
+        if (changed) renderLiveSlotUi(idx);
       }
     }
     if (state.filters.follow_filter !== "all") {
@@ -2699,12 +3260,20 @@
       }
 
       if (Array.isArray(res.followedChannelIds)) {
-        setFollowedChannelIds(res.followedChannelIds);
+        setFollowedChannelIds(res.followedChannelIds, res.followedNotifications || null);
       } else {
         applyFollowedChannelMembership(cid, Boolean(res.following));
       }
       const appliedState = res.following ? "following" : "not_following";
       const nextNotif = res.following ? (typeof res.notification === "boolean" ? res.notification : true) : false;
+      if (res.following) {
+        state.followedNotifications[cid] = nextNotif;
+      } else {
+        delete state.followedNotifications[cid];
+      }
+      if (typeof res.followerCount === "number" && typeof window.__onChannelStatsUpdated === "function") {
+        window.__onChannelStatsUpdated({ [cid]: { followerCount: res.followerCount } });
+      }
       for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
         if (state.liveSlots[idx] && state.liveSlots[idx].channelId === cid) {
           state.liveFollowSeq[idx] += 1;
@@ -2793,6 +3362,7 @@
         return;
       }
       const applied = typeof res.notification === "boolean" ? res.notification : nextNotify;
+      state.followedNotifications[cid] = applied;
       for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
         if (state.liveSlots[idx] && state.liveSlots[idx].channelId === cid) {
           state.liveSlots[idx].notifyState = applied;
@@ -2855,6 +3425,190 @@
     }
   }
 
+  function normalizeNotificationDateLabel(raw) {
+    const text = String(raw || "").trim();
+    if (!text) return "";
+    if (/^\d{2}\.\d{2}$/.test(text)) return text;
+    const d = new Date(text);
+    if (!Number.isNaN(d.getTime())) {
+      return `${String(d.getMonth() + 1).padStart(2, "0")}.${String(d.getDate()).padStart(2, "0")}`;
+    }
+    const m = text.match(/(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
+    if (m) {
+      return `${String(m[2]).padStart(2, "0")}.${String(m[3]).padStart(2, "0")}`;
+    }
+    return text.slice(0, 10);
+  }
+
+  function closeNotifDropdown() {
+    state.notifDropdownOpen = false;
+    $("notifDropdown")?.classList.add("hidden");
+    $("notifBellBtn")?.setAttribute("aria-expanded", "false");
+  }
+
+  async function openNotifDropdown() {
+    if (!state.user || !state.user.loggedIn) return;
+    state.notifDropdownOpen = true;
+    $("notifDropdown")?.classList.remove("hidden");
+    $("notifBellBtn")?.setAttribute("aria-expanded", "true");
+    if (state.liveNotifications?.unread) {
+      state.liveNotifications.unread = false;
+      $("notifUnreadDot")?.classList.add("hidden");
+      try {
+        const res = await apiCall("mark_live_notifications_read");
+        if (res && typeof res === "object") {
+          state.liveNotifications = res;
+        }
+      } catch {}
+    }
+    renderNotificationsBellAndList();
+  }
+
+  async function refreshNotificationsFromServer() {
+    try {
+      const res = await apiCall("get_live_notifications");
+      if (res && typeof res === "object") {
+        state.liveNotifications = res;
+        renderNotificationsBellAndList();
+      }
+    } catch {}
+  }
+
+  window.__onLiveNotificationsUpdated = (data) => {
+    if (!data || typeof data !== "object") return;
+    state.liveNotifications = {
+      items: Array.isArray(data.items) ? data.items : [],
+      seen_live_ids: Array.isArray(data.seen_live_ids) ? data.seen_live_ids : [],
+      unread: state.notifDropdownOpen ? false : Boolean(data.unread),
+    };
+    if (state.notifDropdownOpen && data.unread) {
+      apiCall("mark_live_notifications_read").catch(() => {});
+    }
+    renderNotificationsBellAndList();
+  };
+
+  function renderNotificationsBellAndList() {
+    const wrap = $("notifBellWrap");
+    if (!wrap) return;
+    const isLoggedIn = Boolean(state.user && state.user.loggedIn);
+    wrap.classList.toggle("hidden", !isLoggedIn);
+    if (!isLoggedIn) {
+      closeNotifDropdown();
+      return;
+    }
+    const data = state.liveNotifications || { items: [], seen_live_ids: [], unread: false };
+    const items = Array.isArray(data.items) ? data.items : [];
+    const unread = Boolean(data.unread) && !state.notifDropdownOpen;
+    $("notifUnreadDot")?.classList.toggle("hidden", !unread);
+
+    const listEl = $("notifList");
+    const emptyEl = $("notifEmptyState");
+    if (!listEl) return;
+    listEl.innerHTML = "";
+    if (emptyEl) emptyEl.classList.toggle("hidden", items.length > 0);
+    if (items.length === 0) return;
+
+    const frag = document.createDocumentFragment();
+    for (const item of items) {
+      if (!item || !item.channelId) continue;
+      const row = document.createElement("div");
+      row.className = "notif-item";
+      row.dataset.channelId = item.channelId;
+
+      if (item.channelImageUrl) {
+        const img = document.createElement("img");
+        img.className = "notif-item-avatar";
+        img.src = item.channelImageUrl;
+        img.alt = item.channelName || "";
+        img.draggable = false;
+        img.decoding = "async";
+        img.referrerPolicy = "no-referrer";
+        row.appendChild(img);
+      } else {
+        const fb = makeAvatarFallback(item.channelName || "?");
+        fb.classList.add("notif-item-avatar");
+        row.appendChild(fb);
+      }
+
+      const body = document.createElement("div");
+      body.className = "notif-item-body";
+
+      const sub = document.createElement("div");
+      sub.className = "notif-item-sub";
+      const liveDot = document.createElement("span");
+      liveDot.className = "notif-item-live-dot";
+      sub.appendChild(liveDot);
+      const subText = document.createElement("span");
+      subText.textContent = `${item.channelName || item.channelId}님의 라이브 시작`;
+      sub.appendChild(subText);
+      body.appendChild(sub);
+
+      const titleEl = document.createElement("div");
+      titleEl.className = "notif-item-title";
+      titleEl.textContent = item.liveTitle || "(제목 없음)";
+      body.appendChild(titleEl);
+
+      const dateText = normalizeNotificationDateLabel(item.dateLabel || item.openDate || item.createdAt);
+      if (dateText) {
+        const dateEl = document.createElement("div");
+        dateEl.className = "notif-item-date";
+        dateEl.textContent = dateText;
+        body.appendChild(dateEl);
+      }
+
+      row.appendChild(body);
+
+      const dragItem = {
+        channelId: item.channelId,
+        channelName: item.channelName || item.channelId,
+        liveTitle: item.liveTitle || "",
+        channelImageUrl: item.channelImageUrl || "",
+        thumbnailUrl: item.thumbnailUrl || item.channelImageUrl || "",
+        liveUrl: item.liveUrl || `https://chzzk.naver.com/live/${item.channelId}`,
+      };
+      row.addEventListener("pointerdown", (ev) => {
+        if (state.liveMode === "off") return;
+        const pointerType = ev.pointerType || "mouse";
+        if (pointerType === "touch" && ev.isPrimary === false) return;
+        if (pointerType !== "touch" && ev.button !== 0) return;
+        const drag = {
+          pointerId: ev.pointerId,
+          pointerType,
+          startX: ev.clientX,
+          startY: ev.clientY,
+          lastX: ev.clientX,
+          lastY: ev.clientY,
+          item: dragItem,
+          cardEl: row,
+          active: false,
+          hoverSlot: null,
+          longPressTimer: null,
+        };
+        if (pointerType === "touch") {
+          drag.longPressTimer = setTimeout(() => {
+            if (state.liveDrag === drag && !drag.active) {
+              activateLiveDrag(drag, drag.lastX, drag.lastY);
+            }
+          }, 220);
+        }
+        state.liveDrag = drag;
+      });
+      row.addEventListener("click", () => {
+        if (state.suppressNextCardClick) {
+          state.suppressNextCardClick = false;
+          return;
+        }
+        closeNotifDropdown();
+        apiCall("open_live", item.channelId, state.settings.link_open_mode).catch((err) => {
+          showToast(`링크 열기 실패: ${err.message}`);
+        });
+      });
+
+      frag.appendChild(row);
+    }
+    listEl.appendChild(frag);
+  }
+
   function activateLiveDrag(drag, clientX, clientY) {
     if (!drag || drag.active) return;
     if (drag.longPressTimer) {
@@ -2862,6 +3616,7 @@
       drag.longPressTimer = null;
     }
     drag.active = true;
+    closeNotifDropdown();
     drag.cardEl?.classList.add("touch-drag-active");
     try {
       drag.cardEl?.setPointerCapture(drag.pointerId);
@@ -3292,7 +4047,8 @@
     const autoCheckCb = $("autoCheckUpdateCheckbox");
     if (autoCheckCb) autoCheckCb.checked = Boolean(state.settings.auto_check_update);
     const versionBadge = $("appVersionBadge");
-    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.04";
+    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.05";
+    syncCollapsedFilterSectionsUi();
     syncLiveSlotCountUi();
   }
 
@@ -3300,7 +4056,7 @@
     const statusEl = $("updateCheckStatus");
     if (!statusEl || !info) return;
     statusEl.innerHTML = "";
-    const version = state.appVersion || "v1.04";
+    const version = state.appVersion || "v1.05";
     if (info.checking) {
       statusEl.textContent = `업데이트 확인 중... (현재 ${version})`;
       statusEl.classList.remove("hidden");
@@ -3333,7 +4089,7 @@
   }
 
   async function runUpdateCheck({ silent = false } = {}) {
-    const version = state.appVersion || "v1.03";
+    const version = state.appVersion || "v1.05";
     const btn = $("checkUpdateBtn");
     if (btn) btn.disabled = true;
     renderUpdateStatusEl({ checking: true });
@@ -3417,11 +4173,12 @@
           if (flow.status === "success" && flow.user?.loggedIn) {
             state.user = flow.user;
             if (Array.isArray(flow.followedChannelIds)) {
-              setFollowedChannelIds(flow.followedChannelIds);
+              setFollowedChannelIds(flow.followedChannelIds, flow.followedNotifications || null);
             } else {
               refreshFollowedChannelsFromServer().catch(() => {});
             }
             renderAuthArea();
+            refreshNotificationsFromServer().catch(() => {});
             syncFollowFilterUi();
             syncCardFollowButtons();
             refreshAllLiveSlotFollows();
@@ -3464,6 +4221,10 @@
       uptime_preset: "",
       uptime_min_minutes: null,
       uptime_max_minutes: null,
+      min_followers: null,
+      max_followers: null,
+      min_total_live_hours: null,
+      max_total_live_hours: null,
       auto_refresh_enabled: Boolean(state.filters.auto_refresh_enabled),
       auto_refresh_seconds: state.filters.auto_refresh_seconds || 60,
       auto_refresh_skip_random: Boolean(state.filters.auto_refresh_skip_random),
@@ -3500,12 +4261,16 @@
     $("mainScrollArea").addEventListener(
       "scroll",
       () => {
-        if (state.renderedCount < state.allFilteredItems.length && isNearBottom($("mainScrollArea"))) {
-          requestLoadMoreCards();
-        }
         if (state.pendingAutoRefresh && !isMainScrolledDown()) {
           handleAutoRefreshDue();
         }
+        if (state.mainScrollRaf) return;
+        state.mainScrollRaf = requestAnimationFrame(() => {
+          state.mainScrollRaf = null;
+          if (state.renderedCount < state.allFilteredItems.length && isNearBottom($("mainScrollArea"))) {
+            requestLoadMoreCards();
+          }
+        });
       },
       { passive: true }
     );
@@ -3532,7 +4297,29 @@
       if (state.scrollResizeRaf) return;
       state.scrollResizeRaf = requestAnimationFrame(() => {
         state.scrollResizeRaf = null;
+        renderLiveModeButtonIcons();
         ensureViewportFilled();
+      });
+    });
+
+    document.querySelectorAll(".section-collapse-btn[data-collapse-section]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = String(btn.dataset.collapseSection || "").trim();
+        if (!key) return;
+        const nextSet = new Set(
+          Array.isArray(state.settings.collapsed_filter_sections)
+            ? state.settings.collapsed_filter_sections
+            : []
+        );
+        if (nextSet.has(key)) {
+          nextSet.delete(key);
+        } else {
+          nextSet.add(key);
+        }
+        const nextArr = Array.from(nextSet);
+        state.settings.collapsed_filter_sections = nextArr;
+        syncCollapsedFilterSectionsUi();
+        saveSettingsPatch({ collapsed_filter_sections: nextArr });
       });
     });
 
@@ -3732,7 +4519,10 @@
       if (ev.target === $("categoryModal")) closeCategoryModal();
     });
     $("categorySearchInput").addEventListener("input", () => {
-      renderCategoryModalList();
+      clearTimeout(state.categorySearchTimer);
+      state.categorySearchTimer = setTimeout(() => {
+        renderCategoryModalList();
+      }, 110);
     });
     document.querySelectorAll("#categorySortGroup .seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -4064,6 +4854,150 @@
       runQuery();
     });
 
+    // Follower count filter
+    document.querySelectorAll("#minFollowerPresets .preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const val = Number.parseInt(btn.dataset.value, 10) || 0;
+        state.filters.min_followers = val > 0 ? val : null;
+        syncFollowerInputs();
+        runQuery({ skipAutoFetch: true });
+      });
+    });
+    document.querySelectorAll("#maxFollowerPresets .preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const val = Number.parseInt(btn.dataset.value, 10) || 0;
+        state.filters.max_followers = val > 0 ? val : null;
+        syncFollowerInputs();
+        runQuery({ skipAutoFetch: true });
+      });
+    });
+    $("clearMinFollowersBtn")?.addEventListener("click", () => {
+      state.filters.min_followers = null;
+      syncFollowerInputs();
+      runQuery({ skipAutoFetch: true });
+    });
+    $("clearMaxFollowersBtn")?.addEventListener("click", () => {
+      state.filters.max_followers = null;
+      syncFollowerInputs();
+      runQuery({ skipAutoFetch: true });
+    });
+    $("clearFollowersRangeBtn")?.addEventListener("click", () => {
+      state.filters.min_followers = null;
+      state.filters.max_followers = null;
+      syncFollowerInputs();
+      runQuery({ skipAutoFetch: true });
+    });
+    $("minFollowersInput")?.addEventListener("focus", () => {
+      if ($("minFollowersInput").value.trim() === "0") {
+        $("minFollowersInput").select();
+      }
+    });
+    $("minFollowersInput")?.addEventListener("input", () => {
+      const parsed = parseMinFollowerInput($("minFollowersInput").value);
+      state.filters.min_followers = parsed > 0 ? parsed : null;
+      syncFollowerInputs(true);
+      clearTimeout(state.followerDebounceTimer);
+      state.followerDebounceTimer = setTimeout(() => runQuery({ skipAutoFetch: true }), 350);
+    });
+    $("minFollowersInput")?.addEventListener("blur", () => {
+      const parsed = parseMinFollowerInput($("minFollowersInput").value);
+      state.filters.min_followers = parsed > 0 ? parsed : null;
+      syncFollowerInputs(false);
+      clearTimeout(state.followerDebounceTimer);
+      runQuery({ skipAutoFetch: true });
+    });
+    $("maxFollowersInput")?.addEventListener("focus", () => {
+      if ($("maxFollowersInput").value.trim() === "무제한") {
+        $("maxFollowersInput").value = "";
+      }
+    });
+    $("maxFollowersInput")?.addEventListener("input", () => {
+      const parsed = parseMaxFollowerInput($("maxFollowersInput").value);
+      state.filters.max_followers = parsed;
+      syncFollowerInputs(true);
+      clearTimeout(state.followerDebounceTimer);
+      state.followerDebounceTimer = setTimeout(() => runQuery({ skipAutoFetch: true }), 350);
+    });
+    $("maxFollowersInput")?.addEventListener("blur", () => {
+      const parsed = parseMaxFollowerInput($("maxFollowersInput").value);
+      state.filters.max_followers = parsed;
+      syncFollowerInputs(false);
+      clearTimeout(state.followerDebounceTimer);
+      runQuery({ skipAutoFetch: true });
+    });
+
+    // Total broadcast hours filter
+    document.querySelectorAll("#minTotalHoursPresets .preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const hrs = Number.parseInt(btn.dataset.hours, 10) || 0;
+        state.filters.min_total_live_hours = hrs > 0 ? hrs : null;
+        syncTotalHoursInputs();
+        runQuery({ skipAutoFetch: true });
+      });
+    });
+    document.querySelectorAll("#maxTotalHoursPresets .preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const hrs = Number.parseInt(btn.dataset.hours, 10) || 0;
+        state.filters.max_total_live_hours = hrs > 0 ? hrs : null;
+        syncTotalHoursInputs();
+        runQuery({ skipAutoFetch: true });
+      });
+    });
+    $("clearMinTotalHoursBtn")?.addEventListener("click", () => {
+      state.filters.min_total_live_hours = null;
+      syncTotalHoursInputs();
+      runQuery({ skipAutoFetch: true });
+    });
+    $("clearMaxTotalHoursBtn")?.addEventListener("click", () => {
+      state.filters.max_total_live_hours = null;
+      syncTotalHoursInputs();
+      runQuery({ skipAutoFetch: true });
+    });
+    $("clearTotalHoursBtn")?.addEventListener("click", () => {
+      state.filters.min_total_live_hours = null;
+      state.filters.max_total_live_hours = null;
+      syncTotalHoursInputs();
+      runQuery({ skipAutoFetch: true });
+    });
+    $("minTotalHoursInput")?.addEventListener("focus", () => {
+      if ($("minTotalHoursInput").value.trim() === "0시간") {
+        $("minTotalHoursInput").select();
+      }
+    });
+    $("minTotalHoursInput")?.addEventListener("input", () => {
+      const parsed = parseTotalHoursInput($("minTotalHoursInput").value, false);
+      state.filters.min_total_live_hours = parsed > 0 ? parsed : null;
+      syncTotalHoursInputs(true);
+      clearTimeout(state.totalHoursDebounceTimer);
+      state.totalHoursDebounceTimer = setTimeout(() => runQuery({ skipAutoFetch: true }), 350);
+    });
+    $("minTotalHoursInput")?.addEventListener("blur", () => {
+      const parsed = parseTotalHoursInput($("minTotalHoursInput").value, false);
+      state.filters.min_total_live_hours = parsed > 0 ? parsed : null;
+      syncTotalHoursInputs(false);
+      clearTimeout(state.totalHoursDebounceTimer);
+      runQuery({ skipAutoFetch: true });
+    });
+    $("maxTotalHoursInput")?.addEventListener("focus", () => {
+      if ($("maxTotalHoursInput").value.trim() === "무제한") {
+        $("maxTotalHoursInput").value = "";
+      }
+    });
+    $("maxTotalHoursInput")?.addEventListener("input", () => {
+      const parsed = parseTotalHoursInput($("maxTotalHoursInput").value, true);
+      state.filters.max_total_live_hours = parsed;
+      syncTotalHoursInputs(true);
+      clearTimeout(state.totalHoursDebounceTimer);
+      state.totalHoursDebounceTimer = setTimeout(() => runQuery({ skipAutoFetch: true }), 350);
+    });
+    $("maxTotalHoursInput")?.addEventListener("blur", () => {
+      const parsed = parseTotalHoursInput($("maxTotalHoursInput").value, true);
+      state.filters.max_total_live_hours = parsed;
+      syncTotalHoursInputs(false);
+      clearTimeout(state.totalHoursDebounceTimer);
+      runQuery({ skipAutoFetch: true });
+    });
+
     bindTagsetHoverPopovers();
 
     $("addIncludeTagBtn").addEventListener("click", () => {
@@ -4279,7 +5213,30 @@
 
     $("blockedModalBtn").addEventListener("click", openBlockedModal);
     $("closeBlockedModalBtn").addEventListener("click", closeBlockedModal);
-    $("blockedSearchInput").addEventListener("input", renderBlockedModalList);
+    $("blockedSearchInput").addEventListener("input", () => {
+      clearTimeout(state.blockedSearchTimer);
+      state.blockedSearchTimer = setTimeout(() => {
+        renderBlockedModalList();
+      }, 110);
+    });
+
+    $("notifBellBtn")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (state.notifDropdownOpen) {
+        closeNotifDropdown();
+      } else {
+        openNotifDropdown();
+      }
+    });
+    $("notifCloseBtn")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      closeNotifDropdown();
+    });
+    document.addEventListener("click", (ev) => {
+      if (state.notifDropdownOpen && !$("notifBellWrap")?.contains(ev.target)) {
+        closeNotifDropdown();
+      }
+    });
     $("clearAllBlockedBtn").addEventListener("click", () => {
       const count = Object.keys(state.blockedChannels || {}).length;
       if (count === 0) return;
@@ -4311,11 +5268,12 @@
       if (res.ok) {
         state.user = res.user;
         if (Array.isArray(res.followedChannelIds)) {
-          setFollowedChannelIds(res.followedChannelIds);
+          setFollowedChannelIds(res.followedChannelIds, res.followedNotifications || null);
         } else {
           refreshFollowedChannelsFromServer().catch(() => {});
         }
         renderAuthArea();
+        refreshNotificationsFromServer().catch(() => {});
         syncFollowFilterUi();
         syncCardFollowButtons();
         refreshAllLiveSlotFollows();
@@ -4475,6 +5433,11 @@
         }
         return;
       }
+      if (ev.key === "Escape" && state.notifDropdownOpen) {
+        ev.preventDefault();
+        closeNotifDropdown();
+        return;
+      }
       if (ev.key === "Escape" && !$("confirmModal").classList.contains("hidden")) {
         ev.preventDefault();
         closeConfirmModal();
@@ -4503,11 +5466,15 @@
 
     const initial = await apiCall("get_initial_state");
     state.smokeMode = Boolean(initial.smokeMode);
-    state.appVersion = initial.appVersion || "v1.04";
+    state.appVersion = initial.appVersion || "v1.05";
     state.tagSetsMeta = initial.tagSets || {};
     state.lastKnownYmd = formatYmd(new Date());
     state.filters = { ...state.filters, ...(initial.filters || {}) };
     state.settings = { ...state.settings, ...(initial.settings || {}) };
+    state.liveNotifications =
+      initial.liveNotifications && typeof initial.liveNotifications === "object"
+        ? initial.liveNotifications
+        : { items: [], seen_live_ids: [], unread: false };
     state.autoRefreshUnit = preferredUnitForSeconds(
       Number.parseInt(state.filters.auto_refresh_seconds, 10) || 60
     );
@@ -4527,13 +5494,15 @@
     }
     state.blockedChannels = initial.blockedChannels || {};
     state.user = initial.user || { loggedIn: false };
-    setFollowedChannelIds(initial.followedChannelIds || []);
+    setFollowedChannelIds(initial.followedChannelIds || [], initial.followedNotifications || null);
 
     syncSidebarCollapseUi();
     syncSettingsUi();
     syncSidebarInputsFromState();
     updateBlockedBadge();
     renderAuthArea();
+    renderNotificationsBellAndList();
+    renderLiveModeButtonIcons();
     rescheduleAutoRefresh();
 
     if (initial.liveSession && initial.liveSession.enabled) {
@@ -4723,6 +5692,7 @@
       const searchInput = $("categorySearchInput");
       searchInput.value = targetCat ? String(targetCat.categoryValue || targetCat.categoryId || "").slice(0, 4) : "";
       searchInput.dispatchEvent(new Event("input"));
+      await new Promise((r) => setTimeout(r, 150));
       const filteredDomCount = document.querySelectorAll("#categoryListContainer .category-item").length;
 
       const itemBtn = targetCat
@@ -4868,16 +5838,21 @@
       const cid1 = card1.dataset.channelId;
       const cid2 = card2.dataset.channelId;
 
-      // Verify hover block button sits below left LIVE/viewer badges & heart follow button exists bottom-left
+      // Verify hover block button sits below left viewer badges, LIVE badge removed, & fused heart+follower pill exists bottom-left
       const badgesLeftRect = card1.querySelector(".thumb-badges-left")?.getBoundingClientRect();
       const blockBtnRect = card1.querySelector(".card-block-btn")?.getBoundingClientRect();
+      const followPill1 = card1.querySelector(".card-follow-pill");
       const heartBtn1 = card1.querySelector(".card-follow-btn");
       const heartBtnRect = heartBtn1?.getBoundingClientRect();
+      const liveBadgeRemoved = !card1.querySelector(".badge-live");
       const cardButtonsLayoutOk = Boolean(
+        liveBadgeRemoved &&
         badgesLeftRect &&
         blockBtnRect &&
+        followPill1 &&
         heartBtnRect &&
         blockBtnRect.top >= badgesLeftRect.bottom - 1 &&
+        Math.abs(blockBtnRect.left - badgesLeftRect.left) <= 4 &&
         heartBtnRect.left < badgesLeftRect.left + 30 &&
         heartBtnRect.bottom > badgesLeftRect.bottom
       );
@@ -5170,11 +6145,25 @@
       await new Promise((r) => setTimeout(r, 200));
 
       // Verify WebView2 follow-detect sync updates both live slot button and card heart button
+      // AND preserves resolved notification state when DOM scan reports notification: null
       const savedUserLiveSync = state.user;
       const savedFollowedLiveSync = new Set(state.followedChannelIds);
+      const savedFollowedNotifLiveSync = { ...(state.followedNotifications || {}) };
       const savedSlot0State = state.liveSlots[0]?.followState;
+      const savedSlot0Notify = state.liveSlots[0]?.notifyState;
       state.user = { ...(savedUserLiveSync || {}), loggedIn: true };
-      window.__onLiveSlotFollowDetected(0, cid2, true);
+      window.__onLiveSlotFollowDetected(0, cid2, true, true);
+      window.__onLiveSlotFollowDetected(0, cid2, true, null);
+      const liveDetectSyncNotifPreserved = Boolean(
+        state.liveSlots[0]?.notifyState === true &&
+        $("liveSlotNotify0")?.classList.contains("notifying")
+      );
+      if (state.liveSlots[0]) state.liveSlots[0].notifyState = false;
+      window.__onFollowedListSynced([cid2], { [cid2]: true });
+      const followedMapSyncedNotify = Boolean(
+        state.liveSlots[0]?.notifyState === true &&
+        state.followedNotifications?.[cid2] === true
+      );
       const liveDetectSyncSlotFollowing = Boolean(
         $("liveSlotFollow0")?.classList.contains("following") &&
         $("liveSlotFollow0")?.textContent?.trim() === "팔로잉"
@@ -5185,7 +6174,11 @@
       );
       state.user = savedUserLiveSync;
       state.followedChannelIds = savedFollowedLiveSync;
-      if (state.liveSlots[0]) state.liveSlots[0].followState = savedSlot0State || "not_following";
+      state.followedNotifications = savedFollowedNotifLiveSync;
+      if (state.liveSlots[0]) {
+        state.liveSlots[0].followState = savedSlot0State || "not_following";
+        state.liveSlots[0].notifyState = typeof savedSlot0Notify === "boolean" ? savedSlot0Notify : false;
+      }
       renderLiveSlotUi(0);
       syncCardFollowButtons(cid2);
 
@@ -5325,6 +6318,8 @@
         liveFollowDetectSyncChecks: {
           liveDetectSyncSlotFollowing,
           liveDetectSyncCardHeartFollowing,
+          liveDetectSyncNotifPreserved,
+          followedMapSyncedNotify,
         },
         chatRankingLiveChecks,
         liveLinkNavChecks,
@@ -5752,12 +6747,12 @@
         );
       }),
       incBetweenTitleAndToggle: Boolean(
-        incTagSetWrap.previousElementSibling?.classList.contains("section-title-row") &&
+        incTagSetWrap.closest(".filter-section-body")?.previousElementSibling?.classList.contains("section-title-row") &&
         incTagSetWrap.nextElementSibling?.classList.contains("tag-toggle-row") &&
         incTagSetWrap.nextElementSibling?.contains(incBtn)
       ),
       excBetweenTitleAndToggle: Boolean(
-        excTagSetWrap.previousElementSibling?.classList.contains("section-title-row") &&
+        excTagSetWrap.closest(".filter-section-body")?.previousElementSibling?.classList.contains("section-title-row") &&
         excTagSetWrap.nextElementSibling?.classList.contains("tag-toggle-row") &&
         excTagSetWrap.nextElementSibling?.contains(excBtn)
       ),
@@ -6156,7 +7151,7 @@
       loginModalSubRemoved: !document.querySelector("#loginModal .modal-sub"),
       updateStatusHiddenBefore,
       updateStatusVisibleAfter,
-      updateStatusHasVersion: updateStatusText.includes("v1.04"),
+      updateStatusHasVersion: updateStatusText.includes("v1.05"),
       autoUpdateDefault,
       autoUpdateAfterToggle,
       linkOpenModeLabels,
@@ -6199,10 +7194,16 @@
     const clearViewerBtn = $("clearViewerRangeBtn");
     const clearMinVBtn = $("clearMinViewerBtn");
     const clearMaxVBtn = $("clearMaxViewerBtn");
+    const clearFollowersBtn = $("clearFollowersRangeBtn");
+    const clearMinFollowersBtn = $("clearMinFollowersBtn");
+    const clearMaxFollowersBtn = $("clearMaxFollowersBtn");
     const clearDateSecBtn = $("clearFirstBroadcastBtn");
     const clearUptimeBtn = $("clearUptimeBtn");
     const clearMinUpBtn = $("clearMinUptimeBtn");
     const clearMaxUpBtn = $("clearMaxUptimeBtn");
+    const clearTotalHoursBtn = $("clearTotalHoursBtn");
+    const clearMinTotalHoursBtn = $("clearMinTotalHoursBtn");
+    const clearMaxTotalHoursBtn = $("clearMaxTotalHoursBtn");
     const resetAllBtn = $("resetAllFiltersBtn");
     syncSectionClearButtons();
     const clearBtnsHiddenAtDefault = [
@@ -6210,12 +7211,18 @@
       clearViewerBtn,
       clearMinVBtn,
       clearMaxVBtn,
+      clearFollowersBtn,
+      clearMinFollowersBtn,
+      clearMaxFollowersBtn,
       clearDateSecBtn,
       clearDateMinBtn,
       clearDateMaxBtn,
       clearUptimeBtn,
       clearMinUpBtn,
       clearMaxUpBtn,
+      clearTotalHoursBtn,
+      clearMinTotalHoursBtn,
+      clearMaxTotalHoursBtn,
       clearIncTagsBtn,
       clearExcTagsBtn,
     ].every((el) => el && el.classList.contains("hidden"));
@@ -6233,12 +7240,18 @@
       clearViewerBtn,
       clearMinVBtn,
       clearMaxVBtn,
+      clearFollowersBtn,
+      clearMinFollowersBtn,
+      clearMaxFollowersBtn,
       clearDateSecBtn,
       clearDateMinBtn,
       clearDateMaxBtn,
       clearUptimeBtn,
       clearMinUpBtn,
       clearMaxUpBtn,
+      clearTotalHoursBtn,
+      clearMinTotalHoursBtn,
+      clearMaxTotalHoursBtn,
       clearIncTagsBtn,
       clearExcTagsBtn,
       clearIncCustomBtn,
@@ -6306,6 +7319,127 @@
       afterClearUptime,
     };
 
+    // 14. v1.05 checks: filter order, 업타임 rename, follower & total-hours presets/inputs, collapsible sections,
+    // dynamic 1/2/3 split icons, exact card stats pill + stacked hours, and notification bell/수신함
+    const sectionOrder = Array.from(document.querySelectorAll(".filter-section[data-filter-section]")).map(
+      (el) => el.dataset.filterSection
+    );
+    const uptimeHeading = document.querySelector(".filter-section[data-filter-section='uptime'] h3")?.textContent.trim();
+    const noBroadcastTimeHeading = Array.from(document.querySelectorAll(".filter-section h3")).every(
+      (h) => h.textContent.trim() !== "방송 시간"
+    );
+    const followerPresetLabels = Array.from(document.querySelectorAll("#minFollowerPresets .preset-btn")).map((b) =>
+      b.textContent.trim()
+    );
+    const totalHoursPresetLabels = Array.from(document.querySelectorAll("#minTotalHoursPresets .preset-btn")).map((b) =>
+      b.textContent.trim()
+    );
+
+    document.querySelector("#minFollowerPresets .preset-btn[data-value='1000']")?.click();
+    const minFollowerInputWhen1k = $("minFollowersInput")?.value;
+    const minFollowerStateWhen1k = state.filters.min_followers;
+    $("clearMinFollowersBtn")?.click();
+    const minFollowerCleared = state.filters.min_followers == null && $("minFollowersInput")?.value === "0";
+
+    document.querySelector("#maxTotalHoursPresets .preset-btn[data-hours='2000']")?.click();
+    const maxHoursInputWhen2k = $("maxTotalHoursInput")?.value;
+    const maxHoursStateWhen2k = state.filters.max_total_live_hours;
+    $("clearMaxTotalHoursBtn")?.click();
+    const maxHoursCleared = state.filters.max_total_live_hours == null && $("maxTotalHoursInput")?.value === "무제한";
+
+    const collapseTargetSec = document.querySelector(".filter-section[data-filter-section='followers']");
+    const collapseTargetBtn = collapseTargetSec?.querySelector(".section-collapse-btn");
+    collapseTargetBtn?.click();
+    const collapsedClassOn = Boolean(collapseTargetSec?.classList.contains("section-collapsed"));
+    const collapsedBodyHidden = Boolean(
+      collapseTargetSec?.querySelector(".filter-section-body")?.getBoundingClientRect().height === 0
+    );
+    collapseTargetBtn?.click();
+    const expandedBackOnSecondClick = Boolean(collapseTargetSec && !collapseTargetSec.classList.contains("section-collapsed"));
+
+    renderLiveModeButtonIcons("horizontal");
+    const iconHtmlHorizontal = $("liveModeSlotBtn2")?.querySelector(".sidebar-live-icon")?.innerHTML || "";
+    renderLiveModeButtonIcons("vertical");
+    const iconHtmlVertical = $("liveModeSlotBtn2")?.querySelector(".sidebar-live-icon")?.innerHTML || "";
+    renderLiveModeButtonIcons();
+
+    const sampleCard = document.querySelector(".stream-card");
+    const sampleCid = sampleCard?.dataset.channelId || "";
+    if (sampleCid) {
+      window.__onChannelStatsUpdated({
+        [sampleCid]: { followerCount: 174248, totalLiveHours: 1234 },
+      });
+    }
+    const cardFollowerText = sampleCard?.querySelector(".card-follower-count")?.textContent?.trim() || "";
+    const cardTotalHoursText = sampleCard?.querySelector(".badge-total-hours")?.textContent?.trim() || "";
+    const cardFbRect = sampleCard?.querySelector(".badge-first-broadcast")?.getBoundingClientRect();
+    const cardThRect = sampleCard?.querySelector(".badge-total-hours")?.getBoundingClientRect();
+    const totalHoursBelowFirstBroadcast = !cardFbRect || Boolean(cardThRect && cardThRect.top >= cardFbRect.bottom - 1);
+
+    const notifWrapEl = $("notifBellWrap");
+    const notifBetweenBlockedAndAuth = Boolean(
+      notifWrapEl &&
+      notifWrapEl.previousElementSibling === $("blockedModalBtn") &&
+      notifWrapEl.nextElementSibling === $("authArea")
+    );
+    const savedV105User = state.user;
+    const savedV105Notif = { ...(state.liveNotifications || {}) };
+    state.user = { ...(savedV105User || {}), loggedIn: true };
+    renderAuthArea();
+    window.__onLiveNotificationsUpdated({
+      items: [
+        {
+          channelId: sampleCid || "test_ch",
+          channelName: "알림테스터",
+          liveTitle: "테스트 라이브",
+          dateLabel: "12.07",
+        },
+      ],
+      seen_live_ids: [`${sampleCid || "test_ch"}:1`],
+      unread: true,
+    });
+    const bellVisibleWhenLoggedIn = Boolean(notifWrapEl && !notifWrapEl.classList.contains("hidden"));
+    const redDotVisibleOnUnread = Boolean(!$("notifUnreadDot")?.classList.contains("hidden"));
+    const notifRowCount = document.querySelectorAll("#notifList .notif-item").length;
+    $("notifBellBtn")?.click();
+    const dropdownOpenedOnClick = Boolean(!$("notifDropdown")?.classList.contains("hidden"));
+    const redDotClearedOnOpen = Boolean($("notifUnreadDot")?.classList.contains("hidden"));
+    $("notifCloseBtn")?.click();
+    const dropdownClosedOnBtn = Boolean($("notifDropdown")?.classList.contains("hidden"));
+    state.user = savedV105User;
+    state.liveNotifications = savedV105Notif;
+    renderAuthArea();
+    renderNotificationsBellAndList();
+
+    const v105Checks = {
+      sectionOrder,
+      uptimeHeading,
+      noBroadcastTimeHeading,
+      followerPresetLabels,
+      totalHoursPresetLabels,
+      minFollowerInputWhen1k,
+      minFollowerStateWhen1k,
+      minFollowerCleared,
+      maxHoursInputWhen2k,
+      maxHoursStateWhen2k,
+      maxHoursCleared,
+      collapsedClassOn,
+      collapsedBodyHidden,
+      expandedBackOnSecondClick,
+      iconHorizontalHasSplit: iconHtmlHorizontal.includes('x1="12" y1="4"') && iconHtmlHorizontal.includes('x1="12" y1="11.5"'),
+      iconVerticalHasSplit: iconHtmlVertical.includes('x1="2" y1="11.5"') && iconHtmlVertical.includes('x1="12" y1="11.5"'),
+      cardFollowerText,
+      cardTotalHoursText,
+      totalHoursBelowFirstBroadcast,
+      notifBetweenBlockedAndAuth,
+      bellVisibleWhenLoggedIn,
+      redDotVisibleOnUnread,
+      notifRowCount,
+      dropdownOpenedOnClick,
+      redDotClearedOnOpen,
+      dropdownClosedOnBtn,
+    };
+
     return {
       afterMinPreset,
       afterBothDatePresets,
@@ -6343,6 +7477,7 @@
       resetDefaultsCheck,
       sidebarAndSettingsChecks,
       sectionClearChecks,
+      v105Checks,
     };
   };
 

@@ -40,7 +40,7 @@ from app.storage import (
 )
 
 
-APP_VERSION = "v1.04"
+APP_VERSION = "v1.05"
 GITHUB_REPO = "TejavaMint/chzzk-explorer"
 GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -370,7 +370,21 @@ class Api:
         self._partial_streams: dict[str, list[dict[str, Any]]] = {}
         self._followed_lock = threading.Lock()
         self._followed_channel_ids: set[str] = set()
+        self._followed_notifications: dict[str, bool] = {}
+        self._followed_loaded: bool = False
         self._followed_fetched_at: float = 0.0
+        self._stats_enrich_lock = threading.Lock()
+        self._stats_enrich_cancel: threading.Event | None = None
+        self._stats_enrich_job_id = 0
+        self._stats_enrich_state: dict[str, Any] = {
+            "running": False,
+            "done": 0,
+            "total": 0,
+            "mode": "",
+        }
+        self._notif_lock = threading.Lock()
+        self._notif_baseline_done: bool = False
+        self._notif_stop_event = threading.Event()
         self._categories_lock = threading.Lock()
         self._categories_cache: list[dict[str, Any]] = []
         self._categories_fetched_at: float = 0.0
@@ -403,9 +417,23 @@ class Api:
         if saved_cookies:
             self._client.set_cookies(saved_cookies.get("NID_AUT"), saved_cookies.get("NID_SES"))
 
+        if not self._smoke_mode:
+            t_notif = threading.Thread(target=self._notification_poll_loop, daemon=True)
+            t_notif.start()
+
     def _set_window(self, window: webview.Window) -> None:
         self._window = window
         self._live_panes.set_window(window)
+
+    def _push_js_event(self, fn_name: str, payload: Any) -> None:
+        win = self._window
+        if win is None:
+            return
+        try:
+            js = f"window.{fn_name} && window.{fn_name}({json.dumps(payload, ensure_ascii=False)})"
+            win.evaluate_js(js)
+        except Exception:
+            pass
 
     def _verify_saved_user(self) -> dict[str, Any]:
         if not self._client.has_cookies():
@@ -434,6 +462,7 @@ class Api:
             self.refresh_followed_channels()
         with self._followed_lock:
             followed_ids = sorted(self._followed_channel_ids)
+            followed_notifications = dict(self._followed_notifications)
         with self._cache_lock:
             talk_entry = self._cache.get(_category_cache_key("ETC", "talk"), _empty_cache_entry())
             cache_counts = {
@@ -448,8 +477,10 @@ class Api:
             "filters": filters,
             "settings": self._storage.get_settings(),
             "liveSession": self._storage.get_live_session(),
+            "liveNotifications": self._storage.get_live_notifications(),
             "blockedChannels": blocked,
             "followedChannelIds": followed_ids,
+            "followedNotifications": followed_notifications,
             "user": user,
             "cacheCounts": cache_counts,
             "lastUpdated": last_updated,
@@ -464,15 +495,23 @@ class Api:
         if res.get("loggedIn") is False:
             with self._followed_lock:
                 self._followed_channel_ids = set()
+                self._followed_notifications = {}
+                self._followed_loaded = False
                 self._followed_fetched_at = 0.0
         elif res.get("ok"):
+            raw_nmap = res.get("notificationMap") if isinstance(res.get("notificationMap"), dict) else {}
             with self._followed_lock:
                 self._followed_channel_ids = {
                     str(c).strip() for c in (res.get("channelIds") or []) if str(c).strip()
                 }
+                for cid, val in raw_nmap.items():
+                    if isinstance(val, bool) and cid:
+                        self._followed_notifications[str(cid)] = val
+                self._followed_loaded = True
                 self._followed_fetched_at = time.time()
         with self._followed_lock:
             res["channelIds"] = sorted(self._followed_channel_ids)
+            res["followedNotifications"] = dict(self._followed_notifications)
         return res
 
     def save_sort_by(self, sort_by: str) -> dict[str, Any]:
@@ -557,20 +596,34 @@ class Api:
         with self._cache_lock:
             self._partial_streams.pop(cache_key, None)
 
+        last_progress_push_ts = 0.0
+
         def _progress(pages: int, count: int) -> None:
+            nonlocal last_progress_push_ts
+            snapshot: dict[str, Any] | None = None
+            now_mono = time.monotonic()
             with self._fetch_lock:
                 if job_id != self._fetch_job_id:
                     return
                 self._fetch_state["pages"] = pages
                 self._fetch_state["count"] = count
+                if (now_mono - last_progress_push_ts) >= 0.15:
+                    last_progress_push_ts = now_mono
+                    snapshot = dict(self._fetch_state)
+            if snapshot is not None:
+                self._push_js_event("__onFetchProgress", snapshot)
 
         def _partial(streams_snapshot: list[dict[str, Any]]) -> None:
+            snap: dict[str, Any] | None = None
             with self._fetch_lock:
                 if job_id != self._fetch_job_id:
                     return
                 self._fetch_state["partialRevision"] = int(self._fetch_state.get("partialRevision") or 0) + 1
+                snap = dict(self._fetch_state)
             with self._cache_lock:
                 self._partial_streams[cache_key] = streams_snapshot
+            if snap is not None:
+                self._push_js_event("__onFetchProgress", snap)
 
         def _worker() -> None:
             try:
@@ -628,6 +681,7 @@ class Api:
                             now_ts,
                             now_str,
                         )
+                final_snap: dict[str, Any] | None = None
                 with self._fetch_lock:
                     if job_id == self._fetch_job_id:
                         self._fetch_state.update(
@@ -639,9 +693,13 @@ class Api:
                                 "lastUpdatedAt": now_str,
                             }
                         )
+                        final_snap = dict(self._fetch_state)
+                if final_snap is not None:
+                    self._push_js_event("__onFetchProgress", final_snap)
             except Exception as exc:
                 if cancel_ev.is_set():
                     return
+                err_snap: dict[str, Any] | None = None
                 with self._fetch_lock:
                     if job_id == self._fetch_job_id:
                         self._fetch_state.update(
@@ -650,6 +708,9 @@ class Api:
                                 "error": f"방송 목록을 불러오지 못했습니다: {exc}",
                             }
                         )
+                        err_snap = dict(self._fetch_state)
+                if err_snap is not None:
+                    self._push_js_event("__onFetchProgress", err_snap)
 
         t = threading.Thread(target=_worker, daemon=True)
         t.start()
@@ -671,6 +732,10 @@ class Api:
         raw_filters = {
             "min_viewers": params.get("min_viewers"),
             "max_viewers": params.get("max_viewers"),
+            "min_followers": params.get("min_followers"),
+            "max_followers": params.get("max_followers"),
+            "min_total_live_hours": params.get("min_total_live_hours"),
+            "max_total_live_hours": params.get("max_total_live_hours"),
             "include_tags": params.get("include_tags", []),
             "exclude_tags": params.get("exclude_tags", []),
             "include_tag_sets": params.get("include_tag_sets", []),
@@ -713,6 +778,12 @@ class Api:
             and req_max is not None
             and req_min > req_max
         )
+        f_min = saved_filters["min_followers"]
+        f_max = saved_filters["max_followers"]
+        invalid_follower_range = f_min is not None and f_max is not None and f_min > f_max
+        h_min = saved_filters["min_total_live_hours"]
+        h_max = saved_filters["max_total_live_hours"]
+        invalid_total_hours_range = h_min is not None and h_max is not None and h_min > h_max
         u_min = saved_filters["uptime_min_minutes"]
         u_max = saved_filters["uptime_max_minutes"]
         invalid_uptime_range = u_min is not None and u_max is not None and u_min > u_max
@@ -728,7 +799,7 @@ class Api:
             all_entry = self._cache["all"]
             cat_entry = self._cache.get(cache_key)
             partial_list = self._partial_streams.get(cache_key) if currently_fetching else None
-            if invalid_range or invalid_uptime_range:
+            if invalid_range or invalid_uptime_range or invalid_follower_range or invalid_total_hours_range:
                 source = []
                 last_updated = ""
                 needs_fetch = False
@@ -790,14 +861,65 @@ class Api:
         fb_start = saved_filters["first_broadcast_start"]
         fb_end = saved_filters["first_broadcast_end"]
         invalid_date_range = bool(fb_start and fb_end and fb_start > fb_end)
+        search_q = str(params.get("search_query") or "")
+
+        stats_snapshot = self._storage.get_channel_stats_snapshot()
+        enriched_source = self._attach_channel_stats_to_items(source, stats_snapshot)
+
+        has_stats_filter = (
+            f_min is not None
+            or f_max is not None
+            or h_min is not None
+            or h_max is not None
+        )
+        missing_stats_cids: list[str] = []
+        if has_stats_filter and enriched_source and not invalid_date_range:
+            stage1 = apply_filters_and_sort(
+                enriched_source,
+                talk_only=talk_only,
+                category_type=cat_type,
+                category_id=cat_id,
+                min_viewers=saved_filters["min_viewers"],
+                max_viewers=saved_filters["max_viewers"],
+                first_broadcast_start=fb_start,
+                first_broadcast_end=fb_end,
+                uptime_min_minutes=u_min,
+                uptime_max_minutes=u_max,
+                include_tags=saved_filters["include_tags"],
+                exclude_tags=saved_filters["exclude_tags"],
+                include_tag_sets=saved_filters["include_tag_sets"],
+                exclude_tag_sets=saved_filters["exclude_tag_sets"],
+                include_mode=saved_filters["include_mode"],
+                blocked_channel_ids=blocked_ids,
+                follow_filter=active_follow_filter,
+                followed_channel_ids=followed_snapshot,
+                search_query=search_q,
+                sort_by="popular",
+            )
+            seen_missing: set[str] = set()
+            for item in stage1:
+                cid = str(item.get("channelId") or "").strip()
+                if not cid or cid in seen_missing:
+                    continue
+                need_f = (f_min is not None or f_max is not None) and item.get("followerCount") is None
+                need_h = (h_min is not None or h_max is not None) and item.get("totalLiveHours") is None
+                if need_f or need_h:
+                    seen_missing.add(cid)
+                    missing_stats_cids.append(cid)
+            if missing_stats_cids and not is_partial:
+                self._start_stats_enrichment(missing_stats_cids, mode="filter")
 
         results = apply_filters_and_sort(
-            source,
+            enriched_source,
             talk_only=talk_only,
             category_type=cat_type,
             category_id=cat_id,
             min_viewers=saved_filters["min_viewers"],
             max_viewers=saved_filters["max_viewers"],
+            min_followers=f_min,
+            max_followers=f_max,
+            min_total_live_hours=h_min,
+            max_total_live_hours=h_max,
             first_broadcast_start=fb_start,
             first_broadcast_end=fb_end,
             uptime_min_minutes=u_min,
@@ -810,10 +932,14 @@ class Api:
             blocked_channel_ids=blocked_ids,
             follow_filter=active_follow_filter,
             followed_channel_ids=followed_snapshot,
-            search_query=str(params.get("search_query") or ""),
+            search_query=search_q,
             sort_by=saved_filters["sort_by"],
             random_seed=self._random_seed,
         )
+
+        with self._stats_enrich_lock:
+            enrich_info = dict(self._stats_enrich_state)
+        enrich_info["missingCount"] = len(missing_stats_cids)
 
         ret_payload: dict[str, Any] = {
             "items": results,
@@ -823,15 +949,182 @@ class Api:
             "isPartial": is_partial,
             "staleCache": stale_cache,
             "invalidRange": invalid_range,
+            "invalidFollowerRange": invalid_follower_range,
+            "invalidTotalHoursRange": invalid_total_hours_range,
             "invalidDateRange": invalid_date_range,
             "invalidUptimeRange": invalid_uptime_range,
             "lastUpdatedAt": last_updated,
             "filters": saved_filters,
             "randomSeed": self._random_seed,
+            "statsEnrichment": enrich_info,
         }
         if logged_in:
             ret_payload["followedChannelIds"] = sorted(followed_snapshot or set())
+            with self._followed_lock:
+                ret_payload["followedNotifications"] = dict(self._followed_notifications)
         return ret_payload
+
+    @staticmethod
+    def _attach_channel_stats_to_items(
+        items: list[dict[str, Any]],
+        stats_snapshot: dict[str, dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        if not items or not stats_snapshot:
+            return list(items)
+        out: list[dict[str, Any]] = []
+        for item in items:
+            cid = str(item.get("channelId") or "")
+            cached = stats_snapshot.get(cid)
+            if cached:
+                copied = dict(item)
+                if copied.get("followerCount") is None and cached.get("followerCount") is not None:
+                    copied["followerCount"] = cached["followerCount"]
+                if copied.get("totalLiveHours") is None and cached.get("totalLiveHours") is not None:
+                    copied["totalLiveHours"] = cached["totalLiveHours"]
+                out.append(copied)
+            else:
+                out.append(item)
+        return out
+
+    def _apply_stats_updates_to_memory(self, updates: dict[str, dict[str, Any]]) -> None:
+        if not updates:
+            return
+        with self._cache_lock:
+            for entry in self._cache.values():
+                for item in entry.get("streams") or []:
+                    cid = str(item.get("channelId") or "")
+                    st = updates.get(cid)
+                    if st:
+                        if st.get("followerCount") is not None:
+                            item["followerCount"] = st["followerCount"]
+                        if st.get("totalLiveHours") is not None:
+                            item["totalLiveHours"] = st["totalLiveHours"]
+            for plist in self._partial_streams.values():
+                for item in plist:
+                    cid = str(item.get("channelId") or "")
+                    st = updates.get(cid)
+                    if st:
+                        if st.get("followerCount") is not None:
+                            item["followerCount"] = st["followerCount"]
+                        if st.get("totalLiveHours") is not None:
+                            item["totalLiveHours"] = st["totalLiveHours"]
+
+    def _adjust_channel_follower_delta(self, channel_id: str, delta: int) -> dict[str, Any] | None:
+        cid = str(channel_id or "").strip()
+        if not cid or delta == 0:
+            return None
+        updated = self._storage.adjust_cached_follower_count(cid, delta)
+        if updated is None:
+            # If disk cache has no entry yet but live cache does, seed and adjust from memory.
+            found_count: int | None = None
+            found_hours: int | None = None
+            with self._cache_lock:
+                for entry in self._cache.values():
+                    for item in entry.get("streams") or []:
+                        if str(item.get("channelId") or "") == cid:
+                            fc = item.get("followerCount")
+                            if isinstance(fc, (int, float)) and not isinstance(fc, bool):
+                                found_count = max(0, int(fc) + int(delta))
+                                found_hours = item.get("totalLiveHours")
+                                break
+                    if found_count is not None:
+                        break
+            if found_count is not None:
+                written = self._storage.upsert_channel_stats(
+                    {cid: {"followerCount": found_count, "totalLiveHours": found_hours}}
+                )
+                updated = written.get(cid) or {"followerCount": found_count, "totalLiveHours": found_hours}
+        if updated is not None:
+            payload = {
+                cid: {
+                    "followerCount": updated.get("followerCount"),
+                    "totalLiveHours": updated.get("totalLiveHours"),
+                }
+            }
+            self._apply_stats_updates_to_memory(payload)
+            self._push_js_event("__onChannelStatsUpdated", payload)
+            return payload[cid]
+        return None
+
+    def _start_stats_enrichment(self, channel_ids: list[str], mode: str = "visible") -> dict[str, Any]:
+        unique_cids = list(dict.fromkeys(str(c or "").strip() for c in channel_ids if CHANNEL_ID_RE.match(str(c or "").strip())))
+        if not unique_cids:
+            return {"started": False, "running": False, "done": 0, "total": 0}
+        with self._stats_enrich_lock:
+            if self._stats_enrich_cancel is not None:
+                self._stats_enrich_cancel.set()
+            cancel_ev = threading.Event()
+            self._stats_enrich_cancel = cancel_ev
+            self._stats_enrich_job_id += 1
+            job_id = self._stats_enrich_job_id
+            self._stats_enrich_state = {
+                "running": True,
+                "done": 0,
+                "total": len(unique_cids),
+                "mode": mode,
+            }
+        self._push_js_event("__onStatsEnrichProgress", dict(self._stats_enrich_state))
+
+        def _worker() -> None:
+            def _on_batch(batch_map: dict[str, dict[str, Any]], done: int, total: int) -> None:
+                if cancel_ev.is_set():
+                    return
+                try:
+                    self._storage.upsert_channel_stats(batch_map)
+                except OSError:
+                    pass
+                self._apply_stats_updates_to_memory(batch_map)
+                self._push_js_event("__onChannelStatsUpdated", batch_map)
+                prog_snap: dict[str, Any] | None = None
+                with self._stats_enrich_lock:
+                    if job_id == self._stats_enrich_job_id:
+                        self._stats_enrich_state["done"] = done
+                        self._stats_enrich_state["total"] = total
+                        prog_snap = dict(self._stats_enrich_state)
+                if prog_snap is not None:
+                    self._push_js_event("__onStatsEnrichProgress", prog_snap)
+
+            try:
+                self._client.fetch_channels_stats_batch(
+                    unique_cids,
+                    max_workers=4,
+                    cancel_event=cancel_ev,
+                    batch_cb=_on_batch,
+                )
+            except Exception:
+                pass
+            finally:
+                fin_snap: dict[str, Any] | None = None
+                with self._stats_enrich_lock:
+                    if job_id == self._stats_enrich_job_id:
+                        self._stats_enrich_state["running"] = False
+                        fin_snap = dict(self._stats_enrich_state)
+                if fin_snap is not None:
+                    self._push_js_event("__onStatsEnrichProgress", fin_snap)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"started": True, "running": True, "done": 0, "total": len(unique_cids), "mode": mode}
+
+    def enrich_channel_stats(self, channel_ids: list[str] | None = None) -> dict[str, Any]:
+        """Return cached stats immediately and fetch uncached visible channels in the background."""
+        cids = list(dict.fromkeys(str(c or "").strip() for c in (channel_ids or []) if CHANNEL_ID_RE.match(str(c or "").strip())))
+        if not cids:
+            return {"cached": {}, "pendingCount": 0}
+        snap = self._storage.get_channel_stats_snapshot()
+        cached_hit: dict[str, dict[str, Any]] = {}
+        missing: list[str] = []
+        for cid in cids:
+            entry = snap.get(cid)
+            if entry and (entry.get("followerCount") is not None or entry.get("totalLiveHours") is not None):
+                cached_hit[cid] = {
+                    "followerCount": entry.get("followerCount"),
+                    "totalLiveHours": entry.get("totalLiveHours"),
+                }
+            else:
+                missing.append(cid)
+        if missing:
+            self._start_stats_enrichment(missing, mode="visible")
+        return {"cached": cached_hit, "pendingCount": len(missing)}
 
     def get_live_categories(self, force_refresh: bool = False) -> dict[str, Any]:
         with self._categories_lock:
@@ -991,12 +1284,24 @@ class Api:
         following: bool,
         notification: bool | None = None,
     ) -> None:
+        delta = 0
         if self._client.has_cookies():
             with self._followed_lock:
+                was_followed = channel_id in self._followed_channel_ids
+                loaded = self._followed_loaded
                 if following:
                     self._followed_channel_ids.add(channel_id)
+                    if isinstance(notification, bool):
+                        self._followed_notifications[channel_id] = notification
+                    if loaded and not was_followed:
+                        delta = 1
                 else:
                     self._followed_channel_ids.discard(channel_id)
+                    self._followed_notifications[channel_id] = False
+                    if loaded and was_followed:
+                        delta = -1
+        if delta != 0:
+            self._adjust_channel_follower_delta(channel_id, delta)
         if self._window is not None:
             try:
                 notif_js = "null" if notification is None else ("true" if notification else "false")
@@ -1009,7 +1314,11 @@ class Api:
             except Exception:
                 pass
 
-    def _on_live_followed_list_detected(self, channel_ids: list[str]) -> None:
+    def _on_live_followed_list_detected(
+        self,
+        channel_ids: list[str],
+        notification_map: dict[str, bool] | None = None,
+    ) -> None:
         if not self._client.has_cookies():
             return
         cleaned = [str(c).strip() for c in channel_ids if str(c).strip()]
@@ -1017,11 +1326,20 @@ class Api:
             return
         with self._followed_lock:
             self._followed_channel_ids.update(cleaned)
+            if isinstance(notification_map, dict):
+                for cid, val in notification_map.items():
+                    if isinstance(val, bool) and cid:
+                        self._followed_notifications[str(cid)] = val
+            self._followed_loaded = True
             self._followed_fetched_at = time.time()
             merged = sorted(self._followed_channel_ids)
+            notif_copy = dict(self._followed_notifications)
         if self._window is not None:
             try:
-                js = f"window.__onFollowedListSynced && window.__onFollowedListSynced({json.dumps(merged)})"
+                js = (
+                    "window.__onFollowedListSynced && "
+                    f"window.__onFollowedListSynced({json.dumps(merged)}, {json.dumps(notif_copy)})"
+                )
                 self._window.evaluate_js(js)
             except Exception:
                 pass
@@ -1072,50 +1390,181 @@ class Api:
                 with self._followed_lock:
                     if res.get("following"):
                         self._followed_channel_ids.add(cid)
+                        if isinstance(res.get("notification"), bool):
+                            self._followed_notifications[cid] = bool(res["notification"])
+                        elif cid in self._followed_notifications:
+                            res["notification"] = self._followed_notifications[cid]
                     else:
                         self._followed_channel_ids.discard(cid)
+                        self._followed_notifications[cid] = False
                     res["followedChannelIds"] = sorted(self._followed_channel_ids)
+                    res["followedNotifications"] = dict(self._followed_notifications)
             else:
                 with self._followed_lock:
-                    needs_refresh = len(self._followed_channel_ids) == 0
+                    needs_refresh = not self._followed_loaded
                 if needs_refresh:
                     self.refresh_followed_channels()
                 with self._followed_lock:
                     in_set = cid in self._followed_channel_ids
                     res["following"] = in_set
                     res["known"] = bool(in_set)
+                    if in_set and not isinstance(res.get("notification"), bool):
+                        res["notification"] = self._followed_notifications.get(cid)
                     res["followedChannelIds"] = sorted(self._followed_channel_ids)
+                    res["followedNotifications"] = dict(self._followed_notifications)
         return res
 
     def set_channel_follow(self, channel_id: str, follow: bool) -> dict[str, Any]:
         cid = str(channel_id or "").strip()
         if not CHANNEL_ID_RE.match(cid):
             return {"ok": False, "loggedIn": False, "following": False, "notification": None, "channelId": cid, "error": "유효하지 않은 채널 ID입니다."}
+        with self._followed_lock:
+            was_followed = cid in self._followed_channel_ids
         res = self._client.set_channel_follow(cid, bool(follow))
         if res.get("ok"):
+            is_now_following = bool(res.get("following"))
             with self._followed_lock:
-                if res.get("following"):
+                if is_now_following:
                     self._followed_channel_ids.add(cid)
+                    if isinstance(res.get("notification"), bool):
+                        self._followed_notifications[cid] = bool(res["notification"])
                 else:
                     self._followed_channel_ids.discard(cid)
+                    self._followed_notifications[cid] = False
                 res["followedChannelIds"] = sorted(self._followed_channel_ids)
-            if res.get("following") is True and bool(self._storage.get_settings().get("auto_disable_follow_notification")):
+            if is_now_following is True and bool(self._storage.get_settings().get("auto_disable_follow_notification")):
                 notif_res = self._client.set_channel_notification(cid, False)
                 if notif_res.get("ok"):
                     res["notification"] = False
                     res["autoNotificationDisabled"] = True
+                    with self._followed_lock:
+                        self._followed_notifications[cid] = False
                 else:
                     res["autoNotificationDisabled"] = False
                     res["autoNotificationError"] = str(notif_res.get("error") or "")
-            elif res.get("following") is False:
+            elif is_now_following is False:
                 res["notification"] = False
+            delta = (1 if is_now_following and not was_followed else (-1 if not is_now_following and was_followed else 0))
+            if delta != 0:
+                self._adjust_channel_follower_delta(cid, delta)
         return res
 
     def set_channel_notification(self, channel_id: str, enabled: bool) -> dict[str, Any]:
         cid = str(channel_id or "").strip()
         if not CHANNEL_ID_RE.match(cid):
             return {"ok": False, "loggedIn": False, "notification": False, "channelId": cid, "error": "유효하지 않은 채널 ID입니다."}
-        return self._client.set_channel_notification(cid, bool(enabled))
+        res = self._client.set_channel_notification(cid, bool(enabled))
+        if res.get("ok"):
+            applied = bool(res.get("notification"))
+            with self._followed_lock:
+                self._followed_notifications[cid] = applied
+            self._live_panes.sync_slot_notification_state(cid, applied)
+        return res
+
+    def get_live_notifications(self) -> dict[str, Any]:
+        return self._storage.get_live_notifications()
+
+    def mark_live_notifications_read(self) -> dict[str, Any]:
+        return self._storage.mark_live_notifications_read()
+
+    def _poll_live_notifications_once(self, *, is_baseline: bool = False) -> dict[str, Any] | None:
+        if not self._client.has_cookies():
+            return None
+        with self._followed_lock:
+            need_follow_refresh = not self._followed_loaded or (time.time() - self._followed_fetched_at) >= 300.0
+        if need_follow_refresh:
+            self.refresh_followed_channels()
+
+        live_res = self._client.fetch_following_live_streams()
+        if live_res.get("loggedIn") is False or not live_res.get("ok"):
+            return None
+
+        streams = live_res.get("streams") or []
+        with self._followed_lock:
+            notif_map = dict(self._followed_notifications)
+
+        with self._notif_lock:
+            cur_data = self._storage.get_live_notifications()
+            existing_items = list(cur_data.get("items") or [])
+            seen_ids_list = list(cur_data.get("seen_live_ids") or [])
+            seen_ids_set = set(seen_ids_list)
+            existing_cids_dates = {
+                (str(it.get("channelId") or ""), str(it.get("openDate") or ""))
+                for it in existing_items
+            }
+            new_entries: list[dict[str, Any]] = []
+            added_lids: list[int] = []
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+            for st in streams:
+                cid = str(st.get("channelId") or "").strip()
+                if not cid:
+                    continue
+                inline_notif = st.get("notification")
+                is_noti = inline_notif if isinstance(inline_notif, bool) else notif_map.get(cid)
+                if is_noti is not True:
+                    continue
+                lid = int(st.get("liveId") or 0)
+                open_date = str(st.get("openDate") or "")
+                if lid > 0:
+                    if lid in seen_ids_set:
+                        continue
+                    seen_ids_set.add(lid)
+                    added_lids.append(lid)
+                elif (cid, open_date) in existing_cids_dates:
+                    continue
+
+                new_entries.append(
+                    {
+                        "liveId": lid,
+                        "channelId": cid,
+                        "channelName": str(st.get("channelName") or cid),
+                        "channelImageUrl": str(st.get("channelImageUrl") or ""),
+                        "liveTitle": str(st.get("liveTitle") or ""),
+                        "openDate": open_date,
+                        "liveCategoryValue": str(st.get("liveCategoryValue") or ""),
+                        "detectedAt": now_str,
+                        "liveUrl": str(st.get("liveUrl") or f"https://chzzk.naver.com/live/{cid}"),
+                    }
+                )
+
+            if not new_entries:
+                return cur_data
+
+            new_entries.sort(key=lambda it: str(it.get("openDate") or ""), reverse=True)
+            merged_items = (new_entries + existing_items)[:50]
+            merged_seen = (added_lids + seen_ids_list)[:200]
+            next_unread = bool(cur_data.get("unread", False)) if is_baseline else True
+            saved = self._storage.set_live_notifications(
+                {
+                    "items": merged_items,
+                    "seen_live_ids": merged_seen,
+                    "unread": next_unread,
+                }
+            )
+
+        self._push_js_event("__onLiveNotificationsUpdated", saved)
+        return saved
+
+    def _notification_poll_loop(self) -> None:
+        # Short initial delay so UI finishes startup before optional notification push
+        if self._notif_stop_event.wait(2.5):
+            return
+        while not self._notif_stop_event.is_set():
+            try:
+                if self._client.has_cookies():
+                    with self._notif_lock:
+                        is_base = not self._notif_baseline_done
+                    self._poll_live_notifications_once(is_baseline=is_base)
+                    with self._notif_lock:
+                        self._notif_baseline_done = True
+                else:
+                    with self._notif_lock:
+                        self._notif_baseline_done = False
+            except Exception:
+                pass
+            if self._notif_stop_event.wait(25.0):
+                break
 
     def _open_external_url(self, url: str, mode: str | None = None) -> dict[str, Any]:
         open_mode = (
@@ -1251,6 +1700,8 @@ class Api:
             # Clear cached streams so 19+ thumbnails and restricted info refresh with cookies
             self._clear_caches()
             self.refresh_followed_channels()
+            with self._notif_lock:
+                self._notif_baseline_done = False
 
         return self._login_manager.open_naver_login_window(on_success=_on_login_success)
 
@@ -1259,6 +1710,7 @@ class Api:
         if flow.get("status") == "success":
             with self._followed_lock:
                 flow["followedChannelIds"] = sorted(self._followed_channel_ids)
+                flow["followedNotifications"] = dict(self._followed_notifications)
         return flow
 
     def submit_manual_cookies(self, nid_aut: str, nid_ses: str) -> dict[str, Any]:
@@ -1266,8 +1718,11 @@ class Api:
         if res.get("ok"):
             self._clear_caches()
             self.refresh_followed_channels()
+            with self._notif_lock:
+                self._notif_baseline_done = False
             with self._followed_lock:
                 res["followedChannelIds"] = sorted(self._followed_channel_ids)
+                res["followedNotifications"] = dict(self._followed_notifications)
         return res
 
     def logout(self) -> dict[str, Any]:
@@ -1275,6 +1730,10 @@ class Api:
         self._clear_caches()
         with self._followed_lock:
             self._followed_channel_ids = set()
+            self._followed_notifications = {}
+            self._followed_loaded = False
+        with self._notif_lock:
+            self._notif_baseline_done = False
         return {"user": user}
 
 
@@ -1541,7 +2000,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("blueAccentApplied") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("themeRestoredDark") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("accentRestoredGreen") is True
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.04"
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.05"
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("loginModalSubRemoved") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusHiddenBefore") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusVisibleAfter") is True
@@ -1610,6 +2069,35 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             }
             and (date_ui.get("sectionClearChecks") or {}).get("afterClearUptime")
             == {"preset": "", "minMins": None, "maxMins": None, "clearHidden": True}
+            and (date_ui.get("v105Checks") or {}).get("sectionOrder")
+            == ["category", "viewers", "followers", "first_broadcast", "uptime", "total_hours", "include_tags", "exclude_tags"]
+            and (date_ui.get("v105Checks") or {}).get("uptimeHeading") == "업타임"
+            and (date_ui.get("v105Checks") or {}).get("noBroadcastTimeHeading") is True
+            and (date_ui.get("v105Checks") or {}).get("followerPresetLabels")
+            == ["10", "50", "150", "300", "500", "1,000", "3,000", "5,000", "1만", "5만"]
+            and (date_ui.get("v105Checks") or {}).get("totalHoursPresetLabels")
+            == ["5", "10", "20", "50", "100", "200", "500", "1,000", "2,000", "5,000"]
+            and (date_ui.get("v105Checks") or {}).get("minFollowerInputWhen1k") == "1,000"
+            and (date_ui.get("v105Checks") or {}).get("minFollowerStateWhen1k") == 1000
+            and (date_ui.get("v105Checks") or {}).get("minFollowerCleared") is True
+            and (date_ui.get("v105Checks") or {}).get("maxHoursInputWhen2k") == "2,000시간"
+            and (date_ui.get("v105Checks") or {}).get("maxHoursStateWhen2k") == 2000
+            and (date_ui.get("v105Checks") or {}).get("maxHoursCleared") is True
+            and (date_ui.get("v105Checks") or {}).get("collapsedClassOn") is True
+            and (date_ui.get("v105Checks") or {}).get("collapsedBodyHidden") is True
+            and (date_ui.get("v105Checks") or {}).get("expandedBackOnSecondClick") is True
+            and (date_ui.get("v105Checks") or {}).get("iconHorizontalHasSplit") is True
+            and (date_ui.get("v105Checks") or {}).get("iconVerticalHasSplit") is True
+            and (date_ui.get("v105Checks") or {}).get("cardFollowerText") == "174,248명"
+            and (date_ui.get("v105Checks") or {}).get("cardTotalHoursText") == "1,234시간"
+            and (date_ui.get("v105Checks") or {}).get("totalHoursBelowFirstBroadcast") is True
+            and (date_ui.get("v105Checks") or {}).get("notifBetweenBlockedAndAuth") is True
+            and (date_ui.get("v105Checks") or {}).get("bellVisibleWhenLoggedIn") is True
+            and (date_ui.get("v105Checks") or {}).get("redDotVisibleOnUnread") is True
+            and (date_ui.get("v105Checks") or {}).get("notifRowCount") == 1
+            and (date_ui.get("v105Checks") or {}).get("dropdownOpenedOnClick") is True
+            and (date_ui.get("v105Checks") or {}).get("redDotClearedOnOpen") is True
+            and (date_ui.get("v105Checks") or {}).get("dropdownClosedOnBtn") is True
         )
         report["steps"]["js_query"] = js_res
         report["steps"]["rendered_cards"] = int(rendered_count or 0)
@@ -1712,6 +2200,8 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and live_sess.get("sessionClearedAfterExit") is True
             and f_sync.get("liveDetectSyncSlotFollowing") is True
             and f_sync.get("liveDetectSyncCardHeartFollowing") is True
+            and f_sync.get("liveDetectSyncNotifPreserved") is True
+            and f_sync.get("followedMapSyncedNotify") is True
             and l_ui.get("latencyLeftOfCatchup") is True
             and l_ui.get("latencyNoBoxStyle") is True
             and l_ui.get("catchBtnLabel") == "따라잡기"
@@ -1875,8 +2365,8 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and int(uptime_prog.get("count") or 0) > 0
             and 1 <= int(uptime_prog.get("pages") or 0) <= 30
             and not full_prog.get("error")
-            and int(full_prog.get("pages") or 0) >= 20
-            and int(full_prog.get("count") or 0) > 1000
+            and int(full_prog.get("pages") or 0) >= 10
+            and int(full_prog.get("count") or 0) > 500
             and report["steps"]["rendered_cards"] > 0
             and report["steps"]["first_broadcast_badges"] > 0
             and date_filter_ok

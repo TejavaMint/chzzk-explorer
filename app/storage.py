@@ -20,10 +20,17 @@ from typing import Any
 
 
 APP_DIR_NAME = "ChzzkExplorer"
+CHANNEL_STATS_TTL_SECONDS = 6 * 3600
+_CHANNEL_STATS_PRUNE_SECONDS = 24 * 3600
+_CHANNEL_STATS_MAX_ENTRIES = 25000
 
 DEFAULT_FILTERS: dict[str, Any] = {
     "min_viewers": None,
     "max_viewers": None,
+    "min_followers": None,
+    "max_followers": None,
+    "min_total_live_hours": None,
+    "max_total_live_hours": None,
     "include_tags": [],
     "exclude_tags": [],
     "include_tag_sets": [],
@@ -62,6 +69,16 @@ _VALID_ACCENT_COLORS = ("green", "blue", "violet", "amber", "rose")
 _VALID_LIVE_LAYOUT_MODES = ("auto", "horizontal", "vertical")
 _VALID_LIVE_SLOT_COUNTS = (1, 2, 3)
 _VALID_LATENCY_MODES = ("instant", "smooth")
+_VALID_COLLAPSED_SECTIONS = (
+    "category",
+    "viewers",
+    "followers",
+    "first_broadcast",
+    "uptime",
+    "total_hours",
+    "include_tags",
+    "exclude_tags",
+)
 
 
 def _subtract_months_clamped(base_date: date, months_back: int) -> date:
@@ -290,9 +307,18 @@ def _normalize_filters(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return out
 
-    for key in ("min_viewers", "max_viewers", "uptime_min_minutes", "uptime_max_minutes"):
+    for key in (
+        "min_viewers",
+        "max_viewers",
+        "min_followers",
+        "max_followers",
+        "min_total_live_hours",
+        "max_total_live_hours",
+        "uptime_min_minutes",
+        "uptime_max_minutes",
+    ):
         val = raw.get(key)
-        if val is None or val == "":
+        if val is None or val == "" or isinstance(val, bool):
             out[key] = None
         else:
             try:
@@ -416,6 +442,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_latency_threshold": 10,
     "auto_disable_follow_notification": False,
     "hide_chat_ranking": False,
+    "collapsed_filter_sections": [],
 }
 
 DEFAULT_LIVE_SESSION: dict[str, Any] = {
@@ -423,7 +450,73 @@ DEFAULT_LIVE_SESSION: dict[str, Any] = {
     "slots": [None, None, None],
 }
 
+DEFAULT_LIVE_NOTIFICATIONS: dict[str, Any] = {
+    "items": [],
+    "seen_live_ids": [],
+    "unread": False,
+}
+
 _CHANNEL_ID_SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+
+
+def _normalize_live_notifications(raw: Any) -> dict[str, Any]:
+    out = copy.deepcopy(DEFAULT_LIVE_NOTIFICATIONS)
+    if not isinstance(raw, dict):
+        return out
+    out["unread"] = bool(raw.get("unread", False))
+    items_in = raw.get("items")
+    clean_items: list[dict[str, Any]] = []
+    seen_item_keys: set[tuple[str, int]] = set()
+    if isinstance(items_in, list):
+        for entry in items_in:
+            if not isinstance(entry, dict):
+                continue
+            cid = str(entry.get("channelId") or "").strip()
+            if not _CHANNEL_ID_SESSION_RE.match(cid):
+                continue
+            try:
+                live_id = max(0, int(entry.get("liveId") or 0))
+            except (TypeError, ValueError):
+                live_id = 0
+            dedup_key = (cid, live_id)
+            if dedup_key in seen_item_keys:
+                continue
+            seen_item_keys.add(dedup_key)
+            clean_items.append(
+                {
+                    "liveId": live_id,
+                    "channelId": cid,
+                    "channelName": str(entry.get("channelName") or cid),
+                    "channelImageUrl": str(entry.get("channelImageUrl") or ""),
+                    "liveTitle": str(entry.get("liveTitle") or ""),
+                    "openDate": str(entry.get("openDate") or ""),
+                    "liveCategoryValue": str(entry.get("liveCategoryValue") or ""),
+                    "detectedAt": str(entry.get("detectedAt") or ""),
+                    "liveUrl": str(entry.get("liveUrl") or f"https://chzzk.naver.com/live/{cid}"),
+                }
+            )
+            if len(clean_items) >= 50:
+                break
+    out["items"] = clean_items
+
+    seen_ids_in = raw.get("seen_live_ids")
+    clean_seen: list[int] = []
+    seen_set: set[int] = set()
+    if isinstance(seen_ids_in, list):
+        for val in seen_ids_in:
+            if isinstance(val, bool):
+                continue
+            try:
+                lid = int(val)
+            except (TypeError, ValueError):
+                continue
+            if lid > 0 and lid not in seen_set:
+                seen_set.add(lid)
+                clean_seen.append(lid)
+                if len(clean_seen) >= 200:
+                    break
+    out["seen_live_ids"] = clean_seen
+    return out
 
 
 def _normalize_live_session(raw: Any) -> dict[str, Any]:
@@ -498,6 +591,14 @@ def _normalize_settings(raw: Any) -> dict[str, Any]:
             pass
     out["auto_disable_follow_notification"] = bool(raw.get("auto_disable_follow_notification", False))
     out["hide_chat_ranking"] = bool(raw.get("hide_chat_ranking", False))
+    raw_collapsed = raw.get("collapsed_filter_sections")
+    if isinstance(raw_collapsed, list):
+        clean_collapsed: list[str] = []
+        for item in raw_collapsed:
+            sec = str(item or "").strip()
+            if sec in _VALID_COLLAPSED_SECTIONS and sec not in clean_collapsed:
+                clean_collapsed.append(sec)
+        out["collapsed_filter_sections"] = clean_collapsed
     return out
 
 
@@ -508,14 +609,18 @@ class AppStorage:
         self._lock = threading.RLock()
         self.config_path = config_path or (get_app_data_dir() / "config.json")
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.stats_cache_path = self.config_path.parent / "channel_stats_cache.json"
         self._data: dict[str, Any] = {
             "filters": copy.deepcopy(DEFAULT_FILTERS),
             "settings": copy.deepcopy(DEFAULT_SETTINGS),
             "live_session": copy.deepcopy(DEFAULT_LIVE_SESSION),
+            "live_notifications": copy.deepcopy(DEFAULT_LIVE_NOTIFICATIONS),
             "blocked_channels": {},
             "auth_encrypted": "",
         }
+        self._stats_cache: dict[str, dict[str, Any]] = {}
         self.load()
+        self._load_stats_cache()
 
     def load(self) -> None:
         with self._lock:
@@ -533,6 +638,7 @@ class AppStorage:
             self._data["filters"] = _normalize_filters(raw.get("filters"))
             self._data["settings"] = _normalize_settings(raw.get("settings"))
             self._data["live_session"] = _normalize_live_session(raw.get("live_session"))
+            self._data["live_notifications"] = _normalize_live_notifications(raw.get("live_notifications"))
 
             blocked_raw = raw.get("blocked_channels")
             blocked_clean: dict[str, dict[str, str]] = {}
@@ -552,14 +658,14 @@ class AppStorage:
             enc = raw.get("auth_encrypted")
             self._data["auth_encrypted"] = enc if isinstance(enc, str) else ""
 
-    def save(self) -> None:
+    def _atomic_write_json(self, target_path: Path, payload_obj: Any, prefix: str) -> None:
         with self._lock:
-            self.config_path.parent.mkdir(parents=True, exist_ok=True)
-            serialized = json.dumps(self._data, ensure_ascii=False, indent=2)
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            serialized = json.dumps(payload_obj, ensure_ascii=False, indent=2)
             fd, tmp_path = tempfile.mkstemp(
-                prefix="config_",
+                prefix=prefix,
                 suffix=".tmp",
-                dir=str(self.config_path.parent),
+                dir=str(target_path.parent),
             )
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -569,7 +675,7 @@ class AppStorage:
                 last_exc: OSError | None = None
                 for delay in retry_delays:
                     try:
-                        os.replace(tmp_path, self.config_path)
+                        os.replace(tmp_path, target_path)
                         last_exc = None
                         break
                     except PermissionError as exc:
@@ -582,9 +688,9 @@ class AppStorage:
                 if last_exc is not None:
                     # One final os.replace attempt, then direct write fallback if target is locked against rename.
                     try:
-                        os.replace(tmp_path, self.config_path)
+                        os.replace(tmp_path, target_path)
                     except PermissionError:
-                        self.config_path.write_text(serialized, encoding="utf-8")
+                        target_path.write_text(serialized, encoding="utf-8")
                         try:
                             if os.path.exists(tmp_path):
                                 os.unlink(tmp_path)
@@ -597,6 +703,163 @@ class AppStorage:
                 except OSError:
                     pass
                 raise
+
+    def save(self) -> None:
+        self._atomic_write_json(self.config_path, self._data, "config_")
+
+    def _load_stats_cache(self) -> None:
+        with self._lock:
+            if not self.stats_cache_path.exists():
+                self._stats_cache = {}
+                return
+            try:
+                with self.stats_cache_path.open("r", encoding="utf-8") as fh:
+                    raw = json.load(fh)
+            except Exception:
+                self._stats_cache = {}
+                return
+            if not isinstance(raw, dict):
+                self._stats_cache = {}
+                return
+            now = time.time()
+            clean: dict[str, dict[str, Any]] = {}
+            for cid, entry in raw.items():
+                if not isinstance(cid, str) or not cid.strip() or not isinstance(entry, dict):
+                    continue
+                try:
+                    updated_at = float(entry.get("updatedAt") or 0.0)
+                except (TypeError, ValueError):
+                    updated_at = 0.0
+                if updated_at <= 0.0 or (now - updated_at) > _CHANNEL_STATS_PRUNE_SECONDS:
+                    continue
+                f_raw = entry.get("followerCount")
+                h_raw = entry.get("totalLiveHours")
+                f_val = None if (f_raw is None or isinstance(f_raw, bool)) else max(0, int(f_raw))
+                h_val = None if (h_raw is None or isinstance(h_raw, bool)) else max(0, int(h_raw))
+                if f_val is None and h_val is None:
+                    continue
+                clean[cid] = {
+                    "followerCount": f_val,
+                    "totalLiveHours": h_val,
+                    "updatedAt": updated_at,
+                }
+            self._stats_cache = clean
+
+    def _save_stats_cache(self) -> None:
+        self._atomic_write_json(self.stats_cache_path, self._stats_cache, "stats_")
+
+    def get_channel_stats_snapshot(self, now_ts: float | None = None) -> dict[str, dict[str, Any]]:
+        """Return all non-expired (<= 6h TTL) channel follower/hours entries."""
+        ref_now = time.time() if now_ts is None else float(now_ts)
+        with self._lock:
+            out: dict[str, dict[str, Any]] = {}
+            for cid, entry in self._stats_cache.items():
+                if (ref_now - float(entry.get("updatedAt") or 0.0)) <= CHANNEL_STATS_TTL_SECONDS:
+                    out[cid] = {
+                        "followerCount": entry.get("followerCount"),
+                        "totalLiveHours": entry.get("totalLiveHours"),
+                        "updatedAt": float(entry.get("updatedAt") or 0.0),
+                    }
+            return out
+
+    def get_cached_channel_stats(self, channel_id: str, now_ts: float | None = None) -> dict[str, Any] | None:
+        cid = str(channel_id or "").strip()
+        if not cid:
+            return None
+        ref_now = time.time() if now_ts is None else float(now_ts)
+        with self._lock:
+            entry = self._stats_cache.get(cid)
+            if not entry:
+                return None
+            if (ref_now - float(entry.get("updatedAt") or 0.0)) > CHANNEL_STATS_TTL_SECONDS:
+                return None
+            return {
+                "followerCount": entry.get("followerCount"),
+                "totalLiveHours": entry.get("totalLiveHours"),
+                "updatedAt": float(entry.get("updatedAt") or 0.0),
+            }
+
+    def upsert_channel_stats(
+        self,
+        updates: dict[str, dict[str, Any]],
+        now_ts: float | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Merge channel follower/total hours updates into the 6h persistent cache."""
+        if not isinstance(updates, dict) or not updates:
+            return {}
+        ref_now = time.time() if now_ts is None else float(now_ts)
+        written: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            changed = False
+            for raw_cid, raw_entry in updates.items():
+                cid = str(raw_cid or "").strip()
+                if not cid or not isinstance(raw_entry, dict):
+                    continue
+                prev = self._stats_cache.get(cid) or {}
+                f_in = raw_entry.get("followerCount")
+                h_in = raw_entry.get("totalLiveHours")
+                f_val = (
+                    max(0, int(f_in))
+                    if isinstance(f_in, (int, float)) and not isinstance(f_in, bool)
+                    else prev.get("followerCount")
+                )
+                h_val = (
+                    max(0, int(h_in))
+                    if isinstance(h_in, (int, float)) and not isinstance(h_in, bool)
+                    else prev.get("totalLiveHours")
+                )
+                if f_val is None and h_val is None:
+                    continue
+                new_entry = {
+                    "followerCount": f_val,
+                    "totalLiveHours": h_val,
+                    "updatedAt": ref_now,
+                }
+                self._stats_cache[cid] = new_entry
+                written[cid] = dict(new_entry)
+                changed = True
+
+            if changed:
+                if len(self._stats_cache) > _CHANNEL_STATS_MAX_ENTRIES:
+                    sorted_items = sorted(
+                        (
+                            (k, v)
+                            for k, v in self._stats_cache.items()
+                            if (ref_now - float(v.get("updatedAt") or 0.0)) <= _CHANNEL_STATS_PRUNE_SECONDS
+                        ),
+                        key=lambda kv: float(kv[1].get("updatedAt") or 0.0),
+                        reverse=True,
+                    )[:_CHANNEL_STATS_MAX_ENTRIES]
+                    self._stats_cache = dict(sorted_items)
+                self._save_stats_cache()
+        return written
+
+    def adjust_cached_follower_count(
+        self,
+        channel_id: str,
+        delta: int,
+        now_ts: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Adjust cached followerCount by delta (+1/-1) when user follows or unfollows."""
+        cid = str(channel_id or "").strip()
+        if not cid or delta == 0:
+            return None
+        with self._lock:
+            entry = self._stats_cache.get(cid)
+            if not entry:
+                return None
+            cur = entry.get("followerCount")
+            if not isinstance(cur, (int, float)) or isinstance(cur, bool):
+                return None
+            next_val = max(0, int(cur) + int(delta))
+            updated = {
+                "followerCount": next_val,
+                "totalLiveHours": entry.get("totalLiveHours"),
+                "updatedAt": float(now_ts) if now_ts is not None else float(entry.get("updatedAt") or time.time()),
+            }
+            self._stats_cache[cid] = updated
+            self._save_stats_cache()
+            return dict(updated)
 
     def get_filters(self) -> dict[str, Any]:
         with self._lock:
@@ -636,6 +899,27 @@ class AppStorage:
                 self._data["live_session"] = normalized
                 self.save()
             return copy.deepcopy(normalized)
+
+    def get_live_notifications(self) -> dict[str, Any]:
+        with self._lock:
+            return copy.deepcopy(self._data["live_notifications"])
+
+    def set_live_notifications(self, data: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            normalized = _normalize_live_notifications(data)
+            if normalized != self._data["live_notifications"]:
+                self._data["live_notifications"] = normalized
+                self.save()
+            return copy.deepcopy(normalized)
+
+    def mark_live_notifications_read(self) -> dict[str, Any]:
+        with self._lock:
+            cur = copy.deepcopy(self._data["live_notifications"])
+            if cur.get("unread"):
+                cur["unread"] = False
+                self._data["live_notifications"] = cur
+                self.save()
+            return copy.deepcopy(cur)
 
     def get_blocked_channels(self) -> dict[str, dict[str, str]]:
         with self._lock:

@@ -49,25 +49,48 @@ aside#aside-chatting > div:has([role="alertdialog"], [role="dialog"]) {
   overflow: visible !important;
   z-index: 1005 !important;
 }
-aside#aside-chatting > div:last-child [role="alertdialog"],
+aside#aside-chatting > div:last-child [role="alertdialog"]:not(:has([role="tablist"])),
 aside#aside-chatting > div > div[class*="_emoticon_"],
 aside#aside-chatting [role="alertdialog"][class*="_emoticon_"],
-aside#aside-chatting [role="alertdialog"][class*="_layer_"],
-aside#aside-chatting > div:last-child > div[class*="_layer_"] {
+aside#aside-chatting > div:last-child > div[class*="_layer_"]:not(:has([role="tablist"])) {
   max-height: calc(100vh - 110px) !important;
   z-index: 1006 !important;
 }
 aside#aside-chatting [role="dialog"],
-aside#aside-chatting > div [role="dialog"] [role="alertdialog"],
-aside#aside-chatting [role="dialog"] [role="alertdialog"] {
+aside#aside-chatting div[class*="_layer_"]:has([role="tablist"]) {
   max-height: calc(100vh - 8px) !important;
+  display: flex !important;
+  flex-direction: column !important;
+  overflow: hidden !important;
   z-index: 1007 !important;
 }
-aside#aside-chatting [role="dialog"] [role="alertdialog"] > div[class*="_contents_"],
-aside#aside-chatting div[class*="_container_"]:has(> div[class*="_header_"] > button[class*="_back_button_"]) > div[class*="_content_"] {
-  max-height: calc(100vh - 60px) !important;
-  overflow-y: auto !important;
+aside#aside-chatting [role="dialog"] [role="alertdialog"],
+aside#aside-chatting div[class*="_layer_"]:has([role="tablist"]) [role="alertdialog"],
+aside#aside-chatting [role="alertdialog"]:has([role="tablist"]) {
+  max-height: 100% !important;
   min-height: 0 !important;
+  flex: 1 1 auto !important;
+  display: flex !important;
+  flex-direction: column !important;
+  overflow: hidden !important;
+  z-index: 1007 !important;
+}
+aside#aside-chatting [role="dialog"] [role="alertdialog"] > div[class*="_header_"],
+aside#aside-chatting [role="dialog"] [role="alertdialog"] > div[class*="_footer_"],
+aside#aside-chatting [role="alertdialog"]:has([role="tablist"]) > div[class*="_header_"],
+aside#aside-chatting [role="alertdialog"]:has([role="tablist"]) > div[class*="_footer_"] {
+  flex: none !important;
+  position: relative !important;
+  z-index: 2 !important;
+  background-color: var(--sem-color-surface-neutral-weaker, inherit) !important;
+}
+aside#aside-chatting [role="dialog"] [role="alertdialog"] > div[class*="_contents_"],
+aside#aside-chatting [role="alertdialog"]:has([role="tablist"]) > div[class*="_contents_"],
+aside#aside-chatting div[class*="_container_"]:has(> div[class*="_header_"] > button[class*="_back_button_"]) > div[class*="_content_"] {
+  flex: 1 1 auto !important;
+  max-height: none !important;
+  min-height: 0 !important;
+  overflow-y: auto !important;
 }
 div[role="alertdialog"]:has([class*="_information_"] [class*="_thumbnail_"]),
 div[role="alertdialog"]:has([class*="_history_"]):has([class*="_thumbnail_"]) {
@@ -85,51 +108,6 @@ div[role="alertdialog"]:has([class*="_information_"] [class*="_thumbnail_"]) > d
   }
   div[class*="_dimmed_"] > div[role="alertdialog"] {
     max-height: calc(100vh - 16px) !important;
-  }
-}
-@media (max-height: 560px) {
-  aside#aside-chatting [role="alertdialog"] {
-    padding-top: 10px !important;
-  }
-  aside#aside-chatting [role="alertdialog"] > div[class*="_header_"] {
-    padding-bottom: 4px !important;
-  }
-  aside#aside-chatting [role="alertdialog"] > div[class*="_contents_"]:not(:empty) {
-    padding-top: 8px !important;
-    padding-bottom: 10px !important;
-    min-height: 0 !important;
-  }
-  aside#aside-chatting [role="alertdialog"] div[class*="_menu_"]:has([class*="_flicking_"]) {
-    height: 44px !important;
-    padding: 3px 0 !important;
-  }
-  aside#aside-chatting [role="alertdialog"] div[class*="_menu_"]:has([class*="_flicking_"]) + div[class*="_area_"] {
-    margin-top: 8px !important;
-    padding-bottom: 8px !important;
-    min-height: 0 !important;
-  }
-  aside#aside-chatting [role="dialog"] [role="alertdialog"] div[class*="_tablist_"] {
-    padding-top: 2px !important;
-  }
-  aside#aside-chatting [role="dialog"] [role="alertdialog"] div[class*="_tab_"] {
-    padding-top: 7px !important;
-    padding-bottom: 7px !important;
-  }
-  aside#aside-chatting [role="dialog"] [role="alertdialog"] div[class*="_area_"] {
-    padding: 10px 14px 12px !important;
-  }
-  div[role="alertdialog"][style*="top:"]:has([class*="_history_"]),
-  div[role="alertdialog"][style*="top:"]:has([class*="_information_"] [class*="_thumbnail_"]) {
-    top: auto !important;
-    bottom: 8px !important;
-    max-height: calc(100vh - 16px) !important;
-  }
-  div[role="alertdialog"]:has([class*="_history_"]) div[class*="_information_"] {
-    padding-bottom: 8px !important;
-  }
-  div[role="alertdialog"]:has([class*="_history_"]) div[class*="_history_"],
-  div[role="alertdialog"]:has([class*="_history_"]) div[class*="_list_"] {
-    padding: 6px 0 !important;
   }
 }
 """.strip()
@@ -350,9 +328,11 @@ LIVE_AUTO_SETUP_JS = r"""
     const minRunMs = Number(opts.minRunMs ?? window.__chzzkAutoLiveMinRunMs ?? 0);
     let timer = null;
     let observer = null;
+    let observeTimer = null;
 
     const stop = (reason) => {
       if (timer) { clearInterval(timer); timer = null; }
+      if (observeTimer) { clearTimeout(observeTimer); observeTimer = null; }
       if (observer) { observer.disconnect(); observer = null; }
       document.removeEventListener('pointerdown', onUserInput, true);
       document.removeEventListener('keydown', onUserInput, true);
@@ -512,9 +492,17 @@ LIVE_AUTO_SETUP_JS = r"""
       }
     };
 
-    observer = new MutationObserver(() => tick());
-    if (document.documentElement) {
-      observer.observe(document.documentElement, {
+    const scheduleTick = () => {
+      if (observeTimer) return;
+      observeTimer = setTimeout(() => {
+        observeTimer = null;
+        tick();
+      }, 150);
+    };
+    observer = new MutationObserver(scheduleTick);
+    const autoTarget = document.querySelector('#live_player_layout, main') || document.documentElement;
+    if (autoTarget) {
+      observer.observe(autoTarget, {
         childList: true,
         subtree: true,
         attributes: true,
@@ -548,6 +536,9 @@ LIVE_AUTO_SETUP_JS = r"""
       return;
     }
     if (!/^\/live\/[A-Za-z0-9_-]{4,64}(?:\/)?$/.test(String(window.location.pathname || ''))) {
+      return;
+    }
+    if (document.hidden) {
       return;
     }
     const autoState = window.__chzzkAutoLiveState;
@@ -646,6 +637,8 @@ LIVE_FOLLOW_DETECT_JS = r"""
   let apiResolved = false;
   let timer = null;
   let observer = null;
+  let obsTimer = null;
+  let clickSyncTimer = null;
   const startedAt = Date.now();
   const apiHeaders = {
     'Front-Client-Platform-Type': 'PC',
@@ -654,7 +647,10 @@ LIVE_FOLLOW_DETECT_JS = r"""
 
   const cleanup = () => {
     if (timer) { clearInterval(timer); timer = null; }
+    if (obsTimer) { clearTimeout(obsTimer); obsTimer = null; }
+    if (clickSyncTimer) { clearTimeout(clickSyncTimer); clickSyncTimer = null; }
     if (observer) { observer.disconnect(); observer = null; }
+    document.removeEventListener('click', onDocClick, true);
   };
 
   const extractFollowingFlag = (val) => {
@@ -696,9 +692,12 @@ LIVE_FOLLOW_DETECT_JS = r"""
   const reportFollow = (following, source, notification = null) => {
     if (window.__chzzkFollowDetectToken !== token) return;
     if (typeof following !== 'boolean') return;
+    const isDomSource = source === 'dom';
     const finalNotify = following === false
       ? false
-      : (typeof notification === 'boolean' ? notification : lastReportedNotify);
+      : (typeof notification === 'boolean'
+          ? ((isDomSource && apiResolved && typeof lastReportedNotify === 'boolean') ? lastReportedNotify : notification)
+          : lastReportedNotify);
     if (lastReportedFollow === following && lastReportedNotify === finalNotify) return;
     lastReportedFollow = following;
     lastReportedNotify = finalNotify;
@@ -714,7 +713,17 @@ LIVE_FOLLOW_DETECT_JS = r"""
     } catch {}
   };
 
-  const extractIdsFromPayload = (payload) => {
+  window.__chzzkSyncNotifFromApp = (cid, enabled) => {
+    if (window.__chzzkFollowDetectToken !== token) return;
+    if (cid === channelId && typeof enabled === 'boolean') {
+      lastReportedNotify = enabled;
+      if (window.__chzzkDetectedFollow && window.__chzzkDetectedFollow.channelId === cid) {
+        window.__chzzkDetectedFollow.notification = enabled;
+      }
+    }
+  };
+
+  const extractEntriesFromPayload = (payload) => {
     const content = payload && payload.content;
     if (!content || typeof content !== 'object') return [];
     const rows = Array.isArray(content.followingList)
@@ -725,7 +734,9 @@ LIVE_FOLLOW_DETECT_JS = r"""
       if (!entry || typeof entry !== 'object') continue;
       const nested = entry.channel || entry.streamer || entry;
       const cid = String(entry.channelId || nested.channelId || '').trim();
-      if (cid) out.push(cid);
+      if (cid) {
+        out.push({ cid, notif: extractNotificationFlag(entry) });
+      }
     }
     return out;
   };
@@ -735,11 +746,16 @@ LIVE_FOLLOW_DETECT_JS = r"""
     window.__chzzkFollowListSyncedOnce = true;
     const seen = new Set();
     const collected = [];
-    const addIds = (ids) => {
-      for (const cid of ids) {
-        if (cid && !seen.has(cid)) {
-          seen.add(cid);
-          collected.push(cid);
+    const notificationMap = {};
+    const addEntries = (entries) => {
+      for (const item of entries) {
+        if (!item || !item.cid) continue;
+        if (typeof item.notif === 'boolean') {
+          notificationMap[item.cid] = item.notif;
+        }
+        if (!seen.has(item.cid)) {
+          seen.add(item.cid);
+          collected.push(item.cid);
         }
       }
     };
@@ -751,20 +767,20 @@ LIVE_FOLLOW_DETECT_JS = r"""
         );
         if (!res.ok) break;
         const payload = await res.json().catch(() => null);
-        const ids = extractIdsFromPayload(payload);
+        const entries = extractEntriesFromPayload(payload);
         const beforeSize = seen.size;
-        addIds(ids);
+        addEntries(entries);
         const content = payload && payload.content ? payload.content : {};
         const totalCount = typeof content.totalCount === 'number' ? content.totalCount : null;
         const totalPage = typeof content.totalPage === 'number'
           ? content.totalPage
           : (typeof content.totalPages === 'number' ? content.totalPages : null);
         if (
-          ids.length === 0 ||
+          entries.length === 0 ||
           seen.size === beforeSize ||
           (totalCount !== null && collected.length >= totalCount) ||
-          (totalPage !== null && page + 1 >= totalPage && ids.length < 500) ||
-          (totalCount === null && totalPage === null && ids.length < 500)
+          (totalPage !== null && page + 1 >= totalPage && entries.length < 500) ||
+          (totalCount === null && totalPage === null && entries.length < 500)
         ) {
           break;
         }
@@ -778,7 +794,7 @@ LIVE_FOLLOW_DETECT_JS = r"""
         const res = await fetch(url, { credentials: 'include', headers: apiHeaders });
         if (res.ok) {
           const payload = await res.json().catch(() => null);
-          addIds(extractIdsFromPayload(payload));
+          addEntries(extractEntriesFromPayload(payload));
         }
       } catch {}
     }
@@ -787,6 +803,7 @@ LIVE_FOLLOW_DETECT_JS = r"""
         window.chrome?.webview?.postMessage(JSON.stringify({
           type: 'chzzk_followed_list',
           channelIds: collected,
+          notificationMap,
         }));
       } catch {}
     }
@@ -833,16 +850,34 @@ LIVE_FOLLOW_DETECT_JS = r"""
   };
 
   const extractDomNotification = (followBtn) => {
-    const scope = followBtn?.parentElement?.parentElement || followBtn?.parentElement;
+    const scope =
+      followBtn?.closest('[class*="video_information"], [class*="live_information"], [class*="channel_profile"]') ||
+      followBtn?.parentElement?.parentElement ||
+      followBtn?.parentElement;
     if (!scope) return null;
     const btns = Array.from(scope.querySelectorAll('button'));
     for (const btn of btns) {
       if (btn === followBtn) continue;
-      const label = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.innerText || btn.textContent || '')).replace(/\s+/g, '');
-      const cls = String(btn.className || '');
-      if (!label.includes('알림') && !cls.includes('notification') && !cls.includes('alarm')) continue;
-      if (label.includes('알림해제') || label.includes('알림끄기')) return true;
-      if (label.includes('알림설정') || label.includes('알림켜기')) return false;
+      const raw = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.innerText || btn.textContent || '')).replace(/\s+/g, '');
+      const low = raw.toLowerCase();
+      const cls = String(btn.className || '').toLowerCase();
+      if (!raw.includes('알림') && !cls.includes('notification') && !cls.includes('alarm')) continue;
+      if (
+        raw.includes('알림끄기') ||
+        raw.includes('알림해제') ||
+        raw.includes('알림취소') ||
+        low.includes('notificationoff') ||
+        low.includes('alarmoff') ||
+        low.includes('turnoffnotification')
+      ) return true;
+      if (
+        raw.includes('알림받기') ||
+        raw.includes('알림켜기') ||
+        raw.includes('알림설정') ||
+        low.includes('notificationon') ||
+        low.includes('alarmon') ||
+        low.includes('turnonnotification')
+      ) return false;
       const pressed = btn.getAttribute('aria-pressed');
       if (pressed === 'true') return true;
       if (pressed === 'false') return false;
@@ -896,16 +931,49 @@ LIVE_FOLLOW_DETECT_JS = r"""
         reportFollow(false, 'dom', false);
       }
     }
-    if (timer && Date.now() - startedAt > 20000) {
-      clearInterval(timer);
-      timer = null;
+    if (Date.now() - startedAt > 20000) {
+      if (timer) { clearInterval(timer); timer = null; }
+      if (observer) { observer.disconnect(); observer = null; }
     }
   };
 
+  function onDocClick(ev) {
+    const btn = ev?.target?.closest?.('button');
+    if (!btn) return;
+    const raw = ((btn.getAttribute('aria-label') || '') + ' ' + (btn.innerText || btn.textContent || '')).replace(/\s+/g, '');
+    const cls = String(btn.className || '').toLowerCase();
+    if (
+      raw.includes('팔로우') ||
+      raw.includes('팔로잉') ||
+      raw.includes('알림') ||
+      cls.includes('follow') ||
+      cls.includes('alarm') ||
+      cls.includes('notification')
+    ) {
+      if (clickSyncTimer) clearTimeout(clickSyncTimer);
+      clickSyncTimer = setTimeout(() => {
+        clickSyncTimer = null;
+        fetchFollowStatusFromApi().catch(() => {});
+      }, 450);
+    }
+  }
+  document.addEventListener('click', onDocClick, true);
+
   fetchFollowStatusFromApi();
-  observer = new MutationObserver(() => scan());
-  if (document.documentElement) {
-    observer.observe(document.documentElement, {
+  const scheduleScan = () => {
+    if (obsTimer) return;
+    obsTimer = setTimeout(() => {
+      obsTimer = null;
+      scan();
+    }, 200);
+  };
+  observer = new MutationObserver(scheduleScan);
+  const obsTarget =
+    document.querySelector('[class*="video_information"], [class*="live_information"], [class*="channel_profile"]') ||
+    document.querySelector('main') ||
+    document.documentElement;
+  if (obsTarget) {
+    observer.observe(obsTarget, {
       childList: true,
       subtree: true,
       characterData: true,
@@ -1219,6 +1287,9 @@ LIVE_LATENCY_MONITOR_JS = r"""
     if (window.__chzzkLatencyToken !== token) {
       if (sampleTimer) { clearInterval(sampleTimer); sampleTimer = null; }
       stopSmooth();
+      return;
+    }
+    if (document.hidden && !catchingUp) {
       return;
     }
     const metrics = readMetrics();
@@ -1843,6 +1914,10 @@ class LivePaneManager:
 
             if is_active and pending:
                 try:
+                    sender.CoreWebView2.Resume()
+                except Exception:
+                    pass
+                try:
                     sender.CoreWebView2.IsMuted = False
                 except Exception:
                     pass
@@ -2042,6 +2117,10 @@ class LivePaneManager:
                 return
             if ready:
                 try:
+                    cw.CoreWebView2.Resume()
+                except Exception:
+                    pass
+                try:
                     cw.CoreWebView2.IsMuted = False
                 except Exception:
                     pass
@@ -2195,6 +2274,25 @@ class LivePaneManager:
 
         with self._lock:
             slot = self._slots[idx]
+            is_slot_active = self._is_slot_active_locked(idx)
+            if not (is_slot_active and cid):
+                should_suspend = (
+                    not is_spa
+                    and not is_slot_active
+                    and str(src or "").strip().lower() == "about:blank"
+                )
+            else:
+                should_suspend = False
+        if should_suspend:
+            if core_obj is not None:
+                try:
+                    core_obj.TrySuspendAsync()
+                except Exception:
+                    pass
+            return False
+
+        with self._lock:
+            slot = self._slots[idx]
             if not (self._is_slot_active_locked(idx) and cid):
                 return False
             if is_spa:
@@ -2260,6 +2358,10 @@ class LivePaneManager:
                     nav_cb = self._on_slot_navigated
             if in_slot:
                 if core_obj is not None:
+                    try:
+                        core_obj.Resume()
+                    except Exception:
+                        pass
                     try:
                         core_obj.Navigate(canonical_url)
                     except Exception:
@@ -2405,6 +2507,33 @@ class LivePaneManager:
         self._invoke_ui(_exec_ui)
         return {"ok": True, "slot": idx, "mode": target_mode, "smoothSpeed": spd}
 
+    def sync_slot_notification_state(self, channel_id: str, enabled: bool) -> None:
+        """Inform active WebView2 slots showing channel_id when notification state is changed in app UI."""
+        cid = str(channel_id or "").strip()
+        if not cid:
+            return
+        flag = bool(enabled)
+        targets: list[Any] = []
+        with self._lock:
+            for slot in self._slots:
+                if slot["active"] and slot["channel_id"] == cid:
+                    slot["detected_notification"] = flag
+                    if slot["webview"] is not None and slot["ready"]:
+                        targets.append(slot["webview"])
+        if not targets:
+            return
+        js = f"window.__chzzkSyncNotifFromApp && window.__chzzkSyncNotifFromApp({json.dumps(cid)}, {'true' if flag else 'false'});"
+
+        def _exec_ui() -> None:
+            for cw in targets:
+                try:
+                    if not getattr(cw, "IsDisposed", True) and getattr(cw, "CoreWebView2", None) is not None:
+                        cw.CoreWebView2.ExecuteScriptAsync(js)
+                except Exception:
+                    pass
+
+        self._invoke_ui(_exec_ui)
+
     def _handle_slot_web_message(self, slot_idx: int, raw_msg: str) -> None:
         """Process follow status or followings list messages sent from an embedded live page WebView2."""
         try:
@@ -2457,10 +2586,22 @@ class LivePaneManager:
             ]
             if not ids:
                 return
+            raw_nmap = parsed.get("notificationMap")
+            notif_map: dict[str, bool] = {}
+            if isinstance(raw_nmap, dict):
+                for k, v in raw_nmap.items():
+                    if isinstance(k, str) and CHANNEL_ID_RE.match(k.strip()) and isinstance(v, bool):
+                        notif_map[k.strip()] = v
             with self._lock:
                 list_cb = self._on_followed_list
             if list_cb is not None:
-                threading.Thread(target=list_cb, args=(ids,), daemon=True).start()
+                def _dispatch_list() -> None:
+                    try:
+                        list_cb(ids, notif_map)  # type: ignore[call-arg]
+                    except TypeError:
+                        list_cb(ids)  # type: ignore[call-arg]
+
+                threading.Thread(target=_dispatch_list, daemon=True).start()
         elif msg_type == "chzzk_latency_stats":
             cid = str(parsed.get("channelId") or "").strip()
             if not cid:
