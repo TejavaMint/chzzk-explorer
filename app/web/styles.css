@@ -372,6 +372,37 @@ textarea {
   gap: 10px;
 }
 
+.header-icon-btn {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.blocked-control-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.blocked-control-group.is-off #blockedModalBtn {
+  opacity: 0.72;
+}
+
+.toggle-switch.header-block-toggle {
+  width: 34px;
+  height: 18px;
+}
+
+.toggle-switch.header-block-toggle .toggle-slider::before {
+  width: 12px;
+  height: 12px;
+}
+
+.toggle-switch.header-block-toggle input:checked + .toggle-slider::before {
+  transform: translateX(16px);
+}
+
 /* Buttons */
 .btn {
   display: inline-flex;
@@ -3098,6 +3129,12 @@ body.live-dragging * {
 .app-shell.live-mode .header-right .btn {
   padding: 6px 9px;
   font-size: 12px;
+}
+
+.app-shell.live-mode .header-right .header-icon-btn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
 }
 
 .app-shell.live-mode .sidebar:not(.collapsed) {

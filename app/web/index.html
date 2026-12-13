@@ -39,18 +39,23 @@
       </div>
 
       <div class="header-right">
-        <button id="refreshBtn" class="btn btn-secondary" title="치지직 라이브 목록 새로고침">
+        <button id="refreshBtn" class="btn btn-secondary header-icon-btn" title="치지직 라이브 목록 새로고침" aria-label="새로고침">
           <svg id="refreshIcon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
             <polyline points="21 3 21 9 15 9"/>
           </svg>
-          <span>새로고침</span>
         </button>
 
-        <button id="blockedModalBtn" class="btn btn-secondary">
-          <span>차단 목록</span>
-          <span id="blockedCountBadge" class="pill-count">0</span>
-        </button>
+        <div id="blockedControlGroup" class="blocked-control-group">
+          <button id="blockedModalBtn" class="btn btn-secondary">
+            <span>차단</span>
+            <span id="blockedCountBadge" class="pill-count">0</span>
+          </button>
+          <label class="toggle-switch header-block-toggle" for="blockFilterToggle" title="채널 차단 목록 적용 ON/OFF">
+            <input type="checkbox" id="blockFilterToggle" aria-label="채널 차단 목록 적용" checked />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
 
         <div id="notifBellWrap" class="notif-bell-wrap hidden">
           <button
@@ -1045,7 +1050,7 @@
           <div class="version-row">
             <div class="version-info">
               <span class="version-label">현재 버전</span>
-              <span id="appVersionBadge" class="version-badge">v1.04</span>
+              <span id="appVersionBadge" class="version-badge">v1.08</span>
             </div>
             <button id="checkUpdateBtn" type="button" class="btn btn-secondary btn-compact">업데이트 확인</button>
           </div>

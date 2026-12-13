@@ -20,7 +20,7 @@ from typing import Any
 
 
 APP_DIR_NAME = "ChzzkExplorer"
-CHANNEL_STATS_TTL_SECONDS = 6 * 3600
+CHANNEL_STATS_TTL_SECONDS = 3600
 _CHANNEL_STATS_PRUNE_SECONDS = 24 * 3600
 _CHANNEL_STATS_MAX_ENTRIES = 25000
 
@@ -442,6 +442,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_latency_threshold": 10,
     "auto_disable_follow_notification": False,
     "hide_chat_ranking": False,
+    "block_filter_enabled": True,
     "collapsed_filter_sections": [],
 }
 
@@ -591,6 +592,7 @@ def _normalize_settings(raw: Any) -> dict[str, Any]:
             pass
     out["auto_disable_follow_notification"] = bool(raw.get("auto_disable_follow_notification", False))
     out["hide_chat_ranking"] = bool(raw.get("hide_chat_ranking", False))
+    out["block_filter_enabled"] = bool(raw.get("block_filter_enabled", True))
     raw_collapsed = raw.get("collapsed_filter_sections")
     if isinstance(raw_collapsed, list):
         clean_collapsed: list[str] = []

@@ -24,6 +24,8 @@ CATEGORIES_LIVE_URL = "https://api.chzzk.naver.com/service/v1/categories/live"
 CHANNEL_INFO_URL_TMPL = "https://api.chzzk.naver.com/service/v1/channels/{channel_id}"
 CHANNEL_FOLLOWERS_COUNT_URL_TMPL = "https://api.chzzk.naver.com/service/v1/channels/{channel_id}/followers/count"
 CHANNEL_DATA_URL_TMPL = "https://api.chzzk.naver.com/service/v1/channels/{channel_id}/data"
+CHANNEL_LIVE_DETAIL_URL_TMPL = "https://api.chzzk.naver.com/service/v3/channels/{channel_id}/live-detail"
+CHANNEL_LIVE_STATUS_URL_TMPL = "https://api.chzzk.naver.com/polling/v2/channels/{channel_id}/live-status"
 CHANNEL_FOLLOW_URL_TMPL = "https://api.chzzk.naver.com/service/v1/channels/{channel_id}/follow"
 CHANNEL_NOTIFICATION_URL_TMPL = "https://api.chzzk.naver.com/service/v1/channels/{channel_id}/notification"
 USER_STATUS_URL = "https://comm-api.game.naver.com/nng_main/v1/user/getUserStatus"
@@ -236,20 +238,32 @@ class ChzzkApiClient:
 
     def fetch_server_clock_offset_ms(self) -> float | None:
         """Return (serverTimestamp_ms - local_midpoint_ms) using CHZZK's official clock API."""
-        try:
-            t0 = time.time() * 1000.0
-            data = self._get_json(SERVER_TIME_URL)
-            t1 = time.time() * 1000.0
-            content = data.get("content") or {}
-            raw_ts = content.get("serverTimestamp")
-            if raw_ts is None:
-                return None
-            server_ms = float(raw_ts)
-            if server_ms <= 0:
-                return None
-            return round(server_ms - ((t0 + t1) * 0.5), 1)
-        except Exception:
+        samples: list[tuple[float, float]] = []
+        for _ in range(3):
+            try:
+                t0 = time.time() * 1000.0
+                data = self._get_json(SERVER_TIME_URL)
+                t1 = time.time() * 1000.0
+                raw_ts = data.get("serverTimestamp") if isinstance(data, dict) else None
+                if raw_ts is None and isinstance(data, dict):
+                    content = data.get("content")
+                    if isinstance(content, dict):
+                        raw_ts = content.get("serverTimestamp")
+                if raw_ts is None:
+                    continue
+                server_ms = float(raw_ts)
+                if server_ms <= 0:
+                    continue
+                rtt_ms = max(0.0, t1 - t0)
+                offset_ms = round(server_ms - ((t0 + t1) * 0.5), 1)
+                if rtt_ms < 2000.0:
+                    samples.append((rtt_ms, offset_ms))
+            except Exception:
+                if samples:
+                    break
+        if not samples:
             return None
+        return min(samples, key=lambda pair: pair[0])[1]
 
     def get_user_status(self) -> dict[str, Any]:
         """Query current Naver/Chzzk login status using active session cookies."""
@@ -859,8 +873,8 @@ class ChzzkApiClient:
         streams: list[dict[str, Any]] = []
         seen_cids: set[str] = set()
         for url, params in (
-            (FOLLOWINGS_LIVE_URL, None),
             (FOLLOWINGS_LIVES_URL, {"sortType": "LATEST"}),
+            (FOLLOWINGS_LIVE_URL, None),
         ):
             try:
                 resp = self.session.get(url, params=params, cookies=cookie_snapshot, timeout=self.timeout)
@@ -897,15 +911,15 @@ class ChzzkApiClient:
                     if open_live is False:
                         continue
                     try:
-                        live_id = int(live.get("liveId") or entry.get("liveId") or 0)
+                        live_id = int(live.get("liveId") or live.get("liveNo") or entry.get("liveId") or entry.get("liveNo") or 0)
                     except (TypeError, ValueError):
                         live_id = 0
                     notif = self._extract_notification_flag(entry)
                     cname = str(ch.get("channelName") or entry.get("channelName") or cid)
                     cimg = str(ch.get("channelImageUrl") or entry.get("channelImageUrl") or "")
                     title = str(live.get("liveTitle") or entry.get("liveTitle") or "")
-                    open_date = str(live.get("openDate") or entry.get("openDate") or "")
-                    open_ts = _parse_open_timestamp(open_date)
+                    open_date = str(live.get("openDate") or live.get("liveOpenDate") or entry.get("openDate") or entry.get("liveOpenDate") or "")
+                    open_ts = _parse_open_timestamp(open_date) or 0.0
                     cat_val = str(live.get("liveCategoryValue") or entry.get("liveCategoryValue") or "")
                     seen_cids.add(cid)
                     streams.append(
@@ -928,6 +942,44 @@ class ChzzkApiClient:
                 continue
 
         return {"ok": True, "loggedIn": True, "streams": streams}
+
+    def fetch_channel_live_open_info(self, channel_id: str) -> dict[str, Any]:
+        """Fetch openDate/openTimestamp/liveId for a live channel as fallback metadata."""
+        cid = str(channel_id or "").strip()
+        if not cid:
+            return {}
+        encoded_cid = quote(cid, safe="")
+        with self._lock:
+            cookie_snapshot = dict(self._cookies)
+        for tmpl in (CHANNEL_LIVE_DETAIL_URL_TMPL, CHANNEL_LIVE_STATUS_URL_TMPL):
+            try:
+                resp = self.session.get(
+                    tmpl.format(channel_id=encoded_cid),
+                    cookies=cookie_snapshot if cookie_snapshot else None,
+                    timeout=self.timeout,
+                )
+                if not resp.ok:
+                    continue
+                payload = resp.json() if getattr(resp, "text", "1") else {}
+                content = payload.get("content") if isinstance(payload, dict) else None
+                if not isinstance(content, dict):
+                    continue
+                open_date = str(content.get("openDate") or content.get("liveOpenDate") or "").strip()
+                open_ts = _parse_open_timestamp(open_date) or 0.0
+                try:
+                    live_id = int(content.get("liveId") or content.get("liveNo") or 0)
+                except (TypeError, ValueError):
+                    live_id = 0
+                if open_date or live_id > 0:
+                    return {
+                        "channelId": cid,
+                        "liveId": max(0, live_id),
+                        "openDate": open_date,
+                        "openTimestamp": open_ts,
+                    }
+            except Exception:
+                continue
+        return {}
 
     def fetch_channel_stats(
         self,

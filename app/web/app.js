@@ -70,8 +70,9 @@
       auto_latency_threshold: 10,
       auto_disable_follow_notification: false,
       hide_chat_ranking: false,
+      block_filter_enabled: true,
     },
-    appVersion: "v1.07",
+    appVersion: "v1.08",
     updateInfo: null,
     pollGen: 0,
     settingsSeq: 0,
@@ -182,6 +183,18 @@
     const hours = Math.floor(diffMin / 60);
     const mins = diffMin % 60;
     return mins > 0 ? `${hours}시간 ${mins}분` : `${hours}시간`;
+  }
+
+  function formatOpenClockTime(openDateStr) {
+    const startMs = parseOpenTimestampMs(openDateStr);
+    if (startMs > 0) {
+      const dt = new Date(startMs);
+      const hh = String(dt.getHours()).padStart(2, "0");
+      const mm = String(dt.getMinutes()).padStart(2, "0");
+      return `${hh}:${mm}`;
+    }
+    const m = String(openDateStr || "").match(/\b(\d{2}):(\d{2})(?::\d{2})?/);
+    return m ? `${m[1]}:${m[2]}` : "";
   }
 
   function formatFirstBroadcastInfo(dateStr) {
@@ -1440,25 +1453,13 @@
     );
   }
 
-  const CHANNEL_STATS_TTL_SEC = 6 * 3600;
-
-  function computeEffectiveTotalHours(baseHours, statsUpdatedAt, streamLiveId, cachedLiveId) {
-    if (typeof baseHours !== "number" || !Number.isFinite(baseHours)) return null;
-    const base = Math.max(0, Math.trunc(baseHours));
-    const sLid = Number(streamLiveId) || 0;
-    const cLid = Number(cachedLiveId) || 0;
-    if (sLid > 0 && cLid > 0 && sLid !== cLid) return base;
-    const upd = Number(statsUpdatedAt) || 0;
-    if (upd <= 0) return base;
-    const elapsedHours = Math.floor(Math.max(0, Date.now() / 1000 - upd) / 3600);
-    return base + elapsedHours;
-  }
+  const CHANNEL_STATS_TTL_SEC = 3600;
 
   function channelStatsNeedsRefresh(cachedEntry, item) {
     if (!cachedEntry) return true;
     if (
       typeof cachedEntry.followerCount !== "number" &&
-      typeof cachedEntry.baseTotalLiveHours !== "number"
+      typeof cachedEntry.totalLiveHours !== "number"
     ) {
       return true;
     }
@@ -1483,26 +1484,12 @@
         : typeof item.followerCount === "number"
           ? item.followerCount
           : null;
-    let totalLiveHours = null;
-    if (typeof cached?.baseTotalLiveHours === "number") {
-      totalLiveHours = computeEffectiveTotalHours(
-        cached.baseTotalLiveHours,
-        cached.statsUpdatedAt,
-        item.liveId,
-        cached.statsLiveId
-      );
-    } else if (typeof cached?.totalLiveHours === "number") {
-      totalLiveHours = cached.totalLiveHours;
-    } else if (typeof item.baseTotalLiveHours === "number") {
-      totalLiveHours = computeEffectiveTotalHours(
-        item.baseTotalLiveHours,
-        item.statsUpdatedAt,
-        item.liveId,
-        item.statsLiveId
-      );
-    } else if (typeof item.totalLiveHours === "number") {
-      totalLiveHours = item.totalLiveHours;
-    }
+    const totalLiveHours =
+      typeof cached?.totalLiveHours === "number"
+        ? cached.totalLiveHours
+        : typeof item.totalLiveHours === "number"
+          ? item.totalLiveHours
+          : null;
     return { followerCount, totalLiveHours };
   }
 
@@ -1546,20 +1533,12 @@
       if (typeof entry.followerCount === "number" && Number.isFinite(entry.followerCount)) {
         next.followerCount = Math.max(0, Math.trunc(entry.followerCount));
       }
-      if (typeof entry.baseTotalLiveHours === "number" && Number.isFinite(entry.baseTotalLiveHours)) {
-        next.baseTotalLiveHours = Math.max(0, Math.trunc(entry.baseTotalLiveHours));
-      } else if (typeof entry.totalLiveHours === "number" && Number.isFinite(entry.totalLiveHours)) {
-        next.baseTotalLiveHours = Math.max(0, Math.trunc(entry.totalLiveHours));
-      }
       if (typeof entry.totalLiveHours === "number" && Number.isFinite(entry.totalLiveHours)) {
         next.totalLiveHours = Math.max(0, Math.trunc(entry.totalLiveHours));
       }
       if (typeof entry.statsUpdatedAt === "number" && Number.isFinite(entry.statsUpdatedAt)) {
         next.statsUpdatedAt = entry.statsUpdatedAt;
-      } else if (
-        typeof entry.baseTotalLiveHours === "number" ||
-        typeof entry.totalLiveHours === "number"
-      ) {
+      } else if (typeof entry.totalLiveHours === "number") {
         next.statsUpdatedAt = Date.now() / 1000;
       }
       if (typeof entry.statsLiveId === "number" && Number.isFinite(entry.statsLiveId)) {
@@ -1568,7 +1547,6 @@
       if (
         next.followerCount !== prev.followerCount ||
         next.totalLiveHours !== prev.totalLiveHours ||
-        next.baseTotalLiveHours !== prev.baseTotalLiveHours ||
         next.statsUpdatedAt !== prev.statsUpdatedAt ||
         next.statsLiveId !== prev.statsLiveId
       ) {
@@ -1619,7 +1597,6 @@
         const st = state.channelStats[it.channelId];
         if (st) {
           if (typeof st.followerCount === "number") it.followerCount = st.followerCount;
-          if (typeof st.baseTotalLiveHours === "number") it.baseTotalLiveHours = st.baseTotalLiveHours;
           if (typeof st.totalLiveHours === "number") it.totalLiveHours = st.totalLiveHours;
           if (typeof st.statsUpdatedAt === "number") it.statsUpdatedAt = st.statsUpdatedAt;
           if (typeof st.statsLiveId === "number") it.statsLiveId = st.statsLiveId;
@@ -1633,7 +1610,6 @@
         const curItem = card.__streamItem || { channelId: cid };
         const st = state.channelStats[cid] || {};
         if (typeof st.followerCount === "number") curItem.followerCount = st.followerCount;
-        if (typeof st.baseTotalLiveHours === "number") curItem.baseTotalLiveHours = st.baseTotalLiveHours;
         if (typeof st.totalLiveHours === "number") curItem.totalLiveHours = st.totalLiveHours;
         if (typeof st.statsUpdatedAt === "number") curItem.statsUpdatedAt = st.statsUpdatedAt;
         if (typeof st.statsLiveId === "number") curItem.statsLiveId = st.statsLiveId;
@@ -2395,6 +2371,7 @@
     const seq = ++state.querySeq;
     const payload = {
       ...state.filters,
+      block_filter_enabled: state.settings.block_filter_enabled !== false,
       search_query: "",
       reroll: Boolean(options.reroll),
     };
@@ -2435,7 +2412,6 @@
             if (typeof it.followerCount === "number" || typeof it.totalLiveHours === "number") {
               incomingStats[it.channelId] = {
                 followerCount: it.followerCount,
-                baseTotalLiveHours: it.baseTotalLiveHours,
                 totalLiveHours: it.totalLiveHours,
                 statsUpdatedAt: it.statsUpdatedAt,
                 statsLiveId: it.statsLiveId,
@@ -2444,7 +2420,6 @@
               const st = state.channelStats[it.channelId];
               if (st) {
                 if (typeof st.followerCount === "number") it.followerCount = st.followerCount;
-                if (typeof st.baseTotalLiveHours === "number") it.baseTotalLiveHours = st.baseTotalLiveHours;
                 if (typeof st.totalLiveHours === "number") it.totalLiveHours = st.totalLiveHours;
                 if (typeof st.statsUpdatedAt === "number") it.statsUpdatedAt = st.statsUpdatedAt;
                 if (typeof st.statsLiveId === "number") it.statsLiveId = st.statsLiveId;
@@ -3651,11 +3626,11 @@
       titleEl.textContent = item.liveTitle || "(제목 없음)";
       body.appendChild(titleEl);
 
-      const uptimeText = formatUptime(item.openDate);
-      if (uptimeText) {
+      const openClockText = formatOpenClockTime(item.openDate);
+      if (openClockText) {
         const dateEl = document.createElement("div");
         dateEl.className = "notif-item-date";
-        dateEl.textContent = uptimeText;
+        dateEl.textContent = openClockText;
         body.appendChild(dateEl);
       }
 
@@ -4147,10 +4122,16 @@
     const hideChatRankingToggle = $("hideChatRankingToggle");
     if (hideChatRankingToggle) hideChatRankingToggle.checked = hideChatRanking;
 
+    const blockFilterEnabled = state.settings.block_filter_enabled !== false;
+    state.settings.block_filter_enabled = blockFilterEnabled;
+    const blockFilterToggle = $("blockFilterToggle");
+    if (blockFilterToggle) blockFilterToggle.checked = blockFilterEnabled;
+    $("blockedControlGroup")?.classList.toggle("is-off", !blockFilterEnabled);
+
     const autoCheckCb = $("autoCheckUpdateCheckbox");
     if (autoCheckCb) autoCheckCb.checked = Boolean(state.settings.auto_check_update);
     const versionBadge = $("appVersionBadge");
-    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.07";
+    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.08";
     syncCollapsedFilterSectionsUi();
     syncLiveSlotCountUi();
   }
@@ -4159,7 +4140,7 @@
     const statusEl = $("updateCheckStatus");
     if (!statusEl || !info) return;
     statusEl.innerHTML = "";
-    const version = state.appVersion || "v1.07";
+    const version = state.appVersion || "v1.08";
     if (info.checking) {
       statusEl.textContent = `업데이트 확인 중... (현재 ${version})`;
       statusEl.classList.remove("hidden");
@@ -4192,7 +4173,7 @@
   }
 
   async function runUpdateCheck({ silent = false } = {}) {
-    const version = state.appVersion || "v1.07";
+    const version = state.appVersion || "v1.08";
     const btn = $("checkUpdateBtn");
     if (btn) btn.disabled = true;
     renderUpdateStatusEl({ checking: true });
@@ -5315,6 +5296,13 @@
     $("emptyResetBtn").addEventListener("click", promptResetAllFilters);
 
     $("blockedModalBtn").addEventListener("click", openBlockedModal);
+    $("blockFilterToggle")?.addEventListener("change", (ev) => {
+      const enabled = Boolean(ev.target.checked);
+      state.settings.block_filter_enabled = enabled;
+      $("blockedControlGroup")?.classList.toggle("is-off", !enabled);
+      saveSettingsPatch({ block_filter_enabled: enabled });
+      runQuery({ skipAutoFetch: true, preserveScroll: true });
+    });
     $("closeBlockedModalBtn").addEventListener("click", closeBlockedModal);
     $("blockedSearchInput").addEventListener("input", () => {
       clearTimeout(state.blockedSearchTimer);
@@ -5569,7 +5557,7 @@
 
     const initial = await apiCall("get_initial_state");
     state.smokeMode = Boolean(initial.smokeMode);
-    state.appVersion = initial.appVersion || "v1.07";
+    state.appVersion = initial.appVersion || "v1.08";
     state.tagSetsMeta = initial.tagSets || {};
     state.lastKnownYmd = formatYmd(new Date());
     state.filters = { ...state.filters, ...(initial.filters || {}) };
@@ -5623,6 +5611,10 @@
           });
         }
       }
+      scheduleLiveLayoutSync();
+      setTimeout(() => {
+        scheduleLiveLayoutSync();
+      }, 350);
     }
 
     if (!state.smokeMode && !state.dateWatcherTimer) {
@@ -5638,7 +5630,6 @@
             if (upEl && uptime && upEl.textContent !== uptime) {
               upEl.textContent = uptime;
             }
-            updateCardStatsDom(card, item);
           }
         }
         if (state.notifDropdownOpen && state.user?.loggedIn) {
@@ -6405,6 +6396,29 @@
       });
       state.blockedChannels = blkRes.blockedChannels || state.blockedChannels;
       updateBlockedBadge();
+
+      // v1.08 block filter toggle ON/OFF + persistence check
+      await runQuery({ skipAutoFetch: true });
+      const blockedHiddenWhenOn =
+        !state.allFilteredItems.some((it) => it && it.channelId === cid1) &&
+        !document.querySelector(`.stream-card[data-channel-id="${cid1}"]`);
+      $("blockFilterToggle")?.click();
+      await state.settingsSaveChain;
+      await runQuery({ skipAutoFetch: true });
+      const shownItemWhenOff = state.allFilteredItems.find((it) => it && it.channelId === cid1);
+      const shownCardWhenOff = document.querySelector(`.stream-card[data-channel-id="${cid1}"]`);
+      const blockedShownNormalWhenOff = Boolean(shownItemWhenOff);
+      const blockedNoExtraBadgeWhenOff = Boolean(
+        !shownCardWhenOff ||
+        (!shownCardWhenOff.textContent.includes("차단됨") && !shownCardWhenOff.classList.contains("blocked"))
+      );
+      const initWhenBlockOff = await apiCall("get_initial_state");
+      const blockTogglePersistedOff = Boolean(initWhenBlockOff?.settings?.block_filter_enabled === false);
+      $("blockFilterToggle")?.click();
+      await state.settingsSaveChain;
+      await runQuery({ skipAutoFetch: true });
+      const blockedHiddenAfterRestoreOn = !state.allFilteredItems.some((it) => it && it.channelId === cid1);
+
       openBlockedModal();
       $("clearAllBlockedBtn").click();
       const blockedConfirmOpened = !$("confirmModal").classList.contains("hidden");
@@ -6472,6 +6486,13 @@
           blockedConfirmOpened,
           blockedPreservedOnCancel,
           blockedClearedOnConfirm,
+        },
+        v108BlockFilterChecks: {
+          blockedHiddenWhenOn,
+          blockedShownNormalWhenOff,
+          blockedNoExtraBadgeWhenOff,
+          blockTogglePersistedOff,
+          blockedHiddenAfterRestoreOn,
         },
         followUiChecks: {
           notifyHiddenAtDefault,
@@ -7283,7 +7304,7 @@
       loginModalSubRemoved: !document.querySelector("#loginModal .modal-sub"),
       updateStatusHiddenBefore,
       updateStatusVisibleAfter,
-      updateStatusHasVersion: updateStatusText.includes("v1.07"),
+      updateStatusHasVersion: updateStatusText.includes("v1.08"),
       autoUpdateDefault,
       autoUpdateAfterToggle,
       linkOpenModeLabels,
@@ -7511,7 +7532,7 @@
     const notifWrapEl = $("notifBellWrap");
     const notifBetweenBlockedAndAuth = Boolean(
       notifWrapEl &&
-      notifWrapEl.previousElementSibling === $("blockedModalBtn") &&
+      notifWrapEl.previousElementSibling === $("blockedControlGroup") &&
       notifWrapEl.nextElementSibling === $("authArea")
     );
     const savedV105User = state.user;
@@ -7549,10 +7570,10 @@
       notifRows[1].dataset.channelId === (sampleCid || "test_ch_old")
     );
     const firstNotifDateText = notifRows[0]?.querySelector(".notif-item-date")?.textContent?.trim() || "";
-    const notifTimeUptimeOnly = Boolean(
+    const notifTimeStartClock = Boolean(
       firstNotifDateText &&
-      /(분|시간)$/.test(firstNotifDateText) &&
-      !/^\d{2}\.\d{2}$/.test(firstNotifDateText)
+      /^\d{2}:\d{2}$/.test(firstNotifDateText) &&
+      !firstNotifDateText.includes("시작")
     );
     $("notifBellBtn")?.click();
     const dropdownEl = $("notifDropdown");
@@ -7632,7 +7653,26 @@
       cardHeartAccentBorderPreserved,
       notifDropdownOpaque,
       notifOrderShortestFirst,
-      notifTimeUptimeOnly,
+      notifTimeStartClock,
+    };
+    const refreshBtnEl = $("refreshBtn");
+    const blockedModalBtnEl = $("blockedModalBtn");
+    const blockFilterToggleEl = $("blockFilterToggle");
+    const v108Checks = {
+      refreshIconOnly: Boolean(
+        refreshBtnEl &&
+        refreshBtnEl.querySelector("svg") &&
+        refreshBtnEl.textContent.trim() === ""
+      ),
+      blockedBtnShortLabel: Boolean(
+        blockedModalBtnEl &&
+        blockedModalBtnEl.querySelector("span:not(.pill-count)")?.textContent?.trim() === "차단"
+      ),
+      blockToggleDefaultOn: Boolean(
+        blockFilterToggleEl &&
+        blockFilterToggleEl.checked === true &&
+        state.settings.block_filter_enabled === true
+      ),
     };
 
     return {
@@ -7674,6 +7714,7 @@
       sectionClearChecks,
       v105Checks,
       v106Checks,
+      v108Checks,
     };
   };
 

@@ -27,7 +27,7 @@ import webview
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.chzzk_api import ChzzkApiClient, _parse_open_timestamp, choose_fetch_strategy
+from app.chzzk_api import KST, ChzzkApiClient, _parse_open_timestamp, choose_fetch_strategy
 from app.filter_engine import TAG_SET_METADATA, apply_filters_and_sort
 from app.live_pane_manager import LivePaneManager
 from app.login_manager import LoginManager
@@ -41,7 +41,7 @@ from app.storage import (
 )
 
 
-APP_VERSION = "v1.07"
+APP_VERSION = "v1.08"
 GITHUB_REPO = "TejavaMint/chzzk-explorer"
 GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -388,6 +388,7 @@ class Api:
         self._notif_lock = threading.Lock()
         self._live_notifications: dict[str, Any] = {"items": [], "unread": False}
         self._notif_read_keys: set[str] = set()
+        self._notif_open_meta_cache: dict[str, dict[str, Any]] = {}
         self._notif_stop_event = threading.Event()
         self._server_clock_lock = threading.Lock()
         self._server_clock_offset_ms: float | None = None
@@ -890,7 +891,12 @@ class Api:
                     needs_fetch = True
 
         blocked = self._storage.get_blocked_channels()
-        blocked_ids = set(blocked.keys())
+        block_enabled = (
+            bool(params["block_filter_enabled"])
+            if "block_filter_enabled" in params
+            else bool(self._storage.get_settings().get("block_filter_enabled", True))
+        )
+        blocked_ids = set(blocked.keys()) if block_enabled else set()
         logged_in = self._client.has_cookies()
         active_follow_filter = saved_filters["follow_filter"] if logged_in else "all"
         with self._followed_lock:
@@ -1003,36 +1009,6 @@ class Api:
         return ret_payload
 
     @staticmethod
-    def _compute_effective_total_hours(
-        base_hours: Any,
-        updated_at: Any,
-        stream_live_id: Any = 0,
-        cached_live_id: Any = 0,
-        now_ts: float | None = None,
-    ) -> int | None:
-        if base_hours is None or isinstance(base_hours, bool) or not isinstance(base_hours, (int, float)):
-            return None
-        base = max(0, int(base_hours))
-        try:
-            s_lid = int(stream_live_id or 0)
-        except (TypeError, ValueError):
-            s_lid = 0
-        try:
-            c_lid = int(cached_live_id or 0)
-        except (TypeError, ValueError):
-            c_lid = 0
-        if s_lid > 0 and c_lid > 0 and s_lid != c_lid:
-            return base
-        try:
-            upd = float(updated_at or 0.0)
-        except (TypeError, ValueError):
-            upd = 0.0
-        if upd <= 0:
-            return base
-        ref_now = time.time() if now_ts is None else float(now_ts)
-        return base + int(max(0.0, ref_now - upd) // 3600.0)
-
-    @staticmethod
     def _stats_entry_needs_refresh(
         entry: dict[str, Any] | None,
         stream_live_id: Any = 0,
@@ -1113,15 +1089,7 @@ class Api:
                 if copied.get("followerCount") is None and cached.get("followerCount") is not None:
                     copied["followerCount"] = cached["followerCount"]
                 if copied.get("totalLiveHours") is None and cached.get("totalLiveHours") is not None:
-                    base_h = cached["totalLiveHours"]
-                    copied["baseTotalLiveHours"] = base_h
-                    copied["totalLiveHours"] = cls._compute_effective_total_hours(
-                        base_h,
-                        upd_at,
-                        copied.get("liveId"),
-                        c_lid,
-                        now_ts=ref_now,
-                    )
+                    copied["totalLiveHours"] = max(0, int(cached["totalLiveHours"]))
                 out.append(copied)
             else:
                 out.append(item)
@@ -1140,8 +1108,6 @@ class Api:
                             item["followerCount"] = st["followerCount"]
                         if st.get("totalLiveHours") is not None:
                             item["totalLiveHours"] = st["totalLiveHours"]
-                        if st.get("baseTotalLiveHours") is not None:
-                            item["baseTotalLiveHours"] = st["baseTotalLiveHours"]
                         if st.get("statsUpdatedAt") is not None:
                             item["statsUpdatedAt"] = st["statsUpdatedAt"]
                         if st.get("statsLiveId") is not None:
@@ -1155,8 +1121,6 @@ class Api:
                             item["followerCount"] = st["followerCount"]
                         if st.get("totalLiveHours") is not None:
                             item["totalLiveHours"] = st["totalLiveHours"]
-                        if st.get("baseTotalLiveHours") is not None:
-                            item["baseTotalLiveHours"] = st["baseTotalLiveHours"]
                         if st.get("statsUpdatedAt") is not None:
                             item["statsUpdatedAt"] = st["statsUpdatedAt"]
                         if st.get("statsLiveId") is not None:
@@ -1201,15 +1165,12 @@ class Api:
                     "updatedAt": time.time(),
                 }
         if updated is not None:
-            stream_lid = int((self._find_stream_stats_meta([cid]).get(cid) or {}).get("liveId") or 0)
-            base_h = updated.get("totalLiveHours")
             upd_at = float(updated.get("updatedAt") or 0.0)
             c_lid = int(updated.get("liveId") or 0)
             payload = {
                 cid: {
                     "followerCount": updated.get("followerCount"),
-                    "baseTotalLiveHours": base_h,
-                    "totalLiveHours": self._compute_effective_total_hours(base_h, upd_at, stream_lid, c_lid),
+                    "totalLiveHours": updated.get("totalLiveHours"),
                     "statsUpdatedAt": upd_at,
                     "statsLiveId": c_lid,
                 }
@@ -1285,14 +1246,7 @@ class Api:
                     }
                     ui_updates[cid_s] = {
                         "followerCount": f_val,
-                        "baseTotalLiveHours": base_h,
-                        "totalLiveHours": self._compute_effective_total_hours(
-                            base_h,
-                            batch_now,
-                            s_lid,
-                            s_lid,
-                            now_ts=batch_now,
-                        ),
+                        "totalLiveHours": base_h,
                         "statsUpdatedAt": batch_now,
                         "statsLiveId": s_lid,
                     }
@@ -1363,19 +1317,11 @@ class Api:
             entry = snap.get(cid)
             s_lid = int((stream_meta.get(cid) or {}).get("liveId") or 0)
             if entry and (entry.get("followerCount") is not None or entry.get("totalLiveHours") is not None):
-                base_h = entry.get("totalLiveHours")
                 upd_at = float(entry.get("updatedAt") or 0.0)
                 c_lid = int(entry.get("liveId") or 0)
                 cached_hit[cid] = {
                     "followerCount": entry.get("followerCount"),
-                    "baseTotalLiveHours": base_h,
-                    "totalLiveHours": self._compute_effective_total_hours(
-                        base_h,
-                        upd_at,
-                        s_lid,
-                        c_lid,
-                        now_ts=now_ts,
-                    ),
+                    "totalLiveHours": entry.get("totalLiveHours"),
                     "statsUpdatedAt": upd_at,
                     "statsLiveId": c_lid,
                 }
@@ -1777,6 +1723,32 @@ class Api:
             self._live_notifications = {"items": items, "unread": False}
             return {"items": list(items), "unread": False}
 
+    def _find_cached_live_open_info(self, channel_id: str) -> dict[str, Any]:
+        cid = str(channel_id or "").strip()
+        if not cid:
+            return {}
+        with self._cache_lock:
+            sources = [entry.get("streams") or [] for entry in self._cache.values()]
+            sources.extend(self._partial_streams.values())
+            for slist in sources:
+                for item in slist:
+                    if str(item.get("channelId") or "").strip() != cid:
+                        continue
+                    open_date = str(item.get("openDate") or "").strip()
+                    raw_ots = item.get("openTimestamp")
+                    open_ts = (
+                        float(raw_ots)
+                        if isinstance(raw_ots, (int, float)) and not isinstance(raw_ots, bool)
+                        else float(_parse_open_timestamp(open_date) or 0.0)
+                    )
+                    try:
+                        lid = int(item.get("liveId") or 0)
+                    except (TypeError, ValueError):
+                        lid = 0
+                    if open_ts > 0.0 or open_date:
+                        return {"openDate": open_date, "openTimestamp": open_ts, "liveId": max(0, lid)}
+        return {}
+
     def _poll_live_notifications_once(self) -> dict[str, Any] | None:
         if not self._client.has_cookies():
             return None
@@ -1796,6 +1768,7 @@ class Api:
         live_items: list[dict[str, Any]] = []
         active_keys: set[str] = set()
         seen_cids: set[str] = set()
+        now_ts = time.time()
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
 
         for st in streams:
@@ -1808,13 +1781,57 @@ class Api:
                 continue
             seen_cids.add(cid)
             lid = int(st.get("liveId") or 0)
-            open_date = str(st.get("openDate") or "")
+            open_date = str(st.get("openDate") or "").strip()
             raw_ots = st.get("openTimestamp")
             open_ts = (
                 float(raw_ots)
                 if isinstance(raw_ots, (int, float)) and not isinstance(raw_ots, bool)
                 else float(_parse_open_timestamp(open_date) or 0.0)
             )
+            if open_ts <= 0.0 or not open_date:
+                cached_meta = self._find_cached_live_open_info(cid)
+                if cached_meta:
+                    if not open_date and cached_meta.get("openDate"):
+                        open_date = str(cached_meta["openDate"])
+                    if open_ts <= 0.0 and float(cached_meta.get("openTimestamp") or 0.0) > 0.0:
+                        open_ts = float(cached_meta["openTimestamp"])
+                    if lid <= 0 and int(cached_meta.get("liveId") or 0) > 0:
+                        lid = int(cached_meta["liveId"])
+            if open_ts <= 0.0 or not open_date:
+                with self._notif_lock:
+                    notif_meta = dict(self._notif_open_meta_cache.get(cid) or {})
+                meta_lid = int(notif_meta.get("liveId") or 0)
+                meta_fetched_at = float(notif_meta.get("fetchedAt") or 0.0)
+                cache_valid = (
+                    bool(notif_meta)
+                    and (now_ts - meta_fetched_at) < 300.0
+                    and (lid <= 0 or meta_lid in (0, lid))
+                )
+                if cache_valid:
+                    if not open_date and notif_meta.get("openDate"):
+                        open_date = str(notif_meta["openDate"])
+                    if open_ts <= 0.0 and float(notif_meta.get("openTimestamp") or 0.0) > 0.0:
+                        open_ts = float(notif_meta["openTimestamp"])
+                    if lid <= 0 and meta_lid > 0:
+                        lid = meta_lid
+                elif hasattr(self._client, "fetch_channel_live_open_info"):
+                    fetched_meta = self._client.fetch_channel_live_open_info(cid)
+                    if isinstance(fetched_meta, dict) and (fetched_meta.get("openDate") or fetched_meta.get("openTimestamp") or fetched_meta.get("liveId")):
+                        if not open_date and fetched_meta.get("openDate"):
+                            open_date = str(fetched_meta["openDate"])
+                        if open_ts <= 0.0 and float(fetched_meta.get("openTimestamp") or 0.0) > 0.0:
+                            open_ts = float(fetched_meta["openTimestamp"])
+                        if lid <= 0 and int(fetched_meta.get("liveId") or 0) > 0:
+                            lid = int(fetched_meta["liveId"])
+                        with self._notif_lock:
+                            self._notif_open_meta_cache[cid] = {
+                                "openDate": open_date,
+                                "openTimestamp": open_ts,
+                                "liveId": lid,
+                                "fetchedAt": now_ts,
+                            }
+            if open_ts > 0.0 and not open_date:
+                open_date = datetime.fromtimestamp(open_ts, tz=KST).strftime("%Y-%m-%d %H:%M:%S")
             key = self._notif_item_key(cid, lid, open_date)
             active_keys.add(key)
             live_items.append(
@@ -1832,6 +1849,10 @@ class Api:
                     "liveUrl": str(st.get("liveUrl") or f"https://chzzk.naver.com/live/{cid}"),
                 }
             )
+
+        with self._notif_lock:
+            for stale_cid in [k for k in self._notif_open_meta_cache.keys() if k not in seen_cids]:
+                del self._notif_open_meta_cache[stale_cid]
 
         # Shortest uptime first -> largest openTimestamp first; missing/0 timestamps last
         live_items.sort(
@@ -2333,7 +2354,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("blueAccentApplied") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("themeRestoredDark") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("accentRestoredGreen") is True
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.07"
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.08"
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("loginModalSubRemoved") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusHiddenBefore") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusVisibleAfter") is True
@@ -2436,7 +2457,10 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (date_ui.get("v106Checks") or {}).get("cardHeartAccentBorderPreserved") is True
             and (date_ui.get("v106Checks") or {}).get("notifDropdownOpaque") is True
             and (date_ui.get("v106Checks") or {}).get("notifOrderShortestFirst") is True
-            and (date_ui.get("v106Checks") or {}).get("notifTimeUptimeOnly") is True
+            and (date_ui.get("v106Checks") or {}).get("notifTimeStartClock") is True
+            and (date_ui.get("v108Checks") or {}).get("refreshIconOnly") is True
+            and (date_ui.get("v108Checks") or {}).get("blockedBtnShortLabel") is True
+            and (date_ui.get("v108Checks") or {}).get("blockToggleDefaultOn") is True
         )
         report["steps"]["js_query"] = js_res
         report["steps"]["rendered_cards"] = int(rendered_count or 0)
@@ -2518,6 +2542,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
         t_trunc = (live_res or {}).get("titleTruncationChecks") or {}
         ar_12 = (live_res or {}).get("aspectRatio12Checks") or {}
         b_conf = (live_res or {}).get("blockedConfirmChecks") or {}
+        b_filt = (live_res or {}).get("v108BlockFilterChecks") or {}
         touch_drag = (live_res or {}).get("touchDragChecks") or {}
         live_sess = (live_res or {}).get("liveSessionChecks") or {}
         f_sync = (live_res or {}).get("liveFollowDetectSyncChecks") or {}
@@ -2578,6 +2603,11 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and b_conf.get("blockedConfirmOpened") is True
             and b_conf.get("blockedPreservedOnCancel") is True
             and b_conf.get("blockedClearedOnConfirm") is True
+            and b_filt.get("blockedHiddenWhenOn") is True
+            and b_filt.get("blockedShownNormalWhenOff") is True
+            and b_filt.get("blockedNoExtraBadgeWhenOff") is True
+            and b_filt.get("blockTogglePersistedOff") is True
+            and b_filt.get("blockedHiddenAfterRestoreOn") is True
             and f_ui.get("notifyHiddenAtDefault") is True
             and f_ui.get("followVisibleLeftOfReload") is True
             and f_ui.get("notifyRightOfFollowLeftOfReload") is True

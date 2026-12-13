@@ -211,23 +211,29 @@ LIVE_AUTO_SETUP_JS = r"""
   const normText = (el) =>
     ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || el.textContent || '')).replace(/\s+/g, '');
 
+  const isNormalQualityButtonEl = (el) => {
+    const btn = el && typeof el.closest === 'function' ? el.closest('button') : el;
+    if (!btn) return false;
+    const t = (btn.textContent || '').replace(/\s+/g, '');
+    const tLow = t.toLowerCase();
+    return Boolean(
+      t.includes('설치없이일반화질시청') ||
+      (t.includes('설치없이') && t.includes('일반화질')) ||
+      (tLow.includes('without') && tLow.includes('install')) ||
+      tLow.includes('standardquality') ||
+      tLow.includes('normalquality') ||
+      tLow.includes('watchinstandard') ||
+      tLow.includes('watchinnormal')
+    );
+  };
+
   const findNormalQualityBtn = () => {
     const scopeBtns = document.querySelectorAll(
-      '#live_player_layout button, .pzp button, [class*="live_information"] button, [role="dialog"] button'
+      'main button, [class*="_dimmed_"] button, [class*="_layer_"] button, [class*="_player_"] button, #live_player_layout button, .pzp button, [class*="live_information"] button, [role="dialog"] button'
     );
     for (let i = 0; i < scopeBtns.length; i++) {
       const b = scopeBtns[i];
-      const t = (b.textContent || '').replace(/\s+/g, '');
-      const tLow = t.toLowerCase();
-      const matched =
-        t.includes('설치없이일반화질시청') ||
-        (t.includes('설치없이') && t.includes('일반화질')) ||
-        (tLow.includes('without') && tLow.includes('install')) ||
-        tLow.includes('standardquality') ||
-        tLow.includes('normalquality') ||
-        tLow.includes('watchinstandard') ||
-        tLow.includes('watchinnormal');
-      if (matched && isVisible(b)) return b;
+      if (isNormalQualityButtonEl(b) && isVisible(b)) return b;
     }
     return null;
   };
@@ -260,6 +266,7 @@ LIVE_AUTO_SETUP_JS = r"""
     window.__chzzkAutoLiveToken = token;
     window.__chzzkAutoLiveState = {
       normalClicked: false,
+      normalClicks: 0,
       wideClicks: 0,
       unmuteClicks: 0,
       stoppedReason: '',
@@ -294,6 +301,9 @@ LIVE_AUTO_SETUP_JS = r"""
     const onUserInput = (ev) => {
       if (ev && ev.isTrusted) {
         if (Date.now() - startedAt < 250) return;
+        if (ev.type === 'pointerdown' && isNormalQualityButtonEl(ev.target)) {
+          return;
+        }
         userInteracted = true;
         stop('user_interacted');
       }
@@ -307,12 +317,13 @@ LIVE_AUTO_SETUP_JS = r"""
       const now = Date.now();
       if (now - startedAt > 45000) { stop('timeout'); return; }
 
-      // 1. Click "설치없이 일반 화질 시청" (or English equivalent) if visible
+      // 1. Click "설치없이 일반 화질 시청" (or English equivalent) if visible (allow bounded retries during React hydration)
       const normalBtn = findNormalQualityBtn();
       const normalPromptVisible = Boolean(normalBtn);
-      if (normalBtn && !window.__chzzkAutoLiveState.normalClicked && now - lastNormalTs >= 300) {
+      if (normalBtn && (window.__chzzkAutoLiveState.normalClicks || 0) < 4 && now - lastNormalTs >= 1000) {
         normalBtn.click();
         window.__chzzkAutoLiveState.normalClicked = true;
+        window.__chzzkAutoLiveState.normalClicks = (window.__chzzkAutoLiveState.normalClicks || 0) + 1;
         lastNormalTs = now;
         stableSince = 0;
         return;
@@ -405,14 +416,14 @@ LIVE_AUTO_SETUP_JS = r"""
             labelLow.includes('wideview') ||
             labelLow.includes('theater');
           const isWideState =
-            headerHidden ||
-            (!isNotWideBtn &&
-              (label.includes('좁은화면') ||
-                label.includes('기본화면') ||
-                labelLow.includes('narrow') ||
-                labelLow.includes('default') ||
-                labelLow.includes('normal') ||
-                labelLow.includes('exitwide')));
+            !isNotWideBtn &&
+            (headerHidden ||
+              label.includes('좁은화면') ||
+              label.includes('기본화면') ||
+              labelLow.includes('narrow') ||
+              labelLow.includes('default') ||
+              labelLow.includes('normal') ||
+              labelLow.includes('exitwide'));
           if (isWideState) {
             isWide = true;
           } else if (isNotWideBtn && now - lastWideTs >= 450 && window.__chzzkAutoLiveState.wideClicks < 6) {
@@ -981,17 +992,21 @@ LIVE_LATENCY_MONITOR_JS = r"""
   let lastPostedSig = '';
   let lastPostedAt = 0;
   const latWindow = [];
+  const seekHookedVideos = typeof WeakSet === 'function' ? new WeakSet() : null;
+  const id3Decoder = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
 
-  const getServerNowMs = () => {
+  const getClockOffsetMs = () => {
     const cfgOff = Number(window.__chzzkLatencyConfig?.serverClockOffsetMs);
     if (Number.isFinite(cfgOff) && Math.abs(cfgOff) < 86400000) {
-      return Date.now() + cfgOff;
+      return cfgOff;
     }
     if (typeof localClockOffsetMs === 'number' && Number.isFinite(localClockOffsetMs)) {
-      return Date.now() + localClockOffsetMs;
+      return localClockOffsetMs;
     }
-    return Date.now();
+    return 0;
   };
+
+  const getServerNowMs = () => Date.now() + getClockOffsetMs();
 
   // Fallback client-side clock sync if backend offset was not injected yet
   if (
@@ -1004,7 +1019,7 @@ LIVE_LATENCY_MONITOR_JS = r"""
         .then((r) => (r && r.ok ? r.json() : null))
         .then((d) => {
           const t1 = Date.now();
-          const st = Number(d?.content?.serverTimestamp);
+          const st = Number(d?.serverTimestamp ?? d?.content?.serverTimestamp);
           if (Number.isFinite(st) && st > 1e12) {
             localClockOffsetMs = st - (t0 + t1) * 0.5;
           }
@@ -1053,10 +1068,28 @@ LIVE_LATENCY_MONITOR_JS = r"""
     }
   };
 
+  const decodeCueText = (cue) => {
+    if (!cue) return '';
+    const valData = cue.value ? cue.value.data : null;
+    if (valData) {
+      try {
+        if (valData instanceof ArrayBuffer && id3Decoder) {
+          return id3Decoder.decode(new Uint8Array(valData));
+        }
+        if (ArrayBuffer.isView(valData) && id3Decoder) {
+          return id3Decoder.decode(valData);
+        }
+      } catch {}
+      if (typeof valData === 'string') return valData;
+    }
+    return String(cue.text || '');
+  };
+
   const readIngestTimestampFromTracks = (v) => {
     if (!v || !v.textTracks) return null;
     try {
       let bestUtcMs = null;
+      let matchedCueStart = null;
       for (let i = 0; i < v.textTracks.length; i++) {
         const track = v.textTracks[i];
         if (!track) continue;
@@ -1071,16 +1104,25 @@ LIVE_LATENCY_MONITOR_JS = r"""
         if (!active || !active.length) continue;
         for (let j = active.length - 1; j >= 0; j--) {
           const cue = active[j];
-          const rawText = String(cue?.text || cue?.value?.data || '');
+          const valInfo = String(cue?.value?.info || '').toLowerCase();
+          const rawText = decodeCueText(cue);
           if (!rawText) continue;
-          if (!rawText.includes('ingest-utc') && !metaHint.includes('nmss')) {
+          if (
+            !rawText.includes('ingest-utc') &&
+            !rawText.includes('current-utc') &&
+            !metaHint.includes('nmss') &&
+            !valInfo.includes('nmss')
+          ) {
             continue;
           }
-          const m = rawText.match(/ingest-utc["']?\s*[:=]\s*["']?([0-9.]{10,16})/i);
+          const m =
+            rawText.match(/ingest-utc["']?\s*[:=]\s*["']?([0-9.]{10,16})/i) ||
+            rawText.match(/current-utc["']?\s*[:=]\s*["']?([0-9.]{10,16})/i);
           if (m) {
             const num = Number(m[1]);
             if (Number.isFinite(num) && num > 1e9) {
               bestUtcMs = num > 1e12 ? num : num * 1000;
+              matchedCueStart = Number(cue?.startTime);
               break;
             }
           }
@@ -1089,6 +1131,7 @@ LIVE_LATENCY_MONITOR_JS = r"""
             const parsed = Date.parse(isoM[1]);
             if (Number.isFinite(parsed) && parsed > 1e12) {
               bestUtcMs = parsed;
+              matchedCueStart = Number(cue?.startTime);
               break;
             }
           }
@@ -1096,8 +1139,13 @@ LIVE_LATENCY_MONITOR_JS = r"""
         if (bestUtcMs !== null) break;
       }
       if (bestUtcMs !== null) {
-        const diffSec = (getServerNowMs() - bestUtcMs) / 1000;
-        if (Number.isFinite(diffSec) && diffSec >= 0 && diffSec < 300) {
+        const cueElapsedMs = (Number.isFinite(v.currentTime) && Number.isFinite(matchedCueStart))
+          ? Math.max(-2000, Math.min(10000, (v.currentTime - matchedCueStart) * 1000))
+          : 0;
+        const playbackUtcMs = bestUtcMs + cueElapsedMs;
+        let diffSec = (getServerNowMs() - playbackUtcMs) / 1000;
+        if (Number.isFinite(diffSec) && diffSec >= -1.5 && diffSec < 300) {
+          if (diffSec < 0) diffSec = 0;
           return diffSec;
         }
       }
@@ -1106,6 +1154,12 @@ LIVE_LATENCY_MONITOR_JS = r"""
   };
 
   const smoothLatencySample = (v, rawSec) => {
+    if (v && seekHookedVideos && !seekHookedVideos.has(v)) {
+      seekHookedVideos.add(v);
+      try {
+        v.addEventListener('seeked', () => { latWindow.length = 0; });
+      } catch {}
+    }
     if (v !== lastTrackedVideo) {
       lastTrackedVideo = v;
       latWindow.length = 0;
@@ -1113,10 +1167,46 @@ LIVE_LATENCY_MONITOR_JS = r"""
     if (typeof rawSec !== 'number' || !Number.isFinite(rawSec)) {
       return null;
     }
+    if (latWindow.length > 0 && Math.abs(rawSec - latWindow[latWindow.length - 1]) >= 2.5) {
+      latWindow.length = 0;
+    }
     latWindow.push(rawSec);
     if (latWindow.length > 3) latWindow.shift();
     const sorted = latWindow.slice().sort((a, b) => a - b);
     return sorted[Math.floor(sorted.length / 2)];
+  };
+
+  const extractPlayerPdtMs = () => {
+    try {
+      if (typeof window.__getPlayerPdt !== 'function') return null;
+      const pdtObj = window.__getPlayerPdt();
+      const rawPdt = typeof pdtObj === 'number'
+        ? pdtObj
+        : (pdtObj && typeof pdtObj.metadataCurrentUTC === 'number'
+            ? pdtObj.metadataCurrentUTC
+            : (pdtObj && typeof pdtObj.pdt === 'number' ? pdtObj.pdt : null));
+      if (typeof rawPdt === 'number' && Number.isFinite(rawPdt) && rawPdt > 1e9) {
+        return rawPdt > 1e12 ? rawPdt : rawPdt * 1000;
+      }
+    } catch {}
+    return null;
+  };
+
+  const compensateRawLatency = (rawMs, pdtMs) => {
+    if (typeof rawMs !== 'number' || !Number.isFinite(rawMs)) return null;
+    const rawSec = rawMs / 1000;
+    const offMs = getClockOffsetMs();
+    let chosenSec = (rawMs + offMs) / 1000;
+    if (Math.abs(offMs) > 250 && typeof pdtMs === 'number') {
+      const pdtServerSec = (getServerNowMs() - pdtMs) / 1000;
+      if (Math.abs(rawSec - pdtServerSec) < Math.abs(chosenSec - pdtServerSec)) {
+        chosenSec = rawSec;
+      }
+    }
+    if (Number.isFinite(chosenSec) && chosenSec >= -1.5 && chosenSec < 300) {
+      return chosenSec < 0 ? 0 : chosenSec;
+    }
+    return null;
   };
 
   const readMetrics = () => {
@@ -1140,7 +1230,15 @@ LIVE_LATENCY_MONITOR_JS = r"""
       };
     }
 
-    // 1. Primary: window.__getLiveInfo() (read metadata even if latency calc throws on ABR)
+    let cachedPdtMs = undefined;
+    const getLazyPdtMs = () => {
+      if (cachedPdtMs === undefined) {
+        cachedPdtMs = extractPlayerPdtMs();
+      }
+      return cachedPdtMs;
+    };
+
+    // 1. Primary: window.__getLiveInfo() compensated with CHZZK server clock offset
     try {
       if (typeof window.__getLiveInfo === 'function') {
         const info = window.__getLiveInfo();
@@ -1148,9 +1246,12 @@ LIVE_LATENCY_MONITOR_JS = r"""
           resolution = String(info.resolution || '');
           fps = info.fps !== undefined && info.fps !== null ? String(info.fps) : '';
           bitrate = typeof info.bitrate === 'number' && Number.isFinite(info.bitrate) ? info.bitrate : null;
-          if (typeof info.latency === 'number' && Number.isFinite(info.latency) && info.latency >= 0 && info.latency < 300000) {
-            latencySec = info.latency / 1000;
-            source = 'liveInfo';
+          if (typeof info.latency === 'number' && Number.isFinite(info.latency) && info.latency >= -2000 && info.latency < 300000) {
+            const sec = compensateRawLatency(info.latency, Math.abs(getClockOffsetMs()) > 250 ? getLazyPdtMs() : null);
+            if (typeof sec === 'number') {
+              latencySec = sec;
+              source = 'liveInfo';
+            }
           }
         }
       }
@@ -1161,9 +1262,10 @@ LIVE_LATENCY_MONITOR_JS = r"""
       try {
         if (v.srcObject && typeof v.srcObject._getLiveLatency === 'function') {
           const rawLat = v.srcObject._getLiveLatency();
-          if (typeof rawLat === 'number' && Number.isFinite(rawLat) && rawLat >= 0) {
-            const sec = rawLat > 120 ? rawLat / 1000 : rawLat;
-            if (sec >= 0 && sec < 300) {
+          if (typeof rawLat === 'number' && Number.isFinite(rawLat) && rawLat >= -2) {
+            const rawMs = rawLat > 120 ? rawLat : rawLat * 1000;
+            const sec = compensateRawLatency(rawMs, Math.abs(getClockOffsetMs()) > 250 ? getLazyPdtMs() : null);
+            if (typeof sec === 'number') {
               latencySec = sec;
               source = 'liveInfo';
             }
@@ -1193,12 +1295,11 @@ LIVE_LATENCY_MONITOR_JS = r"""
     if (latencySec === null) {
       try {
         if (typeof window.__getPlayerPdt === 'function') {
-          const pdtObj = window.__getPlayerPdt();
-          const rawPdt = typeof pdtObj === 'number' ? pdtObj : (pdtObj && typeof pdtObj.pdt === 'number' ? pdtObj.pdt : null);
-          if (typeof rawPdt === 'number' && rawPdt > 1e9) {
-            const pdtMs = rawPdt > 1e12 ? rawPdt : rawPdt * 1000;
-            const diff = (getServerNowMs() - pdtMs) / 1000;
-            if (Number.isFinite(diff) && diff >= 0 && diff < 300) {
+          const pdtMs = extractPlayerPdtMs();
+          if (typeof pdtMs === 'number' && pdtMs > 1e12) {
+            let diff = (getServerNowMs() - pdtMs) / 1000;
+            if (Number.isFinite(diff) && diff >= -1.5 && diff < 300) {
+              if (diff < 0) diff = 0;
               latencySec = diff;
               source = 'pdt';
             }
@@ -1264,6 +1365,7 @@ LIVE_LATENCY_MONITOR_JS = r"""
       smoothTimer = null;
     }
     catchingUp = false;
+    latWindow.length = 0;
     const v = getActiveVideo();
     if (v && v.playbackRate !== 1) {
       try { v.playbackRate = 1.0; } catch {}
@@ -1304,20 +1406,19 @@ LIVE_LATENCY_MONITOR_JS = r"""
         const edge = Math.max(bufEnd, seekEnd);
         if (edge - v.currentTime > 1.0) {
           v.currentTime = Math.max(v.currentTime, edge - 0.6);
+          latWindow.length = 0;
           jumped = true;
         }
       } catch {}
       const clickedLive = !jumped ? clickChzzkLiveBtn() : false;
       const metricsAfter = readMetrics();
-      if (!jumped && !clickedLive && typeof metricsAfter.latencySec === 'number' && metricsAfter.latencySec >= 6.0) {
-        const nowMs = Date.now();
-        if (nowMs - reloadRequestedAt >= 15000) {
-          reloadRequestedAt = nowMs;
-          try {
-            window.chrome?.webview?.postMessage(JSON.stringify({ type: 'chzzk_latency_reload_needed', channelId }));
-          } catch {}
-        }
-      } else if (!jumped && typeof metricsAfter.latencySec === 'number' && metricsAfter.latencySec >= 8.0 && (metricsAfter.bufferSec ?? 0) < 1.0) {
+      const bufAfter = metricsAfter.bufferSec ?? 0;
+      if (
+        !jumped &&
+        typeof metricsAfter.latencySec === 'number' &&
+        bufAfter < 1.5 &&
+        ((!clickedLive && metricsAfter.latencySec >= 10.0) || metricsAfter.latencySec >= 12.0)
+      ) {
         const nowMs = Date.now();
         if (nowMs - reloadRequestedAt >= 15000) {
           reloadRequestedAt = nowMs;
@@ -1341,8 +1442,8 @@ LIVE_LATENCY_MONITOR_JS = r"""
       return { ok: false, mode: 'smooth' };
     }
     const alreadyAtEdge =
-      (typeof initLat === 'number' && initLat <= 1.15) ||
-      (initBuf !== null && initBuf <= 0.70 && (initLat === null || initLat < 4.5));
+      (typeof initLat === 'number' && initLat <= 2.0) ||
+      (initBuf !== null && initBuf <= 0.85 && (initLat === null || initLat < 6.0));
     if (alreadyAtEdge) {
       postStats(initialMetrics);
       return { ok: true, mode: 'smooth', speed, alreadyLive: true };
@@ -1398,10 +1499,10 @@ LIVE_LATENCY_MONITOR_JS = r"""
         lastImprovedAt = nowMs;
       }
 
-      const caughtByLat = typeof lat === 'number' && lat <= 1.15;
-      const caughtByBuf = buf !== null && buf <= 0.70 && (lat === null || lat < 4.5);
-      const bufferTooLow = buf !== null && buf <= 0.48;
-      const stalledAtFloor = (nowMs - smoothStartedAt > 4500) && (nowMs - lastImprovedAt > 6000);
+      const caughtByLat = typeof lat === 'number' && lat <= 2.0;
+      const caughtByBuf = buf !== null && buf <= 0.85 && (lat === null || lat < 6.0);
+      const bufferTooLow = buf !== null && buf <= 0.55;
+      const stalledAtFloor = (nowMs - smoothStartedAt > 4000) && (nowMs - lastImprovedAt > 4500);
       if (caughtByLat || caughtByBuf || bufferTooLow || stalledAtFloor) {
         stopSmooth();
         postStats(readMetrics());
@@ -1433,6 +1534,7 @@ LIVE_LATENCY_MONITOR_JS = r"""
     const cfg = window.__chzzkLatencyConfig || {};
     const autoEnabled = Boolean(cfg.autoEnabled);
     const threshold = Math.max(5, Math.min(20, Number(cfg.autoThreshold || 10)));
+    const smoothHasBuffer = cfg.mode !== 'smooth' || metrics.bufferSec === null || metrics.bufferSec >= 1.0;
     if (
       autoEnabled &&
       Date.now() - startedAt >= 5000 &&
@@ -1440,6 +1542,7 @@ LIVE_LATENCY_MONITOR_JS = r"""
       !metrics.v.paused &&
       metrics.v.readyState >= 2 &&
       !catchingUp &&
+      smoothHasBuffer &&
       typeof metrics.latencySec === 'number' &&
       metrics.latencySec >= threshold
     ) {

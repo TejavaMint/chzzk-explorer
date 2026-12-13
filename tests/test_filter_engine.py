@@ -686,7 +686,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
             self.assertEqual([x["liveId"] for x in fetched], [1, 2, 3, 4])
 
     def test_settings_persistence_and_browser_launch_helpers(self) -> None:
-        self.assertEqual(APP_VERSION, "v1.07")
+        self.assertEqual(APP_VERSION, "v1.08")
         free_port = _find_free_local_port()
         self.assertTrue(1 <= free_port <= 65535)
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -709,6 +709,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "auto_latency_threshold": 10,
                     "auto_disable_follow_notification": False,
                     "hide_chat_ranking": False,
+                    "block_filter_enabled": True,
                 },
             )
 
@@ -728,6 +729,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "auto_latency_threshold": 15,
                     "auto_disable_follow_notification": True,
                     "hide_chat_ranking": True,
+                    "block_filter_enabled": False,
                 }
             )
             self.assertEqual(
@@ -747,6 +749,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "auto_latency_threshold": 15,
                     "auto_disable_follow_notification": True,
                     "hide_chat_ranking": True,
+                    "block_filter_enabled": False,
                 },
             )
 
@@ -778,6 +781,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "auto_latency_threshold": 5,
                     "auto_disable_follow_notification": True,
                     "hide_chat_ranking": True,
+                    "block_filter_enabled": False,
                 },
             )
 
@@ -802,6 +806,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "auto_latency_threshold": 5,
                     "auto_disable_follow_notification": True,
                     "hide_chat_ranking": True,
+                    "block_filter_enabled": False,
                 },
             )
 
@@ -1729,7 +1734,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
         self.assertIn("__getPlayerPdt", LIVE_LATENCY_MONITOR_JS)
         self.assertIn("buffered.end", LIVE_LATENCY_MONITOR_JS)
         self.assertIn("preservesPitch", LIVE_LATENCY_MONITOR_JS)
-        self.assertIn("lat <= 1.15", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("lat <= 2.0", LIVE_LATENCY_MONITOR_JS)
         self.assertNotIn("lat <= 3.5", LIVE_LATENCY_MONITOR_JS)
 
         lat_ev = threading.Event()
@@ -2129,13 +2134,13 @@ class NormalizeAndStorageTests(unittest.TestCase):
             api = Api(storage=storage, smoke_mode=False)
 
             newer_payload = {
-                "tag_name": "v1.08",
-                "name": "CHZZK Explorer v1.08",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.08",
+                "tag_name": "v1.09",
+                "name": "CHZZK Explorer v1.09",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.09",
                 "assets": [
                     {
                         "name": "ChzzkExplorer.exe",
-                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.08/ChzzkExplorer.exe",
+                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.09/ChzzkExplorer.exe",
                     }
                 ],
             }
@@ -2143,12 +2148,12 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 upd = api.check_for_updates()
             self.assertTrue(upd["ok"])
             self.assertTrue(upd["hasUpdate"])
-            self.assertEqual(upd["latestVersion"], "v1.08")
+            self.assertEqual(upd["latestVersion"], "v1.09")
             self.assertTrue(upd["downloadUrl"].endswith("/ChzzkExplorer.exe"))
 
             same_payload = {
-                "tag_name": "v1.07",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.07",
+                "tag_name": "v1.08",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.08",
                 "assets": [],
             }
             with patch("app.main.requests.get", return_value=_MockResp(200, same_payload)):
@@ -2350,12 +2355,12 @@ class V105FeatureTests(unittest.TestCase):
                 },
                 now_ts=t0,
             )
-            snap_fresh = storage.get_channel_stats_snapshot(now_ts=t0 + 3600.0)
+            snap_fresh = storage.get_channel_stats_snapshot(now_ts=t0 + 1800.0)
             self.assertEqual(snap_fresh["ch_a"]["followerCount"], 174248)
             self.assertEqual(snap_fresh["ch_a"]["totalLiveHours"], 1234)
 
-            # 6 hours + 1 second later => expired
-            snap_expired = storage.get_channel_stats_snapshot(now_ts=t0 + 21601.0)
+            # 1 hour + 1 second later => expired
+            snap_expired = storage.get_channel_stats_snapshot(now_ts=t0 + 3601.0)
             self.assertEqual(snap_expired, {})
 
             # ±1 follower delta persists cleanly
@@ -2437,10 +2442,10 @@ class V105FeatureTests(unittest.TestCase):
 
             api = Api(storage=storage, smoke_mode=True)
 
-            # 2. +1h per elapsed hour when liveId matches; restart (liveId change) bypasses 6h TTL
-            self.assertEqual(api._compute_effective_total_hours(50, t0, 9001, 9001, now_ts=t0 + 7205.0), 52)
-            self.assertEqual(api._compute_effective_total_hours(50, t0, 9002, 9001, now_ts=t0 + 7205.0), 50)
-            self.assertFalse(api._stats_entry_needs_refresh(reloaded_stats, 9001, now_ts=t0 + 3600.0))
+            # 2. 1h TTL check; restart (liveId change) bypasses 1h TTL (no uptime hour-increment logic)
+            self.assertFalse(hasattr(api, "_compute_effective_total_hours"))
+            self.assertFalse(api._stats_entry_needs_refresh(reloaded_stats, 9001, now_ts=t0 + 1800.0))
+            self.assertTrue(api._stats_entry_needs_refresh(reloaded_stats, 9001, now_ts=t0 + 3601.0))
             self.assertTrue(api._stats_entry_needs_refresh(reloaded_stats, 9002, now_ts=t0 + 60.0))
 
             # ±1 follower delta updates storage + in-memory cache + preserves liveId
@@ -2636,6 +2641,142 @@ class V105FeatureTests(unittest.TestCase):
         self.assertTrue(lat_done.wait(timeout=2.0))
         self.assertLessEqual(len(lat_calls), 2)
         self.assertEqual(lat_calls[-1], (0, "ch_lat_dedup", 2.5))
+
+    def test_v108_notifications_latency_block_toggle_and_live_autosetup(self) -> None:
+        from app.chzzk_api import FOLLOWINGS_LIVE_URL, FOLLOWINGS_LIVES_URL
+        from app.main import Api
+        from app.storage import CHANNEL_STATS_TTL_SECONDS, AppStorage
+
+        # 1. 1h stats cache constant
+        self.assertEqual(CHANNEL_STATS_TTL_SECONDS, 3600)
+
+        # 2. Top-level serverTimestamp parsing & min-RTT selection
+        c = ChzzkApiClient(timeout=5.0)
+        samples_iter = iter([
+            {"serverTimestamp": 1_797_150_879_061},
+            {"content": {"serverTimestamp": 1_797_150_879_062}},
+            {"serverTimestamp": 1_797_150_879_063},
+        ])
+        c._get_json = lambda _u: next(samples_iter)  # type: ignore[method-assign]
+        off = c.fetch_server_clock_offset_ms()
+        self.assertIsInstance(off, float)
+
+        # 3. fetch_following_live_streams prioritizes following-lives?sortType=LATEST & parses liveOpenDate
+        class _FakeResp:
+            def __init__(self, payload: dict[str, Any]) -> None:
+                self.status_code = 200
+                self.ok = True
+                self.text = "1"
+                self._payload = payload
+
+            def json(self) -> dict[str, Any]:
+                return self._payload
+
+        seen_calls: list[tuple[str, Any]] = []
+
+        class _FakeSess:
+            def get(self, url: str, params: Any = None, **_kw: Any) -> _FakeResp:
+                seen_calls.append((url, params))
+                if url == FOLLOWINGS_LIVES_URL:
+                    return _FakeResp(
+                        {
+                            "content": {
+                                "followingList": [
+                                    {
+                                        "channel": {"channelId": "c_late", "channelName": "최근방송", "openLive": True},
+                                        "liveInfo": {
+                                            "liveId": 102,
+                                            "liveTitle": "나중에 켠 방송",
+                                            "liveOpenDate": "2026-12-13 16:00:00",
+                                        },
+                                        "notification": True,
+                                    },
+                                    {
+                                        "channel": {"channelId": "c_early", "channelName": "이전방송", "openLive": True},
+                                        "liveInfo": {
+                                            "liveId": 101,
+                                            "liveTitle": "먼저 켠 방송",
+                                            "openDate": "2026-12-13 14:00:00",
+                                        },
+                                        "notification": True,
+                                    },
+                                ]
+                            }
+                        }
+                    )
+                return _FakeResp({"content": {"followingList": []}})
+
+        c.set_cookies("aut", "ses")
+        c.session = _FakeSess()  # type: ignore[assignment]
+        fl_res = c.fetch_following_live_streams()
+        self.assertTrue(fl_res["ok"])
+        self.assertEqual(seen_calls[0], (FOLLOWINGS_LIVES_URL, {"sortType": "LATEST"}))
+        self.assertNotIn(FOLLOWINGS_LIVE_URL, [u for u, _p in seen_calls])
+        self.assertEqual([s["channelId"] for s in fl_res["streams"]], ["c_late", "c_early"])
+        self.assertGreater(fl_res["streams"][0]["openTimestamp"], fl_res["streams"][1]["openTimestamp"])
+
+        # 4. _poll_live_notifications_once enriches missing openDate via live-detail fallback and sorts newest first
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = Path(tmpdir) / "config.json"
+            storage = AppStorage(config_path=cfg)
+            api = Api(storage=storage, smoke_mode=True)
+
+            class _EnrichStubClient:
+                def has_cookies(self) -> bool:
+                    return True
+
+                def fetch_followed_channel_ids(self) -> dict[str, Any]:
+                    return {"ok": True, "loggedIn": True, "channelIds": ["c_old", "c_new"], "notificationMap": {"c_old": True, "c_new": True}}
+
+                def fetch_following_live_streams(self) -> dict[str, Any]:
+                    return {
+                        "ok": True,
+                        "loggedIn": True,
+                        "streams": [
+                            {"channelId": "c_old", "channelName": "올드", "liveId": 1, "openDate": "", "openTimestamp": 0.0, "notification": True},
+                            {"channelId": "c_new", "channelName": "뉴", "liveId": 2, "openDate": "", "openTimestamp": 0.0, "notification": True},
+                        ],
+                    }
+
+                def fetch_channel_live_open_info(self, cid: str) -> dict[str, Any]:
+                    if cid == "c_new":
+                        return {"channelId": cid, "liveId": 2, "openDate": "2026-12-13 17:10:00", "openTimestamp": 1797235800.0}
+                    return {"channelId": cid, "liveId": 1, "openDate": "2026-12-13 15:10:00", "openTimestamp": 1797228600.0}
+
+            api._client = _EnrichStubClient()  # type: ignore[assignment]
+            poll_out = api._poll_live_notifications_once()
+            self.assertIsNotNone(poll_out)
+            self.assertEqual([it["channelId"] for it in poll_out["items"]], ["c_new", "c_old"])
+            self.assertEqual(poll_out["items"][0]["openDate"], "2026-12-13 17:10:00")
+
+            # 5. block_filter_enabled toggles blocked channels on/off in Api.query_lives()
+            api.block_channel({"channelId": "ch_blk", "channelName": "차단대상"})
+            api._cache["all"] = {
+                "streams": [
+                    {"channelId": "ch_blk", "channelName": "차단대상", "liveTitle": "블록됨", "concurrentUserCount": 200, "tags": []},
+                    {"channelId": "ch_ok", "channelName": "정상", "liveTitle": "보임", "concurrentUserCount": 100, "tags": []},
+                ],
+                "covered_min": None,
+                "covered_max": None,
+                "covered_max_uptime": None,
+                "fetched": True,
+                "fetched_at": time.time(),
+                "last_updated": "17:00:00",
+            }
+            q_on = api.query_lives({"block_filter_enabled": True})
+            self.assertEqual([x["channelId"] for x in q_on["items"]], ["ch_ok"])
+            q_off = api.query_lives({"block_filter_enabled": False})
+            self.assertEqual([x["channelId"] for x in q_off["items"]], ["ch_blk", "ch_ok"])
+
+        # 6. Auto-setup & latency JS safeguards
+        self.assertIn('[class*="_dimmed_"] button', LIVE_AUTO_SETUP_JS)
+        self.assertIn('[class*="_layer_"] button', LIVE_AUTO_SETUP_JS)
+        self.assertIn("isNormalQualityButtonEl", LIVE_AUTO_SETUP_JS)
+        self.assertIn("!isNotWideBtn", LIVE_AUTO_SETUP_JS)
+        self.assertIn("d?.serverTimestamp ?? d?.content?.serverTimestamp", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("TextDecoder", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("compensateRawLatency", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("seeked", LIVE_LATENCY_MONITOR_JS)
 
 
 class LiveApiSmokeTests(unittest.TestCase):
