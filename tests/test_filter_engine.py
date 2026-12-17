@@ -61,12 +61,7 @@ from app.main import (
     merge_popular_cache_entries,
     parse_version_tuple,
 )
-from app.storage import (
-    AppStorage,
-    compute_preset_date,
-    compute_preset_date_range,
-    rollover_first_broadcast_filters,
-)
+from app.storage import AppStorage
 
 
 def _make_sample_streams() -> list[dict]:
@@ -307,28 +302,32 @@ class FilterEngineTests(unittest.TestCase):
 
     def test_first_broadcast_date_filter(self) -> None:
         streams = _make_sample_streams()
+        # With today_kst = 2026-12-05:
+        # 101 (2026-12-05) -> 1일차
+        # 103 (2026-11-20) -> 16일차
+        # 102 (2024-06-15) -> 904일차
+        # 104 ("") -> excluded when filter active
+        ref_today = date(2026, 12, 5)
 
-        # Start only (excludes missing firstBroadcastDate)
-        from_nov = apply_filters_and_sort(streams, first_broadcast_start="2026-11-20")
-        self.assertEqual({s["liveId"] for s in from_nov}, {101, 103})
+        min_10 = apply_filters_and_sort(streams, first_broadcast_min_days=10, today_kst=ref_today)
+        self.assertEqual({s["liveId"] for s in min_10}, {102, 103})
 
-        # End only (inclusive boundary)
-        until_nov = apply_filters_and_sort(streams, first_broadcast_end="2026-11-20")
-        self.assertEqual({s["liveId"] for s in until_nov}, {102, 103})
+        max_30 = apply_filters_and_sort(streams, first_broadcast_max_days=30, today_kst=ref_today)
+        self.assertEqual({s["liveId"] for s in max_30}, {101, 103})
 
-        # Both start and end
-        exact_day = apply_filters_and_sort(
+        day_one = apply_filters_and_sort(
             streams,
-            first_broadcast_start="2026-12-05",
-            first_broadcast_end="2026-12-05",
+            first_broadcast_min_days=1,
+            first_broadcast_max_days=1,
+            today_kst=ref_today,
         )
-        self.assertEqual([s["liveId"] for s in exact_day], [101])
+        self.assertEqual([s["liveId"] for s in day_one], [101])
 
-        # Inverted range returns empty
         inverted = apply_filters_and_sort(
             streams,
-            first_broadcast_start="2026-12-10",
-            first_broadcast_end="2026-12-01",
+            first_broadcast_min_days=30,
+            first_broadcast_max_days=7,
+            today_kst=ref_today,
         )
         self.assertEqual(inverted, [])
 
@@ -432,11 +431,8 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "include_tag_sets": ["virtual", "male", "custom", "invalid_key", "cam", "virtual"],
                     "exclude_tag_sets": ["virtual", "male", "female", "custom", "unknown"],
                     "sort_by": "oldest",
-                    "first_broadcast_preset": "week",
-                    "first_broadcast_detail": True,
-                    "first_broadcast_start": "2026-11-28",
-                    "first_broadcast_end": "2026-12-05",
-                    "first_broadcast_end_tracks_today": True,
+                    "first_broadcast_min_days": 3,
+                    "first_broadcast_max_days": 30,
                     "uptime_preset": "30m",
                     "uptime_min_minutes": 0,
                     "uptime_max_minutes": 30,
@@ -458,11 +454,8 @@ class NormalizeAndStorageTests(unittest.TestCase):
             self.assertEqual(s2.get_filters()["include_tag_sets"], ["virtual", "male", "custom", "cam"])
             self.assertEqual(s2.get_filters()["exclude_tag_sets"], ["virtual", "male", "female", "custom"])
             self.assertEqual(s2.get_filters()["sort_by"], "oldest")
-            self.assertEqual(s2.get_filters()["first_broadcast_preset"], "week")
-            self.assertTrue(s2.get_filters()["first_broadcast_detail"])
-            self.assertEqual(s2.get_filters()["first_broadcast_start"], "2026-11-28")
-            self.assertEqual(s2.get_filters()["first_broadcast_end"], "2026-12-05")
-            self.assertTrue(s2.get_filters()["first_broadcast_end_tracks_today"])
+            self.assertEqual(s2.get_filters()["first_broadcast_min_days"], 3)
+            self.assertEqual(s2.get_filters()["first_broadcast_max_days"], 30)
             self.assertEqual(s2.get_filters()["uptime_preset"], "30m")
             self.assertEqual(s2.get_filters()["uptime_min_minutes"], 0)
             self.assertEqual(s2.get_filters()["uptime_max_minutes"], 30)
@@ -510,51 +503,33 @@ class NormalizeAndStorageTests(unittest.TestCase):
             reloaded = AppStorage(config_path=cfg)
             self.assertEqual(reloaded.get_filters()["max_viewers"], 1000)
 
-    def test_rollover_first_broadcast_filters(self) -> None:
-        day1 = date(2026, 12, 5)
-        day2 = date(2026, 12, 6)
-
-        # 1. Preset ON (even with detail toggle ON) advances both start and end by 1 day
-        for preset in ("today", "3days", "week", "2weeks", "month", "3months", "6months", "year"):
-            start1, end1 = compute_preset_date_range(preset, day1)
-            f1 = {
-                "first_broadcast_preset": preset,
-                "first_broadcast_detail": True,
-                "first_broadcast_start": start1,
-                "first_broadcast_end": end1,
-                "first_broadcast_end_tracks_today": True,
-            }
-            rolled, changed = rollover_first_broadcast_filters(f1, day2, prev_today=day1)
-            exp_start2, exp_end2 = compute_preset_date_range(preset, day2)
-            self.assertTrue(changed)
-            self.assertEqual(rolled["first_broadcast_start"], exp_start2)
-            self.assertEqual(rolled["first_broadcast_end"], exp_end2)
-
-        # 2. Custom detail filter with end == today keeps start fixed and moves end to day2
-        custom_tracking = {
-            "first_broadcast_preset": "",
-            "first_broadcast_detail": True,
-            "first_broadcast_start": "2026-01-01",
-            "first_broadcast_end": "2026-12-05",
-            "first_broadcast_end_tracks_today": True,
-        }
-        rolled_custom, changed_custom = rollover_first_broadcast_filters(custom_tracking, day2, prev_today=day1)
-        self.assertTrue(changed_custom)
-        self.assertEqual(rolled_custom["first_broadcast_start"], "2026-01-01")
-        self.assertEqual(rolled_custom["first_broadcast_end"], "2026-12-06")
-
-        # 3. Custom detail filter with fixed past end date does not move on day change
-        custom_fixed = {
-            "first_broadcast_preset": "",
-            "first_broadcast_detail": True,
-            "first_broadcast_start": "2026-01-01",
-            "first_broadcast_end": "2026-11-30",
-            "first_broadcast_end_tracks_today": False,
-        }
-        rolled_fixed, changed_fixed = rollover_first_broadcast_filters(custom_fixed, day2, prev_today=day1)
-        self.assertFalse(changed_fixed)
-        self.assertEqual(rolled_fixed["first_broadcast_start"], "2026-01-01")
-        self.assertEqual(rolled_fixed["first_broadcast_end"], "2026-11-30")
+    def test_first_broadcast_days_upgrade_resets_legacy_date_filters(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = Path(tmpdir) / "config.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "filters": {
+                            "min_viewers": 10,
+                            "first_broadcast_preset": "month",
+                            "first_broadcast_min_preset": "2months",
+                            "first_broadcast_max_preset": "today",
+                            "first_broadcast_detail": True,
+                            "first_broadcast_start": "2026-10-01",
+                            "first_broadcast_end": "2026-12-05",
+                            "first_broadcast_end_tracks_today": True,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            storage = AppStorage(config_path=cfg)
+            loaded = storage.get_filters()
+            self.assertEqual(loaded["min_viewers"], 10)
+            self.assertIsNone(loaded["first_broadcast_min_days"])
+            self.assertIsNone(loaded["first_broadcast_max_days"])
+            self.assertNotIn("first_broadcast_start", loaded)
+            self.assertNotIn("first_broadcast_min_preset", loaded)
 
     def test_extract_naver_cookies_from_simple_cookie(self) -> None:
         c1 = SimpleCookie()
@@ -686,7 +661,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
             self.assertEqual([x["liveId"] for x in fetched], [1, 2, 3, 4])
 
     def test_settings_persistence_and_browser_launch_helpers(self) -> None:
-        self.assertEqual(APP_VERSION, "v1.08")
+        self.assertEqual(APP_VERSION, "v1.09")
         free_port = _find_free_local_port()
         self.assertTrue(1 <= free_port <= 65535)
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1144,10 +1119,6 @@ class NormalizeAndStorageTests(unittest.TestCase):
         self.assertFalse(st1["slots"][2]["active"])
 
     def test_split_date_presets_uptime_storage_and_channel_follow(self) -> None:
-        ref = date(2026, 3, 31)
-        self.assertEqual(compute_preset_date("2months", today=ref), "2026-01-31")
-        self.assertEqual(compute_preset_date("2years", today=date(2024, 2, 29)), "2022-02-28")
-
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "cfg.json"
             storage = AppStorage(config_path=cfg)
@@ -1161,33 +1132,28 @@ class NormalizeAndStorageTests(unittest.TestCase):
             self.assertEqual(s_invalid["live_slot_count"], 2)
             storage.set_filters(
                 {
-                    "first_broadcast_min_preset": "2months",
-                    "first_broadcast_max_preset": "today",
+                    "first_broadcast_min_days": 30,
+                    "first_broadcast_max_days": 180,
                     "uptime_preset": "1440m",
                     "uptime_min_minutes": 720,
                     "uptime_max_minutes": 2880,
                 }
             )
             loaded = storage.get_filters()
-            self.assertEqual(loaded["first_broadcast_min_preset"], "2months")
-            self.assertEqual(loaded["first_broadcast_max_preset"], "today")
+            self.assertEqual(loaded["first_broadcast_min_days"], 30)
+            self.assertEqual(loaded["first_broadcast_max_days"], 180)
             self.assertEqual(loaded["uptime_preset"], "1440m")
             self.assertEqual(loaded["uptime_min_minutes"], 720)
             self.assertEqual(loaded["uptime_max_minutes"], 2880)
 
-        rolled, changed = rollover_first_broadcast_filters(
-            {
-                "first_broadcast_min_preset": "2months",
-                "first_broadcast_max_preset": "today",
-                "first_broadcast_start": "",
-                "first_broadcast_end": "",
-            },
-            today=date(2026, 4, 15),
-        )
-        self.assertTrue(changed)
-        self.assertEqual(rolled["first_broadcast_start"], "2026-02-15")
-        self.assertEqual(rolled["first_broadcast_end"], "2026-04-15")
-        self.assertTrue(rolled["first_broadcast_end_tracks_today"])
+            bad = storage.set_filters(
+                {
+                    "first_broadcast_min_days": 0,
+                    "first_broadcast_max_days": True,
+                }
+            )
+            self.assertIsNone(bad["first_broadcast_min_days"])
+            self.assertIsNone(bad["first_broadcast_max_days"])
 
         client = ChzzkApiClient(timeout=5.0)
         self.assertFalse(client.get_channel_follow_status("")["ok"])
@@ -1527,16 +1493,16 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 }
             q_res = api.query_lives(
                 {
-                    "first_broadcast_min_preset": "2months",
-                    "first_broadcast_max_preset": "today",
+                    "first_broadcast_min_days": 7,
+                    "first_broadcast_max_days": 3650,
                     "follow_filter": "following",
                     "sort_by": "popular",
                 }
             )
             self.assertEqual([x["channelId"] for x in q_res["items"]], ["ch_a"])
             persisted = storage.get_filters()
-            self.assertEqual(persisted["first_broadcast_min_preset"], "2months")
-            self.assertEqual(persisted["first_broadcast_max_preset"], "today")
+            self.assertEqual(persisted["first_broadcast_min_days"], 7)
+            self.assertEqual(persisted["first_broadcast_max_days"], 3650)
             self.assertEqual(persisted["follow_filter"], "following")
 
             sort_res = api.save_sort_by("oldest")
@@ -2134,13 +2100,13 @@ class NormalizeAndStorageTests(unittest.TestCase):
             api = Api(storage=storage, smoke_mode=False)
 
             newer_payload = {
-                "tag_name": "v1.09",
-                "name": "CHZZK Explorer v1.09",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.09",
+                "tag_name": "v1.10",
+                "name": "CHZZK Explorer v1.10",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.10",
                 "assets": [
                     {
                         "name": "ChzzkExplorer.exe",
-                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.09/ChzzkExplorer.exe",
+                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.10/ChzzkExplorer.exe",
                     }
                 ],
             }
@@ -2148,12 +2114,12 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 upd = api.check_for_updates()
             self.assertTrue(upd["ok"])
             self.assertTrue(upd["hasUpdate"])
-            self.assertEqual(upd["latestVersion"], "v1.09")
+            self.assertEqual(upd["latestVersion"], "v1.10")
             self.assertTrue(upd["downloadUrl"].endswith("/ChzzkExplorer.exe"))
 
             same_payload = {
-                "tag_name": "v1.08",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.08",
+                "tag_name": "v1.09",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.09",
                 "assets": [],
             }
             with patch("app.main.requests.get", return_value=_MockResp(200, same_payload)):
@@ -2359,9 +2325,15 @@ class V105FeatureTests(unittest.TestCase):
             self.assertEqual(snap_fresh["ch_a"]["followerCount"], 174248)
             self.assertEqual(snap_fresh["ch_a"]["totalLiveHours"], 1234)
 
-            # 1 hour + 1 second later => expired
-            snap_expired = storage.get_channel_stats_snapshot(now_ts=t0 + 3601.0)
-            self.assertEqual(snap_expired, {})
+            # 1 hour + 1 second later: still retained for SWR (default include_stale=True),
+            # while strict fresh-only snapshot (include_stale=False) excludes it
+            snap_swr = storage.get_channel_stats_snapshot(now_ts=t0 + 3601.0)
+            self.assertEqual(snap_swr["ch_a"]["followerCount"], 174248)
+            snap_strict_expired = storage.get_channel_stats_snapshot(now_ts=t0 + 3601.0, include_stale=False)
+            self.assertEqual(snap_strict_expired, {})
+            # Beyond 30 days: pruned completely
+            snap_pruned = storage.get_channel_stats_snapshot(now_ts=t0 + (30 * 24 * 3600) + 1.0)
+            self.assertEqual(snap_pruned, {})
 
             # ±1 follower delta persists cleanly
             inc = storage.adjust_cached_follower_count("ch_a", 1, now_ts=t0 + 10.0)
@@ -2777,6 +2749,111 @@ class V105FeatureTests(unittest.TestCase):
         self.assertIn("TextDecoder", LIVE_LATENCY_MONITOR_JS)
         self.assertIn("compensateRawLatency", LIVE_LATENCY_MONITOR_JS)
         self.assertIn("seeked", LIVE_LATENCY_MONITOR_JS)
+
+    def test_v109_first_broadcast_days_swr_cache_and_upgrade_reset(self) -> None:
+        from app.main import Api
+        from app.storage import _CHANNEL_STATS_PRUNE_SECONDS, AppStorage
+
+        self.assertEqual(_CHANNEL_STATS_PRUNE_SECONDS, 30 * 24 * 3600)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = Path(tmpdir) / "config.json"
+            # Legacy config with old date filters should upgrade with clean None day bounds
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "filters": {
+                            "first_broadcast_start": "2026-10-01",
+                            "first_broadcast_min_preset": "month",
+                            "min_viewers": 5,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            storage = AppStorage(config_path=cfg)
+            self.assertIsNone(storage.get_filters()["first_broadcast_min_days"])
+            self.assertIsNone(storage.get_filters()["first_broadcast_max_days"])
+
+            # Seed 5-day-old stats for ch_old_cache and 31-day-old stats for ch_expired_31d
+            now_ts = time.time()
+            five_days_ago = now_ts - (5 * 24 * 3600)
+            thirtyone_days_ago = now_ts - (31 * 24 * 3600)
+            storage.upsert_channel_stats(
+                {
+                    "ch_swr": {"followerCount": 4200, "totalLiveHours": 310, "liveId": 888},
+                },
+                now_ts=five_days_ago,
+                persist=True,
+            )
+            storage.upsert_channel_stats(
+                {
+                    "ch_expired_31d": {"followerCount": 999, "totalLiveHours": 99, "liveId": 777},
+                },
+                now_ts=thirtyone_days_ago,
+                persist=True,
+            )
+
+            # Simulate app restart: reload AppStorage from disk
+            restarted_storage = AppStorage(config_path=cfg)
+            self.assertIsNotNone(restarted_storage.get_cached_channel_stats("ch_swr", now_ts=now_ts))
+            self.assertIsNone(restarted_storage.get_cached_channel_stats("ch_expired_31d", now_ts=now_ts))
+
+            api = Api(storage=restarted_storage, smoke_mode=True)
+            today_str = datetime.now(KST).strftime("%Y-%m-%d 10:00:00")
+            ten_days_ago_str = (datetime.now(KST) - timedelta(days=9)).strftime("%Y-%m-%d 10:00:00")
+            api._cache["all"] = {
+                "streams": [
+                    {
+                        "channelId": "ch_swr",
+                        "channelName": "캐시채널",
+                        "liveId": 888,
+                        "concurrentUserCount": 200,
+                        "firstBroadcastDate": today_str,
+                        "tags": [],
+                    },
+                    {
+                        "channelId": "ch_expired_31d",
+                        "channelName": "만료채널",
+                        "liveId": 777,
+                        "concurrentUserCount": 150,
+                        "firstBroadcastDate": ten_days_ago_str,
+                        "tags": [],
+                    },
+                ],
+                "covered_min": None,
+                "covered_max": None,
+                "covered_max_uptime": None,
+                "fetched": True,
+                "fetched_at": now_ts,
+                "last_updated": "19:00:00",
+            }
+
+            # query_lives attaches 5-day-old SWR stats immediately for display & filtering
+            res_swr = api.query_lives({"min_followers": 1000})
+            self.assertEqual([it["channelId"] for it in res_swr["items"]], ["ch_swr"])
+            self.assertEqual(res_swr["items"][0]["followerCount"], 4200)
+            self.assertEqual(res_swr["items"][0]["totalLiveHours"], 310)
+
+            # Prevent background thread from calling real network during unit test
+            api._start_stats_enrichment = lambda *_a, **_kw: {"started": False}  # type: ignore[method-assign]
+            enr = api.enrich_channel_stats(["ch_swr"])
+            self.assertEqual(enr["cached"]["ch_swr"]["followerCount"], 4200)
+            self.assertEqual(enr["cached"]["ch_swr"]["totalLiveHours"], 310)
+            # Stale (> 1h) still triggers background refresh
+            self.assertEqual(enr["pendingCount"], 1)
+
+            # first_broadcast_min_days / max_days filtering + inverted warning via query_lives
+            q_day1 = api.query_lives({"first_broadcast_min_days": 1, "first_broadcast_max_days": 3})
+            self.assertEqual([it["channelId"] for it in q_day1["items"]], ["ch_swr"])
+            self.assertFalse(q_day1["invalidDateRange"])
+
+            q_day10 = api.query_lives({"first_broadcast_min_days": 5, "first_broadcast_max_days": 30})
+            self.assertEqual([it["channelId"] for it in q_day10["items"]], ["ch_expired_31d"])
+
+            q_inv = api.query_lives({"first_broadcast_min_days": 30, "first_broadcast_max_days": 7})
+            self.assertTrue(q_inv["invalidDateRange"])
+            self.assertEqual(q_inv["items"], [])
 
 
 class LiveApiSmokeTests(unittest.TestCase):

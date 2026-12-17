@@ -22,13 +22,8 @@
       category_value: "",
       follow_filter: "all",
       sort_by: "popular",
-      first_broadcast_preset: "",
-      first_broadcast_min_preset: "",
-      first_broadcast_max_preset: "",
-      first_broadcast_detail: false,
-      first_broadcast_start: "",
-      first_broadcast_end: "",
-      first_broadcast_end_tracks_today: false,
+      first_broadcast_min_days: null,
+      first_broadcast_max_days: null,
       uptime_preset: "",
       uptime_min_minutes: null,
       uptime_max_minutes: null,
@@ -72,7 +67,7 @@
       hide_chat_ranking: false,
       block_filter_enabled: true,
     },
-    appVersion: "v1.08",
+    appVersion: "v1.09",
     updateInfo: null,
     pollGen: 0,
     settingsSeq: 0,
@@ -107,7 +102,6 @@
     queryLivesRpcCount: 0,
     isFetching: false,
     smokeMode: false,
-    lastKnownYmd: "",
     nextAutoRefreshAt: 0,
     autoRefreshTimer: null,
     dateWatcherTimer: null,
@@ -218,162 +212,21 @@
     };
   }
 
-  function formatYmd(dt) {
-    const y = dt.getFullYear();
-    const m = String(dt.getMonth() + 1).padStart(2, "0");
-    const d = String(dt.getDate()).padStart(2, "0");
-    return `${y}-${m}-${d}`;
+  function parseFirstBroadcastDaysInput(val, isMax = false) {
+    const trimmed = String(val || "").trim();
+    if (!trimmed || trimmed === "무제한") return null;
+    const digits = trimmed.replace(/[^\d]/g, "");
+    if (!digits) return null;
+    const num = Number.parseInt(digits, 10);
+    return Number.isNaN(num) || num <= 0 ? null : num;
   }
 
-  function formatShortYmd(ymd) {
-    const raw = String(ymd || "").trim();
-    const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-    if (!m) return raw;
-    return `${m[1].slice(-2)}-${m[2]}-${m[3]}`;
-  }
-
-  function isValidYmd(year, month, day) {
-    if (month < 1 || month > 12 || day < 1 || day > 31) return false;
-    const dt = new Date(year, month - 1, day);
-    return dt.getFullYear() === year && dt.getMonth() === month - 1 && dt.getDate() === day;
-  }
-
-  function parseDateInputToYmd(rawVal) {
-    const trimmed = String(rawVal || "").trim();
-    if (!trimmed) return "";
-    let m = trimmed.match(/^(\d{4})[-./](\d{1,2})[-./](\d{1,2})$/);
-    if (m) {
-      const y = Number(m[1]);
-      const mo = Number(m[2]);
-      const d = Number(m[3]);
-      if (!isValidYmd(y, mo, d)) return null;
-      return `${String(y).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  function formatFirstBroadcastDaysInput(val, isMax = false) {
+    if (val === null || val === undefined) {
+      return isMax ? "무제한" : "1일차";
     }
-    m = trimmed.match(/^(\d{2})[-./](\d{1,2})[-./](\d{1,2})$/);
-    if (m) {
-      const y = 2000 + Number(m[1]);
-      const mo = Number(m[2]);
-      const d = Number(m[3]);
-      if (!isValidYmd(y, mo, d)) return null;
-      return `${String(y).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
-    }
-    return null;
-  }
-
-  function subtractMonthsClamped(baseDate, monthsBack) {
-    const targetMonthZero = baseDate.getMonth() - monthsBack;
-    const probe = new Date(baseDate.getFullYear(), targetMonthZero, 1);
-    const maxDay = new Date(probe.getFullYear(), probe.getMonth() + 1, 0).getDate();
-    const clampedDay = Math.min(baseDate.getDate(), maxDay);
-    return new Date(probe.getFullYear(), probe.getMonth(), clampedDay);
-  }
-
-  function computePresetDate(preset, refDate = new Date()) {
-    const today = refDate instanceof Date ? refDate : new Date();
-    if (preset === "today") {
-      return formatYmd(today);
-    }
-    if (preset === "3days") {
-      return formatYmd(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 3));
-    }
-    if (preset === "week") {
-      return formatYmd(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 7));
-    }
-    if (preset === "2weeks") {
-      return formatYmd(new Date(today.getFullYear(), today.getMonth(), today.getDate() - 14));
-    }
-    if (preset === "month") {
-      return formatYmd(subtractMonthsClamped(today, 1));
-    }
-    if (preset === "2months") {
-      return formatYmd(subtractMonthsClamped(today, 2));
-    }
-    if (preset === "3months") {
-      return formatYmd(subtractMonthsClamped(today, 3));
-    }
-    if (preset === "6months") {
-      return formatYmd(subtractMonthsClamped(today, 6));
-    }
-    if (preset === "year") {
-      return formatYmd(subtractMonthsClamped(today, 12));
-    }
-    if (preset === "2years") {
-      return formatYmd(subtractMonthsClamped(today, 24));
-    }
-    return "";
-  }
-
-  function computePresetDateRange(preset, refDate = new Date()) {
-    const today = refDate instanceof Date ? refDate : new Date();
-    const start = computePresetDate(preset, today);
-    if (!start) return { start: "", end: "" };
-    return { start, end: formatYmd(today) };
-  }
-
-  function applyDateRollover(nowDate = new Date(), triggerQuery = true) {
-    const nowYmd = formatYmd(nowDate);
-    const prevYmd = state.lastKnownYmd || nowYmd;
-    if (nowYmd === prevYmd) return false;
-
-    state.lastKnownYmd = nowYmd;
-    let changed = false;
-
-    const minPreset = state.filters.first_broadcast_min_preset || "";
-    const maxPreset = state.filters.first_broadcast_max_preset || "";
-    if (minPreset || maxPreset) {
-      if (minPreset) {
-        const nextStart = computePresetDate(minPreset, nowDate);
-        if (nextStart && state.filters.first_broadcast_start !== nextStart) {
-          state.filters.first_broadcast_start = nextStart;
-          changed = true;
-        }
-      }
-      if (maxPreset) {
-        const nextEnd = computePresetDate(maxPreset, nowDate);
-        const tracksToday = maxPreset === "today";
-        if (
-          (nextEnd && state.filters.first_broadcast_end !== nextEnd) ||
-          state.filters.first_broadcast_end_tracks_today !== tracksToday
-        ) {
-          state.filters.first_broadcast_end = nextEnd;
-          state.filters.first_broadcast_end_tracks_today = tracksToday;
-          changed = true;
-        }
-      }
-    } else if (state.filters.first_broadcast_preset) {
-      const range = computePresetDateRange(state.filters.first_broadcast_preset, nowDate);
-      if (
-        state.filters.first_broadcast_start !== range.start ||
-        state.filters.first_broadcast_end !== range.end ||
-        !state.filters.first_broadcast_end_tracks_today
-      ) {
-        state.filters.first_broadcast_start = range.start;
-        state.filters.first_broadcast_end = range.end;
-        state.filters.first_broadcast_end_tracks_today = true;
-        changed = true;
-      }
-    }
-
-    if (
-      !maxPreset &&
-      !state.filters.first_broadcast_preset &&
-      state.filters.first_broadcast_end &&
-      (state.filters.first_broadcast_end_tracks_today || state.filters.first_broadcast_end === prevYmd)
-    ) {
-      if (state.filters.first_broadcast_end !== nowYmd) {
-        state.filters.first_broadcast_end = nowYmd;
-        state.filters.first_broadcast_end_tracks_today = true;
-        changed = true;
-      }
-    }
-
-    if (changed) {
-      syncFirstBroadcastInputs();
-      if (triggerQuery) {
-        runQuery({ skipAutoFetch: true });
-      }
-    }
-    return changed;
+    const n = Math.max(1, Number.parseInt(val, 10) || 1);
+    return `${formatNumber(n)}일차`;
   }
 
   function escapeText(str) {
@@ -469,16 +322,10 @@
     const clearMaxF = $("clearMaxFollowersBtn");
     if (clearMaxF) clearMaxF.classList.toggle("hidden", !hasMaxF);
 
-    const hasDateMin = Boolean(
-      state.filters.first_broadcast_min_preset ||
-      state.filters.first_broadcast_preset ||
-      state.filters.first_broadcast_start
-    );
-    const hasDateMax = Boolean(
-      state.filters.first_broadcast_max_preset ||
-      state.filters.first_broadcast_preset ||
-      state.filters.first_broadcast_end
-    );
+    const dMin = state.filters.first_broadcast_min_days;
+    const dMax = state.filters.first_broadcast_max_days;
+    const hasDateMin = dMin !== null && dMin !== undefined && dMin >= 1;
+    const hasDateMax = dMax !== null && dMax !== undefined && dMax >= 1;
     const clearDate = $("clearFirstBroadcastBtn");
     if (clearDate) clearDate.classList.toggle("hidden", !hasDateMin && !hasDateMax);
     const clearDateMin = $("clearFirstBroadcastMinBtn");
@@ -722,7 +569,6 @@
       window.__smokeTestAutoRefreshFiredCount = (window.__smokeTestAutoRefreshFiredCount || 0) + 1;
       return true;
     }
-    applyDateRollover();
     if (!state.isFetching) {
       triggerRefresh(
         state.filters.talk_only,
@@ -795,25 +641,26 @@
     }, 1000);
   }
 
-  function syncFirstBroadcastInputs() {
-    const minPreset = state.filters.first_broadcast_min_preset || state.filters.first_broadcast_preset || "";
-    const maxPreset =
-      state.filters.first_broadcast_max_preset ||
-      (state.filters.first_broadcast_preset ? "today" : "");
-
-    document.querySelectorAll("#minDatePresets .preset-btn").forEach((btn) => {
-      btn.classList.toggle("active", minPreset !== "" && btn.dataset.preset === minPreset);
+  function syncFirstBroadcastInputs(skipTextInputs = false) {
+    const dMin = state.filters.first_broadcast_min_days;
+    const dMax = state.filters.first_broadcast_max_days;
+    document.querySelectorAll("#minFirstBroadcastDaysPresets .preset-btn").forEach((btn) => {
+      const target = Number.parseInt(btn.dataset.days, 10);
+      btn.classList.toggle("active", dMin !== null && dMin !== undefined && dMin >= 1 && target === dMin);
     });
-    document.querySelectorAll("#maxDatePresets .preset-btn").forEach((btn) => {
-      btn.classList.toggle("active", maxPreset !== "" && btn.dataset.preset === maxPreset);
+    document.querySelectorAll("#maxFirstBroadcastDaysPresets .preset-btn").forEach((btn) => {
+      const target = Number.parseInt(btn.dataset.days, 10);
+      btn.classList.toggle("active", dMax !== null && dMax !== undefined && dMax >= 1 && target === dMax);
     });
 
-    $("firstBroadcastStartInput").value = formatShortYmd(state.filters.first_broadcast_start || "");
-    $("firstBroadcastEndInput").value = formatShortYmd(state.filters.first_broadcast_end || "");
-    const startPicker = $("firstBroadcastStartPicker");
-    if (startPicker) startPicker.value = state.filters.first_broadcast_start || "";
-    const endPicker = $("firstBroadcastEndPicker");
-    if (endPicker) endPicker.value = state.filters.first_broadcast_end || "";
+    if (!skipTextInputs) {
+      if ($("minFirstBroadcastDaysInput")) {
+        $("minFirstBroadcastDaysInput").value = formatFirstBroadcastDaysInput(dMin, false);
+      }
+      if ($("maxFirstBroadcastDaysInput")) {
+        $("maxFirstBroadcastDaysInput").value = formatFirstBroadcastDaysInput(dMax, true);
+      }
+    }
     syncSectionClearButtons();
   }
 
@@ -2488,7 +2335,6 @@
     categoryValue = state.filters.category_value,
     forceReplace = false
   ) {
-    applyDateRollover();
     state.isFetching = true;
     state.pendingAutoRefresh = false;
     if (state.filters.auto_refresh_enabled && !state.smokeMode && !isAutoRefreshPausedByRandom()) {
@@ -4131,7 +3977,7 @@
     const autoCheckCb = $("autoCheckUpdateCheckbox");
     if (autoCheckCb) autoCheckCb.checked = Boolean(state.settings.auto_check_update);
     const versionBadge = $("appVersionBadge");
-    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.08";
+    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.09";
     syncCollapsedFilterSectionsUi();
     syncLiveSlotCountUi();
   }
@@ -4140,7 +3986,7 @@
     const statusEl = $("updateCheckStatus");
     if (!statusEl || !info) return;
     statusEl.innerHTML = "";
-    const version = state.appVersion || "v1.08";
+    const version = state.appVersion || "v1.09";
     if (info.checking) {
       statusEl.textContent = `업데이트 확인 중... (현재 ${version})`;
       statusEl.classList.remove("hidden");
@@ -4173,7 +4019,7 @@
   }
 
   async function runUpdateCheck({ silent = false } = {}) {
-    const version = state.appVersion || "v1.08";
+    const version = state.appVersion || "v1.09";
     const btn = $("checkUpdateBtn");
     if (btn) btn.disabled = true;
     renderUpdateStatusEl({ checking: true });
@@ -4295,13 +4141,8 @@
       category_value: "",
       follow_filter: "all",
       sort_by: "popular",
-      first_broadcast_preset: "",
-      first_broadcast_min_preset: "",
-      first_broadcast_max_preset: "",
-      first_broadcast_detail: false,
-      first_broadcast_start: "",
-      first_broadcast_end: "",
-      first_broadcast_end_tracks_today: false,
+      first_broadcast_min_days: null,
+      first_broadcast_max_days: null,
       uptime_preset: "",
       uptime_min_minutes: null,
       uptime_max_minutes: null,
@@ -4706,152 +4547,84 @@
       runQuery();
     });
 
-    document.querySelectorAll("#minDatePresets .preset-btn").forEach((btn) => {
+    document.querySelectorAll("#minFirstBroadcastDaysPresets .preset-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const preset = btn.dataset.preset;
-        state.filters.first_broadcast_preset = "";
-        state.filters.first_broadcast_min_preset = preset;
-        state.filters.first_broadcast_start = computePresetDate(preset);
+        const days = Number.parseInt(btn.dataset.days, 10) || 1;
+        state.filters.first_broadcast_min_days = Math.max(1, days);
         syncFirstBroadcastInputs();
         runQuery({ skipAutoFetch: true });
       });
     });
 
-    document.querySelectorAll("#maxDatePresets .preset-btn").forEach((btn) => {
+    document.querySelectorAll("#maxFirstBroadcastDaysPresets .preset-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const preset = btn.dataset.preset;
-        state.filters.first_broadcast_preset = "";
-        state.filters.first_broadcast_max_preset = preset;
-        state.filters.first_broadcast_end = computePresetDate(preset);
-        state.filters.first_broadcast_end_tracks_today = preset === "today";
+        const days = Number.parseInt(btn.dataset.days, 10) || 1;
+        state.filters.first_broadcast_max_days = Math.max(1, days);
         syncFirstBroadcastInputs();
         runQuery({ skipAutoFetch: true });
       });
     });
 
     $("clearFirstBroadcastMinBtn").addEventListener("click", () => {
-      state.filters.first_broadcast_preset = "";
-      state.filters.first_broadcast_min_preset = "";
-      state.filters.first_broadcast_start = "";
+      state.filters.first_broadcast_min_days = null;
       syncFirstBroadcastInputs();
       runQuery({ skipAutoFetch: true });
     });
 
     $("clearFirstBroadcastMaxBtn").addEventListener("click", () => {
-      state.filters.first_broadcast_preset = "";
-      state.filters.first_broadcast_max_preset = "";
-      state.filters.first_broadcast_end = "";
-      state.filters.first_broadcast_end_tracks_today = false;
+      state.filters.first_broadcast_max_days = null;
       syncFirstBroadcastInputs();
       runQuery({ skipAutoFetch: true });
     });
 
     $("clearFirstBroadcastBtn").addEventListener("click", () => {
-      state.filters.first_broadcast_preset = "";
-      state.filters.first_broadcast_min_preset = "";
-      state.filters.first_broadcast_max_preset = "";
-      state.filters.first_broadcast_start = "";
-      state.filters.first_broadcast_end = "";
-      state.filters.first_broadcast_end_tracks_today = false;
+      state.filters.first_broadcast_min_days = null;
+      state.filters.first_broadcast_max_days = null;
       syncFirstBroadcastInputs();
       runQuery({ skipAutoFetch: true });
     });
 
-    const onStartDateInput = () => {
-      const raw = $("firstBroadcastStartInput").value;
-      const parsed = parseDateInputToYmd(raw);
-      if (parsed === null) return;
-      state.filters.first_broadcast_preset = "";
-      state.filters.first_broadcast_min_preset = "";
-      state.filters.first_broadcast_start = parsed;
-      document.querySelectorAll("#minDatePresets .preset-btn").forEach((btn) => btn.classList.remove("active"));
-      const picker = $("firstBroadcastStartPicker");
-      if (picker) picker.value = parsed;
-      syncSectionClearButtons();
-      clearTimeout(state.dateDebounceTimer);
-      state.dateDebounceTimer = setTimeout(() => runQuery({ skipAutoFetch: true }), 120);
-    };
-    const onStartDateCommit = () => {
-      const parsed = parseDateInputToYmd($("firstBroadcastStartInput").value);
-      if (parsed !== null) {
-        state.filters.first_broadcast_preset = "";
-        state.filters.first_broadcast_min_preset = "";
-        state.filters.first_broadcast_start = parsed;
-        syncFirstBroadcastInputs();
-        clearTimeout(state.dateDebounceTimer);
-        state.dateDebounceTimer = setTimeout(() => runQuery({ skipAutoFetch: true }), 120);
-      } else {
-        syncFirstBroadcastInputs();
+    $("minFirstBroadcastDaysInput")?.addEventListener("focus", () => {
+      if ($("minFirstBroadcastDaysInput").value.trim() === "1일차") {
+        $("minFirstBroadcastDaysInput").select();
       }
-    };
-    const onEndDateInput = () => {
-      const raw = $("firstBroadcastEndInput").value;
-      const parsed = parseDateInputToYmd(raw);
-      if (parsed === null) return;
-      const todayYmd = formatYmd(new Date());
-      state.filters.first_broadcast_preset = "";
-      state.filters.first_broadcast_max_preset = "";
-      state.filters.first_broadcast_end = parsed;
-      state.filters.first_broadcast_end_tracks_today = Boolean(parsed && parsed === todayYmd);
-      document.querySelectorAll("#maxDatePresets .preset-btn").forEach((btn) => btn.classList.remove("active"));
-      const picker = $("firstBroadcastEndPicker");
-      if (picker) picker.value = parsed;
-      syncSectionClearButtons();
+    });
+    $("minFirstBroadcastDaysInput")?.addEventListener("input", () => {
+      const parsed = parseFirstBroadcastDaysInput($("minFirstBroadcastDaysInput").value, false);
+      state.filters.first_broadcast_min_days = parsed;
+      syncFirstBroadcastInputs(true);
       clearTimeout(state.dateDebounceTimer);
-      state.dateDebounceTimer = setTimeout(() => runQuery({ skipAutoFetch: true }), 120);
-    };
-    const onEndDateCommit = () => {
-      const parsed = parseDateInputToYmd($("firstBroadcastEndInput").value);
-      if (parsed !== null) {
-        const todayYmd = formatYmd(new Date());
-        state.filters.first_broadcast_preset = "";
-        state.filters.first_broadcast_max_preset = "";
-        state.filters.first_broadcast_end = parsed;
-        state.filters.first_broadcast_end_tracks_today = Boolean(parsed && parsed === todayYmd);
-        syncFirstBroadcastInputs();
-        clearTimeout(state.dateDebounceTimer);
-        state.dateDebounceTimer = setTimeout(() => runQuery({ skipAutoFetch: true }), 120);
-      } else {
-        syncFirstBroadcastInputs();
+      state.dateDebounceTimer = setTimeout(() => runQuery({ skipAutoFetch: true }), 350);
+    });
+    $("minFirstBroadcastDaysInput")?.addEventListener("blur", () => {
+      const rawTrim = $("minFirstBroadcastDaysInput").value.trim();
+      if (state.filters.first_broadcast_min_days == null && rawTrim === "1일차") {
+        return;
       }
-    };
-    $("firstBroadcastStartInput").addEventListener("input", onStartDateInput);
-    $("firstBroadcastStartInput").addEventListener("change", onStartDateCommit);
-    $("firstBroadcastEndInput").addEventListener("input", onEndDateInput);
-    $("firstBroadcastEndInput").addEventListener("change", onEndDateCommit);
-    const openNativeDatePicker = (pickerEl) => {
-      if (!pickerEl) return;
-      try {
-        if (typeof pickerEl.showPicker === "function") {
-          pickerEl.showPicker();
-          return;
-        }
-      } catch {}
-      pickerEl.focus();
-      pickerEl.click();
-    };
-    $("firstBroadcastStartPickerBtn")?.addEventListener("click", () => {
-      openNativeDatePicker($("firstBroadcastStartPicker"));
-    });
-    $("firstBroadcastEndPickerBtn")?.addEventListener("click", () => {
-      openNativeDatePicker($("firstBroadcastEndPicker"));
-    });
-    $("firstBroadcastStartPicker")?.addEventListener("change", (ev) => {
-      const val = ev.target.value || "";
-      state.filters.first_broadcast_preset = "";
-      state.filters.first_broadcast_min_preset = "";
-      state.filters.first_broadcast_start = val;
-      syncFirstBroadcastInputs();
+      const parsed = parseFirstBroadcastDaysInput(rawTrim, false);
+      state.filters.first_broadcast_min_days = parsed;
+      syncFirstBroadcastInputs(false);
+      clearTimeout(state.dateDebounceTimer);
       runQuery({ skipAutoFetch: true });
     });
-    $("firstBroadcastEndPicker")?.addEventListener("change", (ev) => {
-      const todayYmd = formatYmd(new Date());
-      const val = ev.target.value || "";
-      state.filters.first_broadcast_preset = "";
-      state.filters.first_broadcast_max_preset = "";
-      state.filters.first_broadcast_end = val;
-      state.filters.first_broadcast_end_tracks_today = Boolean(val && val === todayYmd);
-      syncFirstBroadcastInputs();
+
+    $("maxFirstBroadcastDaysInput")?.addEventListener("focus", () => {
+      if ($("maxFirstBroadcastDaysInput").value.trim() === "무제한") {
+        $("maxFirstBroadcastDaysInput").value = "";
+      }
+    });
+    $("maxFirstBroadcastDaysInput")?.addEventListener("input", () => {
+      const parsed = parseFirstBroadcastDaysInput($("maxFirstBroadcastDaysInput").value, true);
+      state.filters.first_broadcast_max_days = parsed;
+      syncFirstBroadcastInputs(true);
+      clearTimeout(state.dateDebounceTimer);
+      state.dateDebounceTimer = setTimeout(() => runQuery({ skipAutoFetch: true }), 350);
+    });
+    $("maxFirstBroadcastDaysInput")?.addEventListener("blur", () => {
+      const parsed = parseFirstBroadcastDaysInput($("maxFirstBroadcastDaysInput").value, true);
+      state.filters.first_broadcast_max_days = parsed;
+      syncFirstBroadcastInputs(false);
+      clearTimeout(state.dateDebounceTimer);
       runQuery({ skipAutoFetch: true });
     });
 
@@ -5557,9 +5330,8 @@
 
     const initial = await apiCall("get_initial_state");
     state.smokeMode = Boolean(initial.smokeMode);
-    state.appVersion = initial.appVersion || "v1.08";
+    state.appVersion = initial.appVersion || "v1.09";
     state.tagSetsMeta = initial.tagSets || {};
-    state.lastKnownYmd = formatYmd(new Date());
     state.filters = { ...state.filters, ...(initial.filters || {}) };
     state.settings = { ...state.settings, ...(initial.settings || {}) };
     state.liveNotifications =
@@ -5569,20 +5341,6 @@
     state.autoRefreshUnit = preferredUnitForSeconds(
       Number.parseInt(state.filters.auto_refresh_seconds, 10) || 60
     );
-    if (state.filters.first_broadcast_min_preset) {
-      state.filters.first_broadcast_start = computePresetDate(state.filters.first_broadcast_min_preset);
-    } else if (state.filters.first_broadcast_preset) {
-      const range = computePresetDateRange(state.filters.first_broadcast_preset);
-      state.filters.first_broadcast_start = range.start;
-    }
-    if (state.filters.first_broadcast_max_preset) {
-      state.filters.first_broadcast_end = computePresetDate(state.filters.first_broadcast_max_preset);
-      state.filters.first_broadcast_end_tracks_today = state.filters.first_broadcast_max_preset === "today";
-    } else if (state.filters.first_broadcast_preset) {
-      const range = computePresetDateRange(state.filters.first_broadcast_preset);
-      state.filters.first_broadcast_end = range.end;
-      state.filters.first_broadcast_end_tracks_today = true;
-    }
     state.blockedChannels = initial.blockedChannels || {};
     state.user = initial.user || { loggedIn: false };
     setFollowedChannelIds(initial.followedChannelIds || [], initial.followedNotifications || null);
@@ -5619,7 +5377,6 @@
 
     if (!state.smokeMode && !state.dateWatcherTimer) {
       state.dateWatcherTimer = setInterval(() => {
-        applyDateRollover();
         if (document.hidden) return;
         if (state.renderedCardsByChannel) {
           for (const card of state.renderedCardsByChannel.values()) {
@@ -6540,25 +6297,18 @@
   };
 
   window.__smokeTestDateFilterInteraction = () => {
-    const minDateBtns = Array.from(document.querySelectorAll("#minDatePresets .preset-btn"));
-    const maxDateBtns = Array.from(document.querySelectorAll("#maxDatePresets .preset-btn"));
+    const minDateBtns = Array.from(document.querySelectorAll("#minFirstBroadcastDaysPresets .preset-btn"));
+    const maxDateBtns = Array.from(document.querySelectorAll("#maxFirstBroadcastDaysPresets .preset-btn"));
     const minPresetLabels = minDateBtns.map((b) => b.textContent.trim());
     const maxPresetLabels = maxDateBtns.map((b) => b.textContent.trim());
-    const minTwoMonthsBtn = document.querySelector("#minDatePresets .preset-btn[data-preset='2months']");
-    const maxTodayBtn = document.querySelector("#maxDatePresets .preset-btn[data-preset='today']");
-    const maxTwoYearsBtn = document.querySelector("#maxDatePresets .preset-btn[data-preset='2years']");
-    const startInput = $("firstBroadcastStartInput");
-    const endInput = $("firstBroadcastEndInput");
+    const minDays30Btn = document.querySelector("#minFirstBroadcastDaysPresets .preset-btn[data-days='30']");
+    const maxDay1Btn = document.querySelector("#maxFirstBroadcastDaysPresets .preset-btn[data-days='1']");
+    const maxDays730Btn = document.querySelector("#maxFirstBroadcastDaysPresets .preset-btn[data-days='730']");
+    const startInput = $("minFirstBroadcastDaysInput");
+    const endInput = $("maxFirstBroadcastDaysInput");
     const clearDateMinBtn = $("clearFirstBroadcastMinBtn");
     const clearDateMaxBtn = $("clearFirstBroadcastMaxBtn");
     const clearDateBtn = $("clearFirstBroadcastBtn");
-
-    const now = new Date();
-    const todayYmd = formatYmd(now);
-    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-    const tomorrowYmd = formatYmd(tomorrow);
-    const dayAfter = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 2);
-    const dayAfterYmd = formatYmd(dayAfter);
 
     // Measure fixed row heights before any clear buttons become visible
     const viewerSecTitleH0 = $("clearViewerRangeBtn")?.closest(".section-title-row")?.getBoundingClientRect().height || 0;
@@ -6566,22 +6316,18 @@
     const dateSecTitleH0 = $("clearFirstBroadcastBtn")?.closest(".section-title-row")?.getBoundingClientRect().height || 0;
     const dateMinLabelH0 = $("clearFirstBroadcastMinBtn")?.closest(".preset-group-label-row")?.getBoundingClientRect().height || 0;
 
-    // 1. Click lower "2개월" -> lower active & end remains empty & only min delete visible
-    state.lastKnownYmd = todayYmd;
-    minTwoMonthsBtn.click();
-    const minStartFullYmd = state.filters.first_broadcast_start;
+    // 1. Click lower "30일" -> lower active & upper stays unlimited & only min delete visible
+    minDays30Btn.click();
     const afterMinPreset = {
       minPresetCount: minDateBtns.length,
       maxPresetCount: maxDateBtns.length,
       minPresetLabels,
       maxPresetLabels,
-      twoMonthsActive: minTwoMonthsBtn.classList.contains("active"),
-      minPresetValue: state.filters.first_broadcast_min_preset,
-      maxPresetValue: state.filters.first_broadcast_max_preset,
-      startValue: startInput.value,
-      startFullYmd: minStartFullYmd,
-      startShortFormatted: startInput.value === formatShortYmd(minStartFullYmd) && /^\d{2}-\d{2}-\d{2}$/.test(startInput.value),
-      endValue: endInput.value,
+      days30Active: minDays30Btn.classList.contains("active"),
+      minDaysValue: state.filters.first_broadcast_min_days,
+      maxDaysValue: state.filters.first_broadcast_max_days,
+      startInputText: startInput.value,
+      endInputText: endInput.value,
       clearMinVisible: !clearDateMinBtn.classList.contains("hidden"),
       clearMaxHidden: clearDateMaxBtn.classList.contains("hidden"),
     };
@@ -6599,50 +6345,43 @@
       Math.abs(dateSecTitleH0 - dateSecTitleH1) < 0.5 &&
       Math.abs(dateMinLabelH0 - dateMinLabelH1) < 0.5;
 
-    // 2. Click upper "2년" then "오늘" -> upper bound works independently + clearDateMaxBtn visible
-    maxTwoYearsBtn.click();
-    const twoYearsEndValue = endInput.value;
-    maxTodayBtn.click();
-    const afterBothDatePresets = {
-      twoYearsEndValue,
-      todayActive: maxTodayBtn.classList.contains("active"),
-      minStillActive: minTwoMonthsBtn.classList.contains("active"),
-      startValue: startInput.value,
-      endValue: endInput.value,
-      endShortFormatted: endInput.value === formatShortYmd(todayYmd),
-      tracksToday: state.filters.first_broadcast_end_tracks_today,
+    // 2. Click upper "730일" then "1일" -> upper bound works independently + clearDateMaxBtn visible
+    maxDays730Btn.click();
+    const days730EndText = endInput.value;
+    maxDay1Btn.click();
+    const afterBothDaysPresets = {
+      days730EndText,
+      day1Active: maxDay1Btn.classList.contains("active"),
+      minStillActive: minDays30Btn.classList.contains("active"),
+      maxDaysValue: state.filters.first_broadcast_max_days,
+      startInputText: startInput.value,
+      endInputText: endInput.value,
       clearMaxVisible: !clearDateMaxBtn.classList.contains("hidden"),
     };
 
-    // 3. Simulate midnight rollover while both min & max presets are active -> both move +1 day
-    applyDateRollover(tomorrow, false);
-    const afterPresetRollover = {
-      startAfterRollover: state.filters.first_broadcast_start,
-      endAfterRollover: state.filters.first_broadcast_end,
-      movedOneDay:
-        state.filters.first_broadcast_start !== minStartFullYmd &&
-        state.filters.first_broadcast_end === tomorrowYmd,
-    };
-
-    // 4. Edit custom start date -> min preset cleared, custom end == today tracks rollover, then clear
-    state.lastKnownYmd = todayYmd;
-    startInput.value = "25-01-01";
-    startInput.dispatchEvent(new Event("change"));
-    endInput.value = formatShortYmd(todayYmd);
-    endInput.dispatchEvent(new Event("change"));
-    const beforeCustomRollover = {
-      minActiveAfterCustom: minTwoMonthsBtn.classList.contains("active"),
-      minPresetAfterCustom: state.filters.first_broadcast_min_preset,
-      startAfterCustom: state.filters.first_broadcast_start,
-      startDisplayShort: startInput.value,
-      tracksToday: state.filters.first_broadcast_end_tracks_today,
-    };
-    applyDateRollover(dayAfter, false);
-    const afterCustomRollover = {
-      startFixed: state.filters.first_broadcast_start === "2025-01-01",
-      endMovedToDayAfter: state.filters.first_broadcast_end === dayAfterYmd,
-    };
+    // 3. Direct days-only typing ("14" -> "14일차", "60일" -> "60일차", "1개월" ignores months and parses 1)
+    startInput.value = "14";
+    startInput.dispatchEvent(new Event("blur"));
+    const minParsedDays = state.filters.first_broadcast_min_days;
+    const minDisplayText = startInput.value;
+    endInput.value = "60일";
+    endInput.dispatchEvent(new Event("blur"));
+    const maxParsedDays = state.filters.first_broadcast_max_days;
+    const maxDisplayText = endInput.value;
+    const daysOnlyUnitIgnoredMonths = parseFirstBroadcastDaysInput("1개월", true);
     clearDateBtn.click();
+    const afterDaysTyping = {
+      minParsedDays,
+      minDisplayText,
+      maxParsedDays,
+      maxDisplayText,
+      daysOnlyUnitIgnoredMonths,
+      clearedCleanly:
+        state.filters.first_broadcast_min_days === null &&
+        state.filters.first_broadcast_max_days === null &&
+        startInput.value === "1일차" &&
+        endInput.value === "무제한",
+    };
 
     // 4b. Follow filter section visibility + thumbnail card heart follow/unfollow confirm check
     const savedUserForFollow = state.user;
@@ -7304,7 +7043,7 @@
       loginModalSubRemoved: !document.querySelector("#loginModal .modal-sub"),
       updateStatusHiddenBefore,
       updateStatusVisibleAfter,
-      updateStatusHasVersion: updateStatusText.includes("v1.08"),
+      updateStatusHasVersion: updateStatusText.includes("v1.09"),
       autoUpdateDefault,
       autoUpdateAfterToggle,
       linkOpenModeLabels,
@@ -7416,7 +7155,7 @@
     const unitLabelsRemaining = document.querySelectorAll(".sidebar-scroll .unit-label").length;
     document.querySelector("#minViewerPresets .preset-btn[data-value='30']").click();
     document.querySelector("#maxViewerPresets .preset-btn[data-value='100']").click();
-    document.querySelector("#minDatePresets .preset-btn[data-preset='week']").click();
+    document.querySelector("#minFirstBroadcastDaysPresets .preset-btn[data-days='7']").click();
     document.querySelector("#maxUptimePresets .preset-btn[data-minutes='30']").click();
     const clearBtnsVisibleWhenSet = [
       clearViewerBtn,
@@ -7435,15 +7174,15 @@
       minInput: $("minViewersInput").value,
       maxInput: $("maxViewersInput").value,
       clearHidden: clearViewerBtn.classList.contains("hidden"),
-      dateStillSet: state.filters.first_broadcast_min_preset === "week",
+      dateStillSet: state.filters.first_broadcast_min_days === 7,
       uptimeStillSet: state.filters.uptime_preset === "30m",
     };
     clearDateSecBtn.click();
     const afterClearDate = {
-      minPreset: state.filters.first_broadcast_min_preset,
-      maxPreset: state.filters.first_broadcast_max_preset,
-      start: state.filters.first_broadcast_start,
-      end: state.filters.first_broadcast_end,
+      minDays: state.filters.first_broadcast_min_days,
+      maxDays: state.filters.first_broadcast_max_days,
+      minInput: $("minFirstBroadcastDaysInput").value,
+      maxInput: $("maxFirstBroadcastDaysInput").value,
       clearHidden: clearDateSecBtn.classList.contains("hidden"),
       uptimeStillSet: state.filters.uptime_preset === "30m",
     };
@@ -7675,12 +7414,42 @@
       ),
     };
 
+    const rangeSectionKeys = ["viewers", "followers", "first_broadcast", "uptime", "total_hours"];
+    const allRangeFiltersMaxAboveMin = rangeSectionKeys.every((secKey) => {
+      const secEl = document.querySelector(`.filter-section[data-filter-section='${secKey}']`);
+      const groups = secEl ? Array.from(secEl.querySelectorAll(".viewer-preset-group")) : [];
+      if (groups.length !== 2) return false;
+      const labels = groups.map((g) => g.querySelector(".preset-group-label")?.textContent?.trim() || "");
+      const r0 = groups[0].getBoundingClientRect();
+      const r1 = groups[1].getBoundingClientRect();
+      return labels[0] === "상한" && labels[1] === "하한" && r0.bottom <= r1.top + 2;
+    });
+    const allRangeInputsMinLeftMaxRight = rangeSectionKeys.every((secKey) => {
+      const secEl = document.querySelector(`.filter-section[data-filter-section='${secKey}']`);
+      const inputs = secEl ? Array.from(secEl.querySelectorAll(".range-inputs input")) : [];
+      if (inputs.length !== 2) return false;
+      const rLeft = inputs[0].getBoundingClientRect();
+      const rRight = inputs[1].getBoundingClientRect();
+      return (
+        (inputs[0].getAttribute("aria-label") || "").includes("하한") &&
+        (inputs[1].getAttribute("aria-label") || "").includes("상한") &&
+        rLeft.right <= rRight.left + 2
+      );
+    });
+    const v109Checks = {
+      firstBroadcastHeading:
+        document.querySelector(".filter-section[data-filter-section='first_broadcast'] h3")?.textContent?.trim() || "",
+      datePickersRemoved: document.querySelectorAll(".date-picker-btn, .date-picker-native").length === 0,
+      defaultMinDayText: startInput?.value || "",
+      defaultMaxDayText: endInput?.value || "",
+      allRangeFiltersMaxAboveMin,
+      allRangeInputsMinLeftMaxRight,
+    };
+
     return {
       afterMinPreset,
-      afterBothDatePresets,
-      afterPresetRollover,
-      beforeCustomRollover,
-      afterCustomRollover,
+      afterBothDaysPresets,
+      afterDaysTyping,
       equalRowHeightsOk,
       followUiAndHeartChecks: {
         followSectionFirstBeforeCategory,
@@ -7715,6 +7484,7 @@
       v105Checks,
       v106Checks,
       v108Checks,
+      v109Checks,
     };
   };
 

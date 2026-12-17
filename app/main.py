@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from datetime import date, datetime
+import atexit
+from datetime import datetime
 import json
 from pathlib import Path
 import random
@@ -37,11 +38,10 @@ from app.storage import (
     _normalize_filters,
     _normalize_settings,
     get_webview_storage_dir,
-    rollover_first_broadcast_filters,
 )
 
 
-APP_VERSION = "v1.08"
+APP_VERSION = "v1.09"
 GITHUB_REPO = "TejavaMint/chzzk-explorer"
 GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -484,12 +484,6 @@ class Api:
 
     def get_initial_state(self) -> dict[str, Any]:
         filters = self._storage.get_filters()
-        rolled_filters, rolled = rollover_first_broadcast_filters(filters, date.today())
-        if rolled:
-            try:
-                filters = self._storage.set_filters(rolled_filters)
-            except OSError:
-                filters = rolled_filters
         blocked = self._storage.get_blocked_channels()
         user = self._verify_saved_user()
         if user.get("loggedIn"):
@@ -786,13 +780,8 @@ class Api:
             "category_value": params.get("category_value", ""),
             "sort_by": params.get("sort_by", "popular"),
             "follow_filter": params.get("follow_filter", "all"),
-            "first_broadcast_preset": params.get("first_broadcast_preset", ""),
-            "first_broadcast_min_preset": params.get("first_broadcast_min_preset", ""),
-            "first_broadcast_max_preset": params.get("first_broadcast_max_preset", ""),
-            "first_broadcast_detail": bool(params.get("first_broadcast_detail", False)),
-            "first_broadcast_start": params.get("first_broadcast_start", ""),
-            "first_broadcast_end": params.get("first_broadcast_end", ""),
-            "first_broadcast_end_tracks_today": bool(params.get("first_broadcast_end_tracks_today", False)),
+            "first_broadcast_min_days": params.get("first_broadcast_min_days"),
+            "first_broadcast_max_days": params.get("first_broadcast_max_days"),
             "uptime_preset": params.get("uptime_preset", ""),
             "uptime_min_minutes": params.get("uptime_min_minutes"),
             "uptime_max_minutes": params.get("uptime_max_minutes"),
@@ -902,9 +891,9 @@ class Api:
         with self._followed_lock:
             followed_snapshot = set(self._followed_channel_ids) if logged_in else None
 
-        fb_start = saved_filters["first_broadcast_start"]
-        fb_end = saved_filters["first_broadcast_end"]
-        invalid_date_range = bool(fb_start and fb_end and fb_start > fb_end)
+        fb_min = saved_filters["first_broadcast_min_days"]
+        fb_max = saved_filters["first_broadcast_max_days"]
+        invalid_date_range = bool(fb_min is not None and fb_max is not None and fb_min > fb_max)
         search_q = str(params.get("search_query") or "")
 
         stats_snapshot = self._storage.get_channel_stats_snapshot(now_ts=now_ts)
@@ -925,8 +914,8 @@ class Api:
                 category_id=cat_id,
                 min_viewers=saved_filters["min_viewers"],
                 max_viewers=saved_filters["max_viewers"],
-                first_broadcast_start=fb_start,
-                first_broadcast_end=fb_end,
+                first_broadcast_min_days=fb_min,
+                first_broadcast_max_days=fb_max,
                 uptime_min_minutes=u_min,
                 uptime_max_minutes=u_max,
                 include_tags=saved_filters["include_tags"],
@@ -964,8 +953,8 @@ class Api:
             max_followers=f_max,
             min_total_live_hours=h_min,
             max_total_live_hours=h_max,
-            first_broadcast_start=fb_start,
-            first_broadcast_end=fb_end,
+            first_broadcast_min_days=fb_min,
+            first_broadcast_max_days=fb_max,
             uptime_min_minutes=u_min,
             uptime_max_minutes=u_max,
             include_tags=saved_filters["include_tags"],
@@ -2157,31 +2146,28 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (date_ui.get("afterMinPreset") or {}).get("minPresetCount") == 10
             and (date_ui.get("afterMinPreset") or {}).get("maxPresetCount") == 10
             and (date_ui.get("afterMinPreset") or {}).get("minPresetLabels")
-            == ["오늘", "3일", "1주", "2주", "1개월", "2개월", "3개월", "6개월", "1년", "2년"]
+            == ["1일", "3일", "7일", "14일", "30일", "60일", "90일", "180일", "365일", "730일"]
             and (date_ui.get("afterMinPreset") or {}).get("maxPresetLabels")
-            == ["오늘", "3일", "1주", "2주", "1개월", "2개월", "3개월", "6개월", "1년", "2년"]
-            and (date_ui.get("afterMinPreset") or {}).get("twoMonthsActive") is True
-            and (date_ui.get("afterMinPreset") or {}).get("minPresetValue") == "2months"
-            and (date_ui.get("afterMinPreset") or {}).get("maxPresetValue") == ""
-            and bool((date_ui.get("afterMinPreset") or {}).get("startValue"))
-            and (date_ui.get("afterMinPreset") or {}).get("startShortFormatted") is True
-            and (date_ui.get("afterMinPreset") or {}).get("endValue") == ""
+            == ["1일", "3일", "7일", "14일", "30일", "60일", "90일", "180일", "365일", "730일"]
+            and (date_ui.get("afterMinPreset") or {}).get("days30Active") is True
+            and (date_ui.get("afterMinPreset") or {}).get("minDaysValue") == 30
+            and (date_ui.get("afterMinPreset") or {}).get("maxDaysValue") is None
+            and (date_ui.get("afterMinPreset") or {}).get("startInputText") == "30일차"
+            and (date_ui.get("afterMinPreset") or {}).get("endInputText") == "무제한"
             and (date_ui.get("afterMinPreset") or {}).get("clearMinVisible") is True
             and (date_ui.get("afterMinPreset") or {}).get("clearMaxHidden") is True
-            and bool((date_ui.get("afterBothDatePresets") or {}).get("twoYearsEndValue"))
-            and (date_ui.get("afterBothDatePresets") or {}).get("todayActive") is True
-            and (date_ui.get("afterBothDatePresets") or {}).get("minStillActive") is True
-            and bool((date_ui.get("afterBothDatePresets") or {}).get("endValue"))
-            and (date_ui.get("afterBothDatePresets") or {}).get("endShortFormatted") is True
-            and (date_ui.get("afterBothDatePresets") or {}).get("tracksToday") is True
-            and (date_ui.get("afterBothDatePresets") or {}).get("clearMaxVisible") is True
-            and (date_ui.get("afterPresetRollover") or {}).get("movedOneDay") is True
-            and (date_ui.get("beforeCustomRollover") or {}).get("minActiveAfterCustom") is False
-            and (date_ui.get("beforeCustomRollover") or {}).get("minPresetAfterCustom") == ""
-            and (date_ui.get("beforeCustomRollover") or {}).get("startDisplayShort") == "25-01-01"
-            and (date_ui.get("beforeCustomRollover") or {}).get("tracksToday") is True
-            and (date_ui.get("afterCustomRollover") or {}).get("startFixed") is True
-            and (date_ui.get("afterCustomRollover") or {}).get("endMovedToDayAfter") is True
+            and (date_ui.get("afterBothDaysPresets") or {}).get("days730EndText") == "730일차"
+            and (date_ui.get("afterBothDaysPresets") or {}).get("day1Active") is True
+            and (date_ui.get("afterBothDaysPresets") or {}).get("minStillActive") is True
+            and (date_ui.get("afterBothDaysPresets") or {}).get("maxDaysValue") == 1
+            and (date_ui.get("afterBothDaysPresets") or {}).get("endInputText") == "1일차"
+            and (date_ui.get("afterBothDaysPresets") or {}).get("clearMaxVisible") is True
+            and (date_ui.get("afterDaysTyping") or {}).get("minParsedDays") == 14
+            and (date_ui.get("afterDaysTyping") or {}).get("minDisplayText") == "14일차"
+            and (date_ui.get("afterDaysTyping") or {}).get("maxParsedDays") == 60
+            and (date_ui.get("afterDaysTyping") or {}).get("maxDisplayText") == "60일차"
+            and (date_ui.get("afterDaysTyping") or {}).get("daysOnlyUnitIgnoredMonths") == 1
+            and (date_ui.get("afterDaysTyping") or {}).get("clearedCleanly") is True
             and date_ui.get("equalRowHeightsOk") is True
             and (date_ui.get("followUiAndHeartChecks") or {}).get("followSectionFirstBeforeCategory") is True
             and (date_ui.get("followUiAndHeartChecks") or {}).get("followSectionHasNoTitle") is True
@@ -2354,7 +2340,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("blueAccentApplied") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("themeRestoredDark") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("accentRestoredGreen") is True
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.08"
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.09"
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("loginModalSubRemoved") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusHiddenBefore") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusVisibleAfter") is True
@@ -2414,10 +2400,10 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             }
             and (date_ui.get("sectionClearChecks") or {}).get("afterClearDate")
             == {
-                "minPreset": "",
-                "maxPreset": "",
-                "start": "",
-                "end": "",
+                "minDays": None,
+                "maxDays": None,
+                "minInput": "1일차",
+                "maxInput": "무제한",
                 "clearHidden": True,
                 "uptimeStillSet": True,
             }
@@ -2461,6 +2447,12 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (date_ui.get("v108Checks") or {}).get("refreshIconOnly") is True
             and (date_ui.get("v108Checks") or {}).get("blockedBtnShortLabel") is True
             and (date_ui.get("v108Checks") or {}).get("blockToggleDefaultOn") is True
+            and (date_ui.get("v109Checks") or {}).get("firstBroadcastHeading") == "방송 일차"
+            and (date_ui.get("v109Checks") or {}).get("datePickersRemoved") is True
+            and (date_ui.get("v109Checks") or {}).get("defaultMinDayText") == "1일차"
+            and (date_ui.get("v109Checks") or {}).get("defaultMaxDayText") == "무제한"
+            and (date_ui.get("v109Checks") or {}).get("allRangeFiltersMaxAboveMin") is True
+            and (date_ui.get("v109Checks") or {}).get("allRangeInputsMinLeftMaxRight") is True
         )
         report["steps"]["js_query"] = js_res
         report["steps"]["rendered_cards"] = int(rendered_count or 0)
@@ -2830,7 +2822,18 @@ def main() -> None:
         except Exception:
             pass
 
+    def _flush_stats_on_close() -> None:
+        try:
+            api._storage.flush_stats_cache()
+        except OSError:
+            pass
+
+    atexit.register(_flush_stats_on_close)
     window.events.loaded += _mute_explorer_window
+    try:
+        window.events.closing += _flush_stats_on_close
+    except Exception:
+        pass
 
     start_kwargs: dict[str, Any] = {
         "gui": "edgechromium",

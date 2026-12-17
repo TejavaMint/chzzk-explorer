@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import base64
-import calendar
 import copy
 import ctypes
 from ctypes import wintypes
-from datetime import date, timedelta
 import json
 import os
 from pathlib import Path
@@ -21,7 +19,7 @@ from typing import Any
 
 APP_DIR_NAME = "ChzzkExplorer"
 CHANNEL_STATS_TTL_SECONDS = 3600
-_CHANNEL_STATS_PRUNE_SECONDS = 24 * 3600
+_CHANNEL_STATS_PRUNE_SECONDS = 30 * 24 * 3600
 _CHANNEL_STATS_MAX_ENTRIES = 25000
 
 DEFAULT_FILTERS: dict[str, Any] = {
@@ -41,13 +39,8 @@ DEFAULT_FILTERS: dict[str, Any] = {
     "category_id": "",
     "category_value": "",
     "sort_by": "popular",
-    "first_broadcast_preset": "",
-    "first_broadcast_min_preset": "",
-    "first_broadcast_max_preset": "",
-    "first_broadcast_detail": False,
-    "first_broadcast_start": "",
-    "first_broadcast_end": "",
-    "first_broadcast_end_tracks_today": False,
+    "first_broadcast_min_days": None,
+    "first_broadcast_max_days": None,
     "uptime_preset": "",
     "uptime_min_minutes": None,
     "uptime_max_minutes": None,
@@ -58,8 +51,6 @@ DEFAULT_FILTERS: dict[str, Any] = {
     "follow_filter": "all",
 }
 
-_DATE_YMD_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_VALID_DATE_PRESETS = ("today", "3days", "week", "2weeks", "month", "2months", "3months", "6months", "year", "2years")
 _VALID_UPTIME_PRESETS = ("5m", "10m", "30m", "60m", "120m", "180m", "360m", "720m", "1440m", "2880m")
 _VALID_INCLUDE_TAG_SETS = ("virtual", "cam", "male", "female", "custom")
 _VALID_EXCLUDE_TAG_SETS = ("virtual", "cam", "male", "female", "custom")
@@ -79,114 +70,6 @@ _VALID_COLLAPSED_SECTIONS = (
     "include_tags",
     "exclude_tags",
 )
-
-
-def _subtract_months_clamped(base_date: date, months_back: int) -> date:
-    total_months = (base_date.year * 12 + (base_date.month - 1)) - months_back
-    year, month_zero = divmod(total_months, 12)
-    month = month_zero + 1
-    max_day = calendar.monthrange(year, month)[1]
-    return date(year, month, min(base_date.day, max_day))
-
-
-def compute_preset_date(preset: str, today: date | None = None) -> str:
-    """Compute YYYY-MM-DD date string for a single date bound preset."""
-    ref = today or date.today()
-    if preset == "today":
-        return ref.isoformat()
-    if preset == "3days":
-        return (ref - timedelta(days=3)).isoformat()
-    if preset == "week":
-        return (ref - timedelta(days=7)).isoformat()
-    if preset == "2weeks":
-        return (ref - timedelta(days=14)).isoformat()
-    if preset == "month":
-        return _subtract_months_clamped(ref, 1).isoformat()
-    if preset == "2months":
-        return _subtract_months_clamped(ref, 2).isoformat()
-    if preset == "3months":
-        return _subtract_months_clamped(ref, 3).isoformat()
-    if preset == "6months":
-        return _subtract_months_clamped(ref, 6).isoformat()
-    if preset == "year":
-        return _subtract_months_clamped(ref, 12).isoformat()
-    if preset == "2years":
-        return _subtract_months_clamped(ref, 24).isoformat()
-    return ""
-
-
-def compute_preset_date_range(preset: str, today: date | None = None) -> tuple[str, str]:
-    """Compute inclusive YYYY-MM-DD (start, end) range for a date preset."""
-    ref = today or date.today()
-    start_str = compute_preset_date(preset, ref)
-    if not start_str:
-        return "", ""
-    return start_str, ref.isoformat()
-
-
-def rollover_first_broadcast_filters(
-    filters: dict[str, Any],
-    today: date | None = None,
-    prev_today: date | None = None,
-) -> tuple[dict[str, Any], bool]:
-    """Advance date-filter bounds when the calendar day changes."""
-    ref = today or date.today()
-    today_str = ref.isoformat()
-    prev_str = prev_today.isoformat() if prev_today is not None else None
-
-    updated = copy.deepcopy(filters)
-    changed = False
-    min_preset = str(updated.get("first_broadcast_min_preset") or "")
-    max_preset = str(updated.get("first_broadcast_max_preset") or "")
-    legacy_preset = str(updated.get("first_broadcast_preset") or "")
-
-    if min_preset in _VALID_DATE_PRESETS or max_preset in _VALID_DATE_PRESETS:
-        if min_preset in _VALID_DATE_PRESETS:
-            new_start = compute_preset_date(min_preset, ref)
-            if updated.get("first_broadcast_start") != new_start:
-                updated["first_broadcast_start"] = new_start
-                changed = True
-        if max_preset in _VALID_DATE_PRESETS:
-            new_end = compute_preset_date(max_preset, ref)
-            tracks_today = max_preset == "today"
-            if (
-                updated.get("first_broadcast_end") != new_end
-                or bool(updated.get("first_broadcast_end_tracks_today")) != tracks_today
-            ):
-                updated["first_broadcast_end"] = new_end
-                updated["first_broadcast_end_tracks_today"] = tracks_today
-                changed = True
-        else:
-            end_val = str(updated.get("first_broadcast_end") or "")
-            tracks_today = bool(updated.get("first_broadcast_end_tracks_today"))
-            if end_val and (tracks_today or (prev_str is not None and end_val == prev_str)):
-                if end_val != today_str or not tracks_today:
-                    updated["first_broadcast_end"] = today_str
-                    updated["first_broadcast_end_tracks_today"] = True
-                    changed = True
-        return updated, changed
-
-    if legacy_preset in _VALID_DATE_PRESETS:
-        new_start, new_end = compute_preset_date_range(legacy_preset, ref)
-        if (
-            updated.get("first_broadcast_start") != new_start
-            or updated.get("first_broadcast_end") != new_end
-            or not updated.get("first_broadcast_end_tracks_today")
-        ):
-            updated["first_broadcast_start"] = new_start
-            updated["first_broadcast_end"] = new_end
-            updated["first_broadcast_end_tracks_today"] = True
-            changed = True
-    else:
-        end_val = str(updated.get("first_broadcast_end") or "")
-        tracks_today = bool(updated.get("first_broadcast_end_tracks_today"))
-        if end_val and (tracks_today or (prev_str is not None and end_val == prev_str)):
-            if end_val != today_str or not tracks_today:
-                updated["first_broadcast_end"] = today_str
-                updated["first_broadcast_end_tracks_today"] = True
-                changed = True
-
-    return updated, changed
 
 
 class _DATA_BLOB(ctypes.Structure):
@@ -381,29 +264,17 @@ def _normalize_filters(raw: Any) -> dict[str, Any]:
     if raw.get("follow_filter") in _VALID_FOLLOW_FILTERS:
         out["follow_filter"] = raw["follow_filter"]
 
-    preset = raw.get("first_broadcast_preset")
-    if preset == "" or preset in _VALID_DATE_PRESETS:
-        out["first_broadcast_preset"] = preset
-    min_preset = raw.get("first_broadcast_min_preset")
-    if min_preset == "" or min_preset in _VALID_DATE_PRESETS:
-        out["first_broadcast_min_preset"] = min_preset
-    max_preset = raw.get("first_broadcast_max_preset")
-    if max_preset == "" or max_preset in _VALID_DATE_PRESETS:
-        out["first_broadcast_max_preset"] = max_preset
-    if (
-        out["first_broadcast_preset"] in _VALID_DATE_PRESETS
-        and not out["first_broadcast_min_preset"]
-        and not out["first_broadcast_max_preset"]
-        and "first_broadcast_min_preset" not in raw
-    ):
-        out["first_broadcast_min_preset"] = out["first_broadcast_preset"]
-    out["first_broadcast_detail"] = bool(raw.get("first_broadcast_detail", False))
+    for key in ("first_broadcast_min_days", "first_broadcast_max_days"):
+        val = raw.get(key)
+        if val is None or val == "" or isinstance(val, bool):
+            out[key] = None
+        else:
+            try:
+                parsed = int(val)
+                out[key] = parsed if parsed >= 1 else None
+            except (TypeError, ValueError):
+                out[key] = None
 
-    for key in ("first_broadcast_start", "first_broadcast_end"):
-        val = str(raw.get(key) or "").strip()[:10]
-        out[key] = val if _DATE_YMD_RE.match(val) else ""
-
-    out["first_broadcast_end_tracks_today"] = bool(raw.get("first_broadcast_end_tracks_today", False))
     u_preset = raw.get("uptime_preset")
     if u_preset == "" or u_preset in _VALID_UPTIME_PRESETS:
         out["uptime_preset"] = u_preset
@@ -775,13 +646,19 @@ class AppStorage:
             if self._stats_dirty:
                 self._save_stats_cache()
 
-    def get_channel_stats_snapshot(self, now_ts: float | None = None) -> dict[str, dict[str, Any]]:
-        """Return all non-expired (<= 6h TTL) channel follower/hours entries."""
+    def get_channel_stats_snapshot(
+        self,
+        now_ts: float | None = None,
+        *,
+        include_stale: bool = True,
+    ) -> dict[str, dict[str, Any]]:
+        """Return retained (<= 30d SWR, or <= 1h when include_stale=False) channel follower/hours entries."""
         ref_now = time.time() if now_ts is None else float(now_ts)
+        max_age = _CHANNEL_STATS_PRUNE_SECONDS if include_stale else CHANNEL_STATS_TTL_SECONDS
         with self._lock:
             out: dict[str, dict[str, Any]] = {}
             for cid, entry in self._stats_cache.items():
-                if (ref_now - float(entry.get("updatedAt") or 0.0)) <= CHANNEL_STATS_TTL_SECONDS:
+                if (ref_now - float(entry.get("updatedAt") or 0.0)) <= max_age:
                     out[cid] = {
                         "followerCount": entry.get("followerCount"),
                         "totalLiveHours": entry.get("totalLiveHours"),
@@ -791,16 +668,23 @@ class AppStorage:
                     }
             return out
 
-    def get_cached_channel_stats(self, channel_id: str, now_ts: float | None = None) -> dict[str, Any] | None:
+    def get_cached_channel_stats(
+        self,
+        channel_id: str,
+        now_ts: float | None = None,
+        *,
+        include_stale: bool = True,
+    ) -> dict[str, Any] | None:
         cid = str(channel_id or "").strip()
         if not cid:
             return None
         ref_now = time.time() if now_ts is None else float(now_ts)
+        max_age = _CHANNEL_STATS_PRUNE_SECONDS if include_stale else CHANNEL_STATS_TTL_SECONDS
         with self._lock:
             entry = self._stats_cache.get(cid)
             if not entry:
                 return None
-            if (ref_now - float(entry.get("updatedAt") or 0.0)) > CHANNEL_STATS_TTL_SECONDS:
+            if (ref_now - float(entry.get("updatedAt") or 0.0)) > max_age:
                 return None
             return {
                 "followerCount": entry.get("followerCount"),
@@ -817,7 +701,7 @@ class AppStorage:
         *,
         persist: bool = True,
     ) -> dict[str, dict[str, Any]]:
-        """Merge channel follower/total hours updates into the 6h persistent cache."""
+        """Merge channel follower/total hours updates into the persistent SWR cache."""
         if not isinstance(updates, dict) or not updates:
             return {}
         ref_now = time.time() if now_ts is None else float(now_ts)

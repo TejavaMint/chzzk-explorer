@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 import random
 from typing import Any, Iterable
@@ -207,6 +207,16 @@ def _stream_open_ts(stream: dict[str, Any]) -> float:
     return _parse_open_timestamp(str(stream.get("openDate") or ""))
 
 
+@lru_cache(maxsize=8192)
+def _parse_ymd_date(ymd: str) -> date | None:
+    if len(ymd) != 10:
+        return None
+    try:
+        return date.fromisoformat(ymd)
+    except ValueError:
+        return None
+
+
 def apply_filters_and_sort(
     streams: list[dict[str, Any]],
     *,
@@ -219,8 +229,9 @@ def apply_filters_and_sort(
     max_followers: int | None = None,
     min_total_live_hours: int | None = None,
     max_total_live_hours: int | None = None,
-    first_broadcast_start: str = "",
-    first_broadcast_end: str = "",
+    first_broadcast_min_days: int | None = None,
+    first_broadcast_max_days: int | None = None,
+    today_kst: date | None = None,
     uptime_min_minutes: int | None = None,
     uptime_max_minutes: int | None = None,
     now_ts: float | None = None,
@@ -250,11 +261,22 @@ def apply_filters_and_sort(
     has_follower_filter = min_followers is not None or max_followers is not None
     has_total_hours_filter = min_total_live_hours is not None or max_total_live_hours is not None
 
-    fb_start = str(first_broadcast_start or "").strip()[:10]
-    fb_end = str(first_broadcast_end or "").strip()[:10]
-    if fb_start and fb_end and fb_start > fb_end:
+    if (
+        first_broadcast_min_days is not None
+        and first_broadcast_max_days is not None
+        and first_broadcast_min_days > first_broadcast_max_days
+    ):
         return []
-    has_fb_filter = bool(fb_start or fb_end)
+    has_fb_filter = first_broadcast_min_days is not None or first_broadcast_max_days is not None
+    ref_today = (
+        today_kst
+        if today_kst is not None
+        else (
+            datetime.fromtimestamp(now_ts, tz=KST).date()
+            if (has_fb_filter and now_ts is not None)
+            else (datetime.now(KST).date() if has_fb_filter else date.today())
+        )
+    )
 
     if uptime_min_minutes is not None and uptime_max_minutes is not None and uptime_min_minutes > uptime_max_minutes:
         return []
@@ -336,12 +358,13 @@ def apply_filters_and_sort(
                 continue
 
         if has_fb_filter:
-            fb_date = str(stream.get("firstBroadcastDate") or "").strip()[:10]
-            if len(fb_date) != 10:
+            fb_dt = _parse_ymd_date(str(stream.get("firstBroadcastDate") or "").strip()[:10])
+            if fb_dt is None:
                 continue
-            if fb_start and fb_date < fb_start:
+            day_count = max(1, (ref_today - fb_dt).days + 1)
+            if first_broadcast_min_days is not None and day_count < first_broadcast_min_days:
                 continue
-            if fb_end and fb_date > fb_end:
+            if first_broadcast_max_days is not None and day_count > first_broadcast_max_days:
                 continue
 
         if has_uptime_filter:
