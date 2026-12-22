@@ -2774,6 +2774,49 @@ textarea {
   color: var(--chzzk-green);
 }
 
+.live-slot-audio-pan {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+  user-select: none;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-color);
+  color: var(--text-secondary);
+}
+
+.live-slot-audio-pan.pan-left {
+  background: rgba(59, 130, 246, 0.16);
+  border-color: rgba(59, 130, 246, 0.45);
+  color: #60a5fa;
+}
+
+.live-slot-audio-pan.pan-right {
+  background: rgba(249, 115, 22, 0.16);
+  border-color: rgba(249, 115, 22, 0.45);
+  color: #fb923c;
+}
+
+:root[data-theme="light"] .live-slot-audio-pan.pan-left {
+  background: rgba(37, 99, 235, 0.1);
+  border-color: rgba(37, 99, 235, 0.35);
+  color: #1d4ed8;
+}
+
+:root[data-theme="light"] .live-slot-audio-pan.pan-right {
+  background: rgba(234, 88, 12, 0.1);
+  border-color: rgba(234, 88, 12, 0.35);
+  color: #c2410c;
+}
+
 .live-slot-title {
   min-width: 0;
   flex: 1;

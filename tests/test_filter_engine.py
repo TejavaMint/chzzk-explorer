@@ -32,6 +32,7 @@ from app.filter_engine import (
     apply_filters_and_sort,
 )
 from app.live_pane_manager import (
+    LIVE_AUDIO_PAN_JS,
     LIVE_AUTO_SETUP_JS,
     LIVE_CHAT_POPUP_CSS,
     LIVE_CHAT_RANKING_CSS,
@@ -39,9 +40,11 @@ from app.live_pane_manager import (
     LIVE_INIT_DOCUMENT_JS,
     LIVE_LATENCY_MONITOR_JS,
     LivePaneManager,
+    build_audio_pan_js,
     build_auto_setup_js,
     build_hide_chat_ranking_js,
     compute_physical_bounds,
+    compute_slot_audio_pans,
     extract_live_channel_id,
     validate_slot_index,
 )
@@ -661,7 +664,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
             self.assertEqual([x["liveId"] for x in fetched], [1, 2, 3, 4])
 
     def test_settings_persistence_and_browser_launch_helpers(self) -> None:
-        self.assertEqual(APP_VERSION, "v1.09")
+        self.assertEqual(APP_VERSION, "v1.10")
         free_port = _find_free_local_port()
         self.assertTrue(1 <= free_port <= 65535)
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -678,6 +681,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "auto_check_update": False,
                     "live_layout_mode": "auto",
                     "live_slot_count": 2,
+                    "live_audio_stereo_split": False,
                     "latency_correction_mode": "instant",
                     "latency_smooth_speed": 1.1,
                     "auto_latency_enabled": False,
@@ -698,6 +702,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "auto_check_update": True,
                     "live_layout_mode": "vertical",
                     "live_slot_count": 3,
+                    "live_audio_stereo_split": True,
                     "latency_correction_mode": "smooth",
                     "latency_smooth_speed": 1.35,
                     "auto_latency_enabled": True,
@@ -718,6 +723,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "auto_check_update": True,
                     "live_layout_mode": "vertical",
                     "live_slot_count": 3,
+                    "live_audio_stereo_split": True,
                     "latency_correction_mode": "smooth",
                     "latency_smooth_speed": 1.35,
                     "auto_latency_enabled": True,
@@ -750,6 +756,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "auto_check_update": True,
                     "live_layout_mode": "vertical",
                     "live_slot_count": 3,
+                    "live_audio_stereo_split": True,
                     "latency_correction_mode": "instant",
                     "latency_smooth_speed": 1.5,
                     "auto_latency_enabled": True,
@@ -775,6 +782,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "auto_check_update": True,
                     "live_layout_mode": "vertical",
                     "live_slot_count": 3,
+                    "live_audio_stereo_split": True,
                     "latency_correction_mode": "instant",
                     "latency_smooth_speed": 1.5,
                     "auto_latency_enabled": True,
@@ -1825,9 +1833,10 @@ class NormalizeAndStorageTests(unittest.TestCase):
         # Full document reload on same live page still re-runs auto setup (even with auto_setup_pending=False)
         self.assertTrue(mgr4._handle_slot_live_url(core, 0, "https://chzzk.naver.com/live/ch_first", is_spa=False))
         self.assertEqual(mgr4.get_state()["slots"][0]["autoSetupCount"], 1)
-        self.assertEqual(len(core.scripts), 4)
+        self.assertEqual(len(core.scripts), 5)
         self.assertIn("__chzzkSetHideChatRanking(true)", core.scripts[0])
-        self.assertIn("window.__chzzkAutoLiveMinRunMs = 0;", core.scripts[3])
+        self.assertIn("__chzzkSetAudioPan", core.scripts[3])
+        self.assertIn("window.__chzzkAutoLiveMinRunMs = 0;", core.scripts[4])
         self.assertEqual(nav_events, [])
 
         # Same live URL query/hash update in SPA does not restart auto-setup
@@ -2078,6 +2087,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
         self.assertEqual(parse_version_tuple("v1.2.3"), (1, 2, 3))
         self.assertTrue(is_newer_version("v1.01", "v1.00"))
         self.assertTrue(is_newer_version("v1.10", "v1.09"))
+        self.assertTrue(is_newer_version("v1.11", "v1.10"))
         self.assertTrue(is_newer_version("v1.0.1", "v1.00"))
         self.assertFalse(is_newer_version("v1.00", "v1.00"))
         self.assertFalse(is_newer_version("v1.0", "v1.00"))
@@ -2100,13 +2110,13 @@ class NormalizeAndStorageTests(unittest.TestCase):
             api = Api(storage=storage, smoke_mode=False)
 
             newer_payload = {
-                "tag_name": "v1.10",
-                "name": "CHZZK Explorer v1.10",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.10",
+                "tag_name": "v1.11",
+                "name": "CHZZK Explorer v1.11",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.11",
                 "assets": [
                     {
                         "name": "ChzzkExplorer.exe",
-                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.10/ChzzkExplorer.exe",
+                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.11/ChzzkExplorer.exe",
                     }
                 ],
             }
@@ -2114,12 +2124,12 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 upd = api.check_for_updates()
             self.assertTrue(upd["ok"])
             self.assertTrue(upd["hasUpdate"])
-            self.assertEqual(upd["latestVersion"], "v1.10")
+            self.assertEqual(upd["latestVersion"], "v1.11")
             self.assertTrue(upd["downloadUrl"].endswith("/ChzzkExplorer.exe"))
 
             same_payload = {
-                "tag_name": "v1.09",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.09",
+                "tag_name": "v1.10",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.10",
                 "assets": [],
             }
             with patch("app.main.requests.get", return_value=_MockResp(200, same_payload)):
@@ -2854,6 +2864,169 @@ class V105FeatureTests(unittest.TestCase):
             q_inv = api.query_lives({"first_broadcast_min_days": 30, "first_broadcast_max_days": 7})
             self.assertTrue(q_inv["invalidDateRange"])
             self.assertEqual(q_inv["items"], [])
+
+    def test_v110_latency_clock_latch_and_stereo_audio_split(self) -> None:
+        # 1. Settings default & persistence for live_audio_stereo_split
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = Path(tmpdir) / "config.json"
+            s1 = AppStorage(config_path=cfg)
+            self.assertIs(s1.get_settings()["live_audio_stereo_split"], False)
+            s1.set_settings({"live_audio_stereo_split": True})
+            s2 = AppStorage(config_path=cfg)
+            self.assertIs(s2.get_settings()["live_audio_stereo_split"], True)
+
+        # 2. Pure helper compute_slot_audio_pans matrix
+        def _slot(active: bool, cid: str = "", muted: bool = False) -> dict:
+            return {"active": active, "channel_id": cid, "player_muted": muted}
+
+        self.assertEqual(
+            compute_slot_audio_pans(False, True, 2, [_slot(True, "ch_a"), _slot(True, "ch_b")]),
+            ["stereo", "stereo", "stereo"],
+        )
+        self.assertEqual(
+            compute_slot_audio_pans(True, False, 2, [_slot(True, "ch_a"), _slot(True, "ch_b")]),
+            ["stereo", "stereo", "stereo"],
+        )
+        self.assertEqual(
+            compute_slot_audio_pans(True, True, 2, [_slot(True, "ch_a"), _slot(False)]),
+            ["stereo", "stereo", "stereo"],
+        )
+        self.assertEqual(
+            compute_slot_audio_pans(True, True, 2, [_slot(True, "ch_a"), _slot(True, "ch_b")]),
+            ["left", "right", "stereo"],
+        )
+        # 3-slot mode with exactly 2 active slots maps lower index -> left, higher -> right
+        self.assertEqual(
+            compute_slot_audio_pans(True, True, 3, [_slot(True, "ch_a"), _slot(False), _slot(True, "ch_c")]),
+            ["left", "stereo", "right"],
+        )
+        # 3 active slots reverts all to stereo
+        self.assertEqual(
+            compute_slot_audio_pans(True, True, 3, [_slot(True, "ch_a"), _slot(True, "ch_b"), _slot(True, "ch_c")]),
+            ["stereo", "stereo", "stereo"],
+        )
+        # Muting either stream reverts both to stereo
+        self.assertEqual(
+            compute_slot_audio_pans(True, True, 2, [_slot(True, "ch_a", muted=True), _slot(True, "ch_b")]),
+            ["stereo", "stereo", "stereo"],
+        )
+        self.assertEqual(
+            compute_slot_audio_pans(True, True, 2, [_slot(True, "ch_a"), _slot(True, "ch_b", muted=True)]),
+            ["stereo", "stereo", "stereo"],
+        )
+
+        # 3. LivePaneManager transitions + on_audio_pan_changed callback
+        pan_events: list[list[str]] = []
+        done_event = threading.Event()
+
+        def _on_pans(pans: list[str]) -> None:
+            pan_events.append(list(pans))
+            done_event.set()
+
+        mgr = LivePaneManager(on_audio_pan_changed=_on_pans, slot_count=3, audio_stereo_split=False)
+        mgr._window = None
+        mgr.set_live_mode(True, mode="horizontal", slot_count=3)
+        mgr.load_slot(0, "ch_alpha", "알파", "제목1")
+        mgr.load_slot(1, "ch_beta", "베타", "제목2")
+        self.assertEqual([s["audioPan"] for s in mgr.get_state()["slots"]], ["stereo", "stereo", "stereo"])
+
+        done_event.clear()
+        st = mgr.set_audio_stereo_split(True)
+        self.assertTrue(st["audioStereoSplit"])
+        self.assertEqual([s["audioPan"] for s in st["slots"]], ["left", "right", "stereo"])
+        self.assertTrue(done_event.wait(2.0))
+        self.assertEqual(pan_events[-1], ["left", "right", "stereo"])
+
+        # Mute slot 0 via chzzk_audio_state -> reverts to stereo
+        done_event.clear()
+        mgr._handle_slot_web_message(0, json.dumps({"type": "chzzk_audio_state", "channelId": "ch_alpha", "muted": True}))
+        self.assertEqual([s["audioPan"] for s in mgr.get_state()["slots"]], ["stereo", "stereo", "stereo"])
+        self.assertTrue(mgr.get_state()["slots"][0]["playerMuted"])
+        self.assertTrue(done_event.wait(2.0))
+        self.assertEqual(pan_events[-1], ["stereo", "stereo", "stereo"])
+
+        # Unmute slot 0 -> restores L/R
+        done_event.clear()
+        mgr._handle_slot_web_message(0, json.dumps({"type": "chzzk_audio_state", "channelId": "ch_alpha", "muted": False}))
+        self.assertEqual([s["audioPan"] for s in mgr.get_state()["slots"]], ["left", "right", "stereo"])
+        self.assertTrue(done_event.wait(2.0))
+        self.assertEqual(pan_events[-1], ["left", "right", "stereo"])
+
+        # Add 3rd active stream -> reverts to stereo
+        mgr.load_slot(2, "ch_gamma", "감마", "제목3")
+        self.assertEqual([s["audioPan"] for s in mgr.get_state()["slots"]], ["stereo", "stereo", "stereo"])
+
+        # Close middle slot (slot 1) -> slots 0 and 2 split L/R
+        mgr.close_slot(1)
+        self.assertEqual([s["audioPan"] for s in mgr.get_state()["slots"]], ["left", "stereo", "right"])
+
+        # Trim slot count to 2 -> only slot 0 remains active -> reverts to stereo
+        mgr.set_slot_count(2)
+        self.assertEqual([s["audioPan"] for s in mgr.get_state()["slots"]], ["stereo", "stereo", "stereo"])
+
+        # 4. JS static & structural verification for latency latch & Web Audio mono-downmix
+        self.assertIn("clockModeLocked", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("minDiffComp", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("minDiffRaw", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("pendingJumpSec", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("window.__chzzkLatencyDebug", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("syncTrackedVideo(v);", LIVE_LATENCY_MONITOR_JS)
+
+        self.assertIn("createMediaElementSource", LIVE_AUDIO_PAN_JS)
+        self.assertIn("window.__chzzkAudioPanNodes", LIVE_AUDIO_PAN_JS)
+        self.assertIn("if (targetMode === 'stereo' && !entry)", LIVE_AUDIO_PAN_JS)
+        self.assertIn("if (ctx.state !== 'running')", LIVE_AUDIO_PAN_JS)
+        self.assertIn("ll: 0.5, rl: 0.5, lr: 0.0, rr: 0.0", LIVE_AUDIO_PAN_JS)
+        self.assertIn("ll: 0.0, rl: 0.0, lr: 0.5, rr: 0.5", LIVE_AUDIO_PAN_JS)
+        self.assertIn("ll: 1.0, rl: 0.0, lr: 0.0, rr: 1.0", LIVE_AUDIO_PAN_JS)
+        self.assertIn("chzzk_audio_state", LIVE_AUDIO_PAN_JS)
+        self.assertIn('"left"', build_audio_pan_js("left"))
+        self.assertIn('"stereo"', build_audio_pan_js("invalid"))
+
+        # Optional Node runtime check for clock latch & consecutive jump smoothing
+        import shutil
+        import subprocess
+        if shutil.which("node"):
+            js_probe = r"""
+const assert = (cond, msg) => { if (!cond) { console.error('FAIL:', msg); process.exit(1); } };
+let clockMode = 'compensated', clockModeLocked = false, minDiffComp = Infinity, minDiffRaw = Infinity, clockProbeCount = 0, lastClockOffsetMs = null;
+const resetClockLatch = () => { clockMode = 'compensated'; clockModeLocked = false; minDiffComp = Infinity; minDiffRaw = Infinity; clockProbeCount = 0; };
+let offMs = -2700, nowMs = 1700000010000;
+const getClockOffsetMs = () => offMs;
+const getServerNowMs = () => nowMs + getClockOffsetMs();
+const compensateRawLatency = (rawMs, pdtMs) => {
+  const rawSec = rawMs / 1000, o = getClockOffsetMs(), compSec = (rawMs + o) / 1000;
+  if (lastClockOffsetMs !== null && Math.abs(o - lastClockOffsetMs) > 250) resetClockLatch();
+  lastClockOffsetMs = o;
+  let chosenSec = compSec;
+  if (Math.abs(o) > 250) {
+    if (!clockModeLocked) {
+      if (compSec < -0.5 && rawSec >= 0.5) { clockMode = 'raw'; clockModeLocked = true; }
+      else if (typeof pdtMs === 'number' && pdtMs > 1e12) {
+        const pdtServerSec = (getServerNowMs() - pdtMs) / 1000;
+        minDiffComp = Math.min(minDiffComp, pdtServerSec - compSec);
+        minDiffRaw = Math.min(minDiffRaw, pdtServerSec - rawSec);
+        clockProbeCount += 1;
+        if (clockProbeCount >= 4) {
+          clockMode = (Math.abs(minDiffRaw) + 0.35 < Math.abs(minDiffComp)) ? 'raw' : 'compensated';
+          clockModeLocked = true;
+        }
+      }
+    }
+    chosenSec = clockMode === 'raw' ? rawSec : compSec;
+  }
+  return chosenSec < 0 ? 0 : chosenSec;
+};
+// Simulate sawtooth pdtServerSec oscillating 3.6s .. 6.5s while rawMs=6300 & offset=-2700 (true=3.6s)
+const pdtDeltas = [3.6, 5.2, 6.4, 3.8, 6.5, 3.7, 6.3, 4.0];
+const out = pdtDeltas.map((d) => compensateRawLatency(6300, getServerNowMs() - d * 1000));
+assert(clockModeLocked === true && clockMode === 'compensated', 'expected compensated latch');
+assert(out.every((v) => Math.abs(v - 3.6) < 0.05), 'unexpected oscillation: ' + JSON.stringify(out));
+console.log('NODE_LATCH_OK');
+"""
+            res = subprocess.run(["node", "-e", js_probe], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, f"node failed: {res.stderr}")
+            self.assertIn("NODE_LATCH_OK", res.stdout)
 
 
 class LiveApiSmokeTests(unittest.TestCase):

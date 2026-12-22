@@ -40,6 +40,7 @@
     pendingAutoRefresh: false,
     liveMode: "off",
     liveSlots: [null, null, null],
+    liveSlotAudioPans: ["stereo", "stereo", "stereo"],
     liveFollowSeq: [0, 0, 0],
     liveLayoutRaf: null,
     liveAutoResizeTimer: null,
@@ -59,6 +60,7 @@
       auto_check_update: false,
       live_layout_mode: "auto",
       live_slot_count: 2,
+      live_audio_stereo_split: false,
       latency_correction_mode: "instant",
       latency_smooth_speed: 1.1,
       auto_latency_enabled: false,
@@ -67,7 +69,7 @@
       hide_chat_ranking: false,
       block_filter_enabled: true,
     },
-    appVersion: "v1.09",
+    appVersion: "v1.10",
     updateInfo: null,
     pollGen: 0,
     settingsSeq: 0,
@@ -2821,6 +2823,47 @@
     latEl.title = tipParts.join(" · ");
   }
 
+  function renderLiveSlotAudioPanUi(slotIdx) {
+    const panEl = $(`liveSlotAudioPan${slotIdx}`);
+    if (!panEl) return;
+    const info = state.liveSlots[slotIdx];
+    const active = Boolean(info && info.channelId);
+    const pan = active ? String(state.liveSlotAudioPans?.[slotIdx] || "stereo") : "stereo";
+    panEl.classList.remove("pan-left", "pan-right");
+    if (pan === "left") {
+      panEl.textContent = "L";
+      panEl.title = "왼쪽 채널로 출력 중";
+      panEl.classList.add("pan-left");
+      panEl.classList.remove("hidden");
+    } else if (pan === "right") {
+      panEl.textContent = "R";
+      panEl.title = "오른쪽 채널로 출력 중";
+      panEl.classList.add("pan-right");
+      panEl.classList.remove("hidden");
+    } else {
+      panEl.textContent = "";
+      panEl.title = "";
+      panEl.classList.add("hidden");
+    }
+  }
+
+  function applyLiveAudioPans(pans) {
+    if (!Array.isArray(pans)) return;
+    for (let idx = 0; idx < MAX_LIVE_SLOTS; idx += 1) {
+      const raw = pans[idx];
+      state.liveSlotAudioPans[idx] = raw === "left" || raw === "right" ? raw : "stereo";
+      renderLiveSlotAudioPanUi(idx);
+    }
+  }
+
+  function syncLiveAudioPansFromState(paneState) {
+    const slots = paneState && Array.isArray(paneState.slots) ? paneState.slots : null;
+    if (!slots) return;
+    applyLiveAudioPans(
+      [0, 1, 2].map((idx) => (slots[idx] && typeof slots[idx].audioPan === "string" ? slots[idx].audioPan : "stereo"))
+    );
+  }
+
   function renderLiveSlotUi(slotIdx) {
     const info = state.liveSlots[slotIdx];
     const slotEl = $(`liveSlot${slotIdx}`);
@@ -2846,6 +2889,7 @@
       }
     }
 
+    renderLiveSlotAudioPanUi(slotIdx);
     renderLiveSlotLatencyUi(slotIdx);
 
     const loggedIn = Boolean(state.user && state.user.loggedIn);
@@ -3135,6 +3179,10 @@
     if (!info || info.channelId !== channelId || !stats || typeof stats !== "object") return;
     info.latencyStats = stats;
     renderLiveSlotLatencyUi(slotIdx);
+  };
+
+  window.__onLiveAudioPanChanged = (pans) => {
+    applyLiveAudioPans(pans);
   };
 
   function refreshAllLiveSlotFollows() {
@@ -3618,6 +3666,7 @@
         state.liveFollowSeq[idx] += 1;
         state.liveSlots[idx] = null;
       }
+      applyLiveAudioPans(["stereo", "stereo", "stereo"]);
       syncLiveSlotCountUi();
       const p = apiCall("set_live_mode", false, null, "off", slotCount).catch((err) => {
         showToast(`라이브 모드 종료 실패: ${err.message || err}`);
@@ -3702,6 +3751,8 @@
     );
     if (!res?.ok) {
       showToast(res?.error || "라이브 화면을 불러오지 못했습니다.");
+    } else if (res?.state) {
+      syncLiveAudioPansFromState(res.state);
     }
   }
 
@@ -3709,7 +3760,10 @@
     state.liveFollowSeq[slotIdx] += 1;
     state.liveSlots[slotIdx] = null;
     renderLiveSlotUi(slotIdx);
-    await apiCall("close_live_slot", slotIdx).catch(() => {});
+    const res = await apiCall("close_live_slot", slotIdx).catch(() => null);
+    if (res?.state) {
+      syncLiveAudioPansFromState(res.state);
+    }
   }
 
   async function reloadLiveSlot(slotIdx) {
@@ -3963,6 +4017,11 @@
     const autoDisableNotifyToggle = $("autoDisableNotifyToggle");
     if (autoDisableNotifyToggle) autoDisableNotifyToggle.checked = autoDisableNotify;
 
+    const liveAudioSplit = Boolean(state.settings.live_audio_stereo_split);
+    state.settings.live_audio_stereo_split = liveAudioSplit;
+    const liveAudioSplitToggle = $("liveAudioStereoSplitToggle");
+    if (liveAudioSplitToggle) liveAudioSplitToggle.checked = liveAudioSplit;
+
     const hideChatRanking = Boolean(state.settings.hide_chat_ranking);
     state.settings.hide_chat_ranking = hideChatRanking;
     const hideChatRankingToggle = $("hideChatRankingToggle");
@@ -3977,7 +4036,7 @@
     const autoCheckCb = $("autoCheckUpdateCheckbox");
     if (autoCheckCb) autoCheckCb.checked = Boolean(state.settings.auto_check_update);
     const versionBadge = $("appVersionBadge");
-    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.09";
+    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.10";
     syncCollapsedFilterSectionsUi();
     syncLiveSlotCountUi();
   }
@@ -3986,7 +4045,7 @@
     const statusEl = $("updateCheckStatus");
     if (!statusEl || !info) return;
     statusEl.innerHTML = "";
-    const version = state.appVersion || "v1.09";
+    const version = state.appVersion || "v1.10";
     if (info.checking) {
       statusEl.textContent = `업데이트 확인 중... (현재 ${version})`;
       statusEl.classList.remove("hidden");
@@ -4019,7 +4078,7 @@
   }
 
   async function runUpdateCheck({ silent = false } = {}) {
-    const version = state.appVersion || "v1.09";
+    const version = state.appVersion || "v1.10";
     const btn = $("checkUpdateBtn");
     if (btn) btn.disabled = true;
     renderUpdateStatusEl({ checking: true });
@@ -5237,6 +5296,12 @@
       syncSettingsUi();
       saveSettingsPatch({ auto_disable_follow_notification: checked });
     });
+    $("liveAudioStereoSplitToggle")?.addEventListener("change", (ev) => {
+      const checked = Boolean(ev.target.checked);
+      state.settings.live_audio_stereo_split = checked;
+      syncSettingsUi();
+      saveSettingsPatch({ live_audio_stereo_split: checked });
+    });
     $("hideChatRankingToggle")?.addEventListener("change", (ev) => {
       const checked = Boolean(ev.target.checked);
       state.settings.hide_chat_ranking = checked;
@@ -5330,7 +5395,7 @@
 
     const initial = await apiCall("get_initial_state");
     state.smokeMode = Boolean(initial.smokeMode);
-    state.appVersion = initial.appVersion || "v1.09";
+    state.appVersion = initial.appVersion || "v1.10";
     state.tagSetsMeta = initial.tagSets || {};
     state.filters = { ...state.filters, ...(initial.filters || {}) };
     state.settings = { ...state.settings, ...(initial.settings || {}) };
@@ -6005,10 +6070,106 @@
         stateAfterThreeSlots?.slots?.[2]?.webviewCreated === true
       );
 
+      // Stereo audio split verification across 2 active, mute-1, unmute, 3 active, 1 active, and OFF
+      const audioSplitToggleEl = $("liveAudioStereoSplitToggle");
+      if (audioSplitToggleEl) {
+        audioSplitToggleEl.checked = true;
+        audioSplitToggleEl.dispatchEvent(new Event("change"));
+      }
+      await new Promise((r) => setTimeout(r, 350));
+      const stAudioThree = await apiCall("get_live_pane_state");
+      const threeActiveRevertsStereo = Boolean(
+        stAudioThree?.audioStereoSplit === true &&
+        stAudioThree?.slots?.[0]?.audioPan === "stereo" &&
+        stAudioThree?.slots?.[1]?.audioPan === "stereo" &&
+        stAudioThree?.slots?.[2]?.audioPan === "stereo" &&
+        $("liveSlotAudioPan0")?.classList.contains("hidden") &&
+        $("liveSlotAudioPan1")?.classList.contains("hidden")
+      );
+      await closeLiveSlot(2);
+      await new Promise((r) => setTimeout(r, 450));
+      const stAudioTwo = await apiCall("get_live_pane_state");
+      const twoActivePanLeftRight = Boolean(
+        stAudioTwo?.slots?.[0]?.audioPan === "left" &&
+        stAudioTwo?.slots?.[1]?.audioPan === "right" &&
+        stAudioTwo?.slots?.[2]?.audioPan === "stereo"
+      );
+      const badgesLRVisible = Boolean(
+        !$("liveSlotAudioPan0")?.classList.contains("hidden") &&
+        $("liveSlotAudioPan0")?.textContent?.trim() === "L" &&
+        !$("liveSlotAudioPan1")?.classList.contains("hidden") &&
+        $("liveSlotAudioPan1")?.textContent?.trim() === "R" &&
+        $("liveSlotAudioPan2")?.classList.contains("hidden")
+      );
+      const pAudio0 = await apiCall("inspect_live_slot_player", 0);
+      const pAudio1 = await apiCall("inspect_live_slot_player", 1);
+      const webAudioAttachedRunning = Boolean(
+        pAudio0?.audioPan?.mode === "left" &&
+        pAudio0?.audioPan?.attached === true &&
+        pAudio0?.audioPan?.ctxState === "running" &&
+        pAudio0?.audioPan?.gains?.ll === 0.5 &&
+        pAudio0?.audioPan?.gains?.rl === 0.5 &&
+        pAudio0?.audioPan?.gains?.lr === 0 &&
+        pAudio0?.audioPan?.gains?.rr === 0 &&
+        pAudio1?.audioPan?.mode === "right" &&
+        pAudio1?.audioPan?.attached === true &&
+        pAudio1?.audioPan?.ctxState === "running" &&
+        pAudio1?.audioPan?.gains?.ll === 0 &&
+        pAudio1?.audioPan?.gains?.rl === 0 &&
+        pAudio1?.audioPan?.gains?.lr === 0.5 &&
+        pAudio1?.audioPan?.gains?.rr === 0.5
+      );
+      await apiCall("smoke_set_live_slot_muted", 0, true);
+      await new Promise((r) => setTimeout(r, 450));
+      const stAudioMuted = await apiCall("get_live_pane_state");
+      const mutedOneRevertsStereo = Boolean(
+        stAudioMuted?.slots?.[0]?.playerMuted === true &&
+        stAudioMuted?.slots?.[0]?.audioPan === "stereo" &&
+        stAudioMuted?.slots?.[1]?.audioPan === "stereo" &&
+        $("liveSlotAudioPan0")?.classList.contains("hidden") &&
+        $("liveSlotAudioPan1")?.classList.contains("hidden")
+      );
+      await apiCall("smoke_set_live_slot_muted", 0, false);
+      await new Promise((r) => setTimeout(r, 450));
+      const stAudioUnmuted = await apiCall("get_live_pane_state");
+      const unmutedRestoresLR = Boolean(
+        stAudioUnmuted?.slots?.[0]?.playerMuted === false &&
+        stAudioUnmuted?.slots?.[0]?.audioPan === "left" &&
+        stAudioUnmuted?.slots?.[1]?.audioPan === "right" &&
+        $("liveSlotAudioPan0")?.textContent?.trim() === "L" &&
+        $("liveSlotAudioPan1")?.textContent?.trim() === "R"
+      );
+
       // Switch live slot count 3 -> 1 via split sidebar button [1] -> keeps slot 0 playing without reload, closes slots 1 & 2
       liveBtn1.click();
-      await new Promise((r) => setTimeout(r, 220));
+      await new Promise((r) => setTimeout(r, 250));
       const stateAfterOneSlot = await apiCall("get_live_pane_state");
+      const oneActiveRevertsStereo = Boolean(
+        stateAfterOneSlot?.slots?.[0]?.audioPan === "stereo" &&
+        $("liveSlotAudioPan0")?.classList.contains("hidden")
+      );
+      if (audioSplitToggleEl) {
+        audioSplitToggleEl.checked = false;
+        audioSplitToggleEl.dispatchEvent(new Event("change"));
+      }
+      await new Promise((r) => setTimeout(r, 250));
+      const stAudioOff = await apiCall("get_live_pane_state");
+      const restoredOffStereo = Boolean(
+        stAudioOff?.audioStereoSplit === false &&
+        stAudioOff?.slots?.[0]?.audioPan === "stereo"
+      );
+      const audioSplitLiveChecks = {
+        threeActiveRevertsStereo,
+        twoActivePanLeftRight,
+        badgesLRVisible,
+        webAudioAttachedRunning,
+        mutedOneRevertsStereo,
+        unmutedRestoresLR,
+        oneActiveRevertsStereo,
+        restoredOffStereo,
+        pAudio0: pAudio0?.audioPan || null,
+        pAudio1: pAudio1?.audioPan || null,
+      };
       const oneSlotTrimmedCleanly = Boolean(
         stateAfterOneSlot?.slotCount === 1 &&
         $("liveSlot1").classList.contains("hidden") &&
@@ -6225,6 +6386,7 @@
           followedMapSyncedNotify,
         },
         chatRankingLiveChecks,
+        audioSplitLiveChecks,
         liveLinkNavChecks,
         latencyUiChecks: {
           latencyLeftOfCatchup,
@@ -6915,14 +7077,28 @@
     const liveLayoutAfterVerticalClick = state.settings.live_layout_mode;
     document.querySelector("#liveLayoutModeGroup .seg-btn[data-value='auto']").click();
 
-    // Chat ranking & Latency correction settings checks (liveSlotCount & contextMenu removed in v1.04)
+    // Audio split, Chat ranking & Latency correction settings checks (liveSlotCount & contextMenu removed in v1.04)
     const layoutModeCard = $("liveLayoutModeGroup")?.closest(".setting-group");
+    const audioSplitGroup = $("settingsLiveAudioGroup");
     const chatRankingGroup = $("settingsChatRankingGroup");
     const latencyGroup = $("settingsLatencyGroup");
     const liveSlotCountSettingRemoved = !$("liveSlotCountGroup");
     const contextMenuRemoved = !$("liveSlotContextMenu");
-    const chatRankingAfterLayoutMode = Boolean(layoutModeCard && chatRankingGroup && layoutModeCard.nextElementSibling === chatRankingGroup);
+    const audioSplitAfterLayoutMode = Boolean(layoutModeCard && audioSplitGroup && layoutModeCard.nextElementSibling === audioSplitGroup);
+    const chatRankingAfterAudioSplit = Boolean(audioSplitGroup && chatRankingGroup && audioSplitGroup.nextElementSibling === chatRankingGroup);
     const latencyAfterChatRanking = Boolean(chatRankingGroup && latencyGroup && chatRankingGroup.nextElementSibling === latencyGroup);
+    const audioSplitEl = $("liveAudioStereoSplitToggle");
+    const audioSplitDefaultOff = Boolean(audioSplitEl && !audioSplitEl.checked);
+    if (audioSplitEl) {
+      audioSplitEl.checked = true;
+      audioSplitEl.dispatchEvent(new Event("change"));
+    }
+    const audioSplitAfterOn = state.settings.live_audio_stereo_split === true;
+    if (audioSplitEl) {
+      audioSplitEl.checked = false;
+      audioSplitEl.dispatchEvent(new Event("change"));
+    }
+    const audioSplitRestored = state.settings.live_audio_stereo_split === false;
     const hideChatRankingEl = $("hideChatRankingToggle");
     const hideChatRankingDefaultOff = Boolean(hideChatRankingEl && !hideChatRankingEl.checked);
     if (hideChatRankingEl) {
@@ -7043,7 +7219,7 @@
       loginModalSubRemoved: !document.querySelector("#loginModal .modal-sub"),
       updateStatusHiddenBefore,
       updateStatusVisibleAfter,
-      updateStatusHasVersion: updateStatusText.includes("v1.09"),
+      updateStatusHasVersion: updateStatusText.includes("v1.10"),
       autoUpdateDefault,
       autoUpdateAfterToggle,
       linkOpenModeLabels,
@@ -7055,7 +7231,11 @@
       liveLayoutAfterVerticalClick,
       liveSlotCountSettingRemoved,
       contextMenuRemoved,
-      chatRankingAfterLayoutMode,
+      audioSplitAfterLayoutMode,
+      chatRankingAfterAudioSplit,
+      audioSplitDefaultOff,
+      audioSplitAfterOn,
+      audioSplitRestored,
       hideChatRankingDefaultOff,
       hideChatRankingAfterOn,
       hideChatRankingRestored,

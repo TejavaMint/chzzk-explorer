@@ -307,6 +307,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_check_update": False,
     "live_layout_mode": "auto",
     "live_slot_count": 2,
+    "live_audio_stereo_split": False,
     "latency_correction_mode": "instant",
     "latency_smooth_speed": 1.1,
     "auto_latency_enabled": False,
@@ -463,6 +464,7 @@ def _normalize_settings(raw: Any) -> dict[str, Any]:
             pass
     out["auto_disable_follow_notification"] = bool(raw.get("auto_disable_follow_notification", False))
     out["hide_chat_ranking"] = bool(raw.get("hide_chat_ranking", False))
+    out["live_audio_stereo_split"] = bool(raw.get("live_audio_stereo_split", False))
     out["block_filter_enabled"] = bool(raw.get("block_filter_enabled", True))
     raw_collapsed = raw.get("collapsed_filter_sections")
     if isinstance(raw_collapsed, list):

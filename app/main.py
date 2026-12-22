@@ -41,7 +41,7 @@ from app.storage import (
 )
 
 
-APP_VERSION = "v1.09"
+APP_VERSION = "v1.10"
 GITHUB_REPO = "TejavaMint/chzzk-explorer"
 GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -358,10 +358,12 @@ class Api:
             on_followed_list=self._on_live_followed_list_detected,
             on_latency_stats=self._on_live_slot_latency_stats,
             on_slot_navigated=self._on_live_slot_navigated,
+            on_audio_pan_changed=self._on_live_audio_pan_changed,
             latency_config=self._storage.get_settings(),
             theme=self._storage.get_settings().get("theme", "dark"),
             slot_count=int(self._storage.get_settings().get("live_slot_count") or 2),
             hide_chat_ranking=bool(self._storage.get_settings().get("hide_chat_ranking", False)),
+            audio_stereo_split=bool(self._storage.get_settings().get("live_audio_stereo_split", False)),
         )
 
         self._cache_lock = threading.Lock()
@@ -1365,6 +1367,7 @@ class Api:
             lat_cfg["serverClockOffsetMs"] = offset_ms
         self._live_panes.set_latency_config(lat_cfg)
         self._live_panes.set_hide_chat_ranking(bool(saved.get("hide_chat_ranking", False)))
+        self._live_panes.set_audio_stereo_split(bool(saved.get("live_audio_stereo_split", False)))
         return {"settings": saved}
 
     def _persist_live_session(self, *, preserve_saved_slots: bool = False) -> None:
@@ -1481,6 +1484,14 @@ class Api:
         if not self._smoke_mode:
             return {"ok": False}
         return self._live_panes.navigate_slot_script(slot_idx, url)
+
+    def smoke_set_live_slot_muted(self, slot_idx: int, muted: bool) -> dict[str, Any]:
+        if not self._smoke_mode:
+            return {"ok": False}
+        return self._live_panes.set_slot_video_muted_script(slot_idx, bool(muted))
+
+    def _on_live_audio_pan_changed(self, pans: list[str]) -> None:
+        self._push_js_event("__onLiveAudioPanChanged", list(pans))
 
     def _on_live_slot_follow_detected(
         self,
@@ -2340,7 +2351,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("blueAccentApplied") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("themeRestoredDark") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("accentRestoredGreen") is True
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.09"
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.10"
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("loginModalSubRemoved") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusHiddenBefore") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusVisibleAfter") is True
@@ -2358,7 +2369,11 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("liveLayoutAfterVerticalClick") == "vertical"
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("liveSlotCountSettingRemoved") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("contextMenuRemoved") is True
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("chatRankingAfterLayoutMode") is True
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("audioSplitAfterLayoutMode") is True
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("chatRankingAfterAudioSplit") is True
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("audioSplitDefaultOff") is True
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("audioSplitAfterOn") is True
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("audioSplitRestored") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("hideChatRankingDefaultOff") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("hideChatRankingAfterOn") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("hideChatRankingRestored") is True
@@ -2540,6 +2555,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
         f_sync = (live_res or {}).get("liveFollowDetectSyncChecks") or {}
         l_ui = (live_res or {}).get("latencyUiChecks") or {}
         rank_ui = (live_res or {}).get("chatRankingLiveChecks") or {}
+        a_split = (live_res or {}).get("audioSplitLiveChecks") or {}
         link_nav = (live_res or {}).get("liveLinkNavChecks") or {}
         real_lat = (p_replace or {}).get("latency") or {}
         live_mode_ok = (
@@ -2623,6 +2639,14 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and rank_ui.get("stylePresentOn") is True
             and rank_ui.get("rankingHiddenOrAbsentOn") is True
             and rank_ui.get("hiddenAttrClearedAfterOff") is True
+            and a_split.get("twoActivePanLeftRight") is True
+            and a_split.get("badgesLRVisible") is True
+            and a_split.get("webAudioAttachedRunning") is True
+            and a_split.get("mutedOneRevertsStereo") is True
+            and a_split.get("unmutedRestoresLR") is True
+            and a_split.get("threeActiveRevertsStereo") is True
+            and a_split.get("oneActiveRevertsStereo") is True
+            and a_split.get("restoredOffStereo") is True
             and link_nav.get("navRpcOk") is True
             and link_nav.get("channelUpdatedToCid1") is True
             and link_nav.get("jsHeaderUpdatedToCid1") is True

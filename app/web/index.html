@@ -658,6 +658,7 @@
         <div class="live-slot-header">
           <div class="live-slot-meta">
             <span class="live-slot-pill">라이브 1</span>
+            <span id="liveSlotAudioPan0" class="live-slot-audio-pan hidden" aria-label="오디오 채널"></span>
             <span id="liveSlotTitle0" class="live-slot-title">비어 있음</span>
           </div>
           <div class="live-slot-actions">
@@ -683,6 +684,7 @@
         <div class="live-slot-header">
           <div class="live-slot-meta">
             <span class="live-slot-pill">라이브 2</span>
+            <span id="liveSlotAudioPan1" class="live-slot-audio-pan hidden" aria-label="오디오 채널"></span>
             <span id="liveSlotTitle1" class="live-slot-title">비어 있음</span>
           </div>
           <div class="live-slot-actions">
@@ -708,6 +710,7 @@
         <div class="live-slot-header">
           <div class="live-slot-meta">
             <span class="live-slot-pill">라이브 3</span>
+            <span id="liveSlotAudioPan2" class="live-slot-audio-pan hidden" aria-label="오디오 채널"></span>
             <span id="liveSlotTitle2" class="live-slot-title">비어 있음</span>
           </div>
           <div class="live-slot-actions">
@@ -943,6 +946,17 @@
           </div>
         </div>
 
+        <div class="setting-group" id="settingsLiveAudioGroup">
+          <div class="setting-item-title">오디오 설정</div>
+          <div class="setting-toggle-row">
+            <span class="setting-toggle-label">라이브 2개 좌우 소리 분리</span>
+            <label class="toggle-switch" for="liveAudioStereoSplitToggle">
+              <input type="checkbox" id="liveAudioStereoSplitToggle" aria-label="라이브 2개 좌우 소리 분리" />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+        </div>
+
         <div class="setting-group" id="settingsChatRankingGroup">
           <div class="setting-item-title">채팅창 설정</div>
           <div class="setting-toggle-row">
@@ -1028,7 +1042,7 @@
           <div class="version-row">
             <div class="version-info">
               <span class="version-label">현재 버전</span>
-              <span id="appVersionBadge" class="version-badge">v1.09</span>
+              <span id="appVersionBadge" class="version-badge">v1.10</span>
             </div>
             <button id="checkUpdateBtn" type="button" class="btn btn-secondary btn-compact">업데이트 확인</button>
           </div>

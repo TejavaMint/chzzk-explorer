@@ -577,6 +577,7 @@ _INSPECT_PLAYER_JS = r"""
     rebroadcastTriggers: Number(window.__chzzkAutoLiveState?.rebroadcastTriggers || 0),
     follow: window.__chzzkDetectedFollow || null,
     latency: window.__chzzkLatencyState || null,
+    audioPan: window.__chzzkAudioPanState || null,
     cleanbot: (() => { try { return localStorage.getItem('cleanbot'); } catch { return null; } })(),
     hideChatRankingAttr: String(document.documentElement?.dataset?.chzzkHideChatRanking || ''),
     hideChatRankingStylePresent: Boolean(document.getElementById('chzzk-explorer-chat-ranking-style')),
@@ -991,9 +992,24 @@ LIVE_LATENCY_MONITOR_JS = r"""
   let cachedVideo = null;
   let lastPostedSig = '';
   let lastPostedAt = 0;
+  let clockMode = 'compensated';
+  let clockModeLocked = false;
+  let minDiffComp = Infinity;
+  let minDiffRaw = Infinity;
+  let clockProbeCount = 0;
+  let lastClockOffsetMs = null;
+  let pendingJumpSec = null;
   const latWindow = [];
   const seekHookedVideos = typeof WeakSet === 'function' ? new WeakSet() : null;
   const id3Decoder = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
+
+  const resetClockLatch = () => {
+    clockMode = 'compensated';
+    clockModeLocked = false;
+    minDiffComp = Infinity;
+    minDiffRaw = Infinity;
+    clockProbeCount = 0;
+  };
 
   const getClockOffsetMs = () => {
     const cfgOff = Number(window.__chzzkLatencyConfig?.serverClockOffsetMs);
@@ -1153,24 +1169,43 @@ LIVE_LATENCY_MONITOR_JS = r"""
     return null;
   };
 
-  const smoothLatencySample = (v, rawSec) => {
+  const syncTrackedVideo = (v) => {
     if (v && seekHookedVideos && !seekHookedVideos.has(v)) {
       seekHookedVideos.add(v);
       try {
-        v.addEventListener('seeked', () => { latWindow.length = 0; });
+        v.addEventListener('seeked', () => {
+          latWindow.length = 0;
+          pendingJumpSec = null;
+        });
       } catch {}
     }
     if (v !== lastTrackedVideo) {
       lastTrackedVideo = v;
       latWindow.length = 0;
+      pendingJumpSec = null;
+      resetClockLatch();
     }
+  };
+
+  const smoothLatencySample = (v, rawSec) => {
+    syncTrackedVideo(v);
     if (typeof rawSec !== 'number' || !Number.isFinite(rawSec)) {
       return null;
     }
     if (latWindow.length > 0 && Math.abs(rawSec - latWindow[latWindow.length - 1]) >= 2.5) {
-      latWindow.length = 0;
+      if (pendingJumpSec !== null && Math.abs(rawSec - pendingJumpSec) < 2.0) {
+        latWindow.length = 0;
+        latWindow.push(pendingJumpSec, rawSec);
+        pendingJumpSec = null;
+      } else {
+        pendingJumpSec = rawSec;
+        const sortedHold = latWindow.slice().sort((a, b) => a - b);
+        return sortedHold[Math.floor(sortedHold.length / 2)];
+      }
+    } else {
+      pendingJumpSec = null;
+      latWindow.push(rawSec);
     }
-    latWindow.push(rawSec);
     if (latWindow.length > 3) latWindow.shift();
     const sorted = latWindow.slice().sort((a, b) => a - b);
     return sorted[Math.floor(sorted.length / 2)];
@@ -1196,13 +1231,36 @@ LIVE_LATENCY_MONITOR_JS = r"""
     if (typeof rawMs !== 'number' || !Number.isFinite(rawMs)) return null;
     const rawSec = rawMs / 1000;
     const offMs = getClockOffsetMs();
-    let chosenSec = (rawMs + offMs) / 1000;
-    if (Math.abs(offMs) > 250 && typeof pdtMs === 'number') {
-      const pdtServerSec = (getServerNowMs() - pdtMs) / 1000;
-      if (Math.abs(rawSec - pdtServerSec) < Math.abs(chosenSec - pdtServerSec)) {
+    const compSec = (rawMs + offMs) / 1000;
+    if (lastClockOffsetMs !== null && Math.abs(offMs - lastClockOffsetMs) > 250) {
+      resetClockLatch();
+    }
+    lastClockOffsetMs = offMs;
+    let chosenSec = compSec;
+    if (Math.abs(offMs) > 250) {
+      if (!clockModeLocked) {
+        if (compSec < -0.5 && rawSec >= 0.5) {
+          clockMode = 'raw';
+          clockModeLocked = true;
+        } else if (typeof pdtMs === 'number' && pdtMs > 1e12) {
+          const pdtServerSec = (getServerNowMs() - pdtMs) / 1000;
+          if (Number.isFinite(pdtServerSec) && pdtServerSec >= -1.5 && pdtServerSec < 300) {
+            minDiffComp = Math.min(minDiffComp, pdtServerSec - compSec);
+            minDiffRaw = Math.min(minDiffRaw, pdtServerSec - rawSec);
+            clockProbeCount += 1;
+            if (clockProbeCount >= 4) {
+              clockMode = (Math.abs(minDiffRaw) + 0.35 < Math.abs(minDiffComp)) ? 'raw' : 'compensated';
+              clockModeLocked = true;
+            }
+          }
+        }
+      }
+      chosenSec = clockMode === 'raw' ? rawSec : compSec;
+      if (clockMode === 'compensated' && chosenSec < -1.5 && rawSec >= 0 && rawSec < 300) {
         chosenSec = rawSec;
       }
     }
+    window.__chzzkLatencyDebug = { clockMode, clockModeLocked, offMs, pendingJumpSec, clockProbeCount };
     if (Number.isFinite(chosenSec) && chosenSec >= -1.5 && chosenSec < 300) {
       return chosenSec < 0 ? 0 : chosenSec;
     }
@@ -1211,6 +1269,7 @@ LIVE_LATENCY_MONITOR_JS = r"""
 
   const readMetrics = () => {
     const v = getActiveVideo();
+    syncTrackedVideo(v);
     const bufAhead = getVideoBufferAhead(v);
     let latencySec = null;
     let source = '';
@@ -1366,6 +1425,7 @@ LIVE_LATENCY_MONITOR_JS = r"""
     }
     catchingUp = false;
     latWindow.length = 0;
+    pendingJumpSec = null;
     const v = getActiveVideo();
     if (v && v.playbackRate !== 1) {
       try { v.playbackRate = 1.0; } catch {}
@@ -1407,6 +1467,7 @@ LIVE_LATENCY_MONITOR_JS = r"""
         if (edge - v.currentTime > 1.0) {
           v.currentTime = Math.max(v.currentTime, edge - 0.6);
           latWindow.length = 0;
+          pendingJumpSec = null;
           jumped = true;
         }
       } catch {}
@@ -1562,6 +1623,325 @@ LIVE_LATENCY_MONITOR_JS = r"""
 """
 
 
+LIVE_AUDIO_PAN_JS = r"""
+(() => {
+  const m = String(window.location.pathname || '').match(/^\/live\/([A-Za-z0-9_-]{4,64})/);
+  if (!m) return;
+  const channelId = m[1];
+  const token = Date.now() + '_' + Math.random();
+  window.__chzzkAudioPanToken = token;
+
+  if (!window.__chzzkAudioPanNodes || typeof window.__chzzkAudioPanNodes.get !== 'function') {
+    window.__chzzkAudioPanNodes = new WeakMap();
+  }
+  const nodeMap = window.__chzzkAudioPanNodes;
+  const hookedVideos = typeof WeakSet === 'function' ? new WeakSet() : null;
+  const startedAt = Date.now();
+  let targetMode = (
+    window.__chzzkDesiredAudioPan === 'left' || window.__chzzkDesiredAudioPan === 'right'
+  ) ? window.__chzzkDesiredAudioPan : 'stereo';
+  let cachedVideo = null;
+  let wasAudible = false;
+  let lastReportedMuted = null;
+  let lastError = '';
+  let resumeListenersBound = false;
+  let checkTimer = null;
+
+  const normalizeMode = (raw) => (raw === 'left' || raw === 'right') ? raw : 'stereo';
+
+  const getActiveVideo = () => {
+    if (
+      cachedVideo &&
+      cachedVideo.isConnected &&
+      !cachedVideo.closest('#midAdPlayerWrapper, [id*="AdPlayer"]') &&
+      cachedVideo.readyState >= 1
+    ) {
+      return cachedVideo;
+    }
+    const all = Array.from(document.querySelectorAll('video')).filter(
+      (v) => !v.closest('#midAdPlayerWrapper, [id*="AdPlayer"]')
+    );
+    if (!all.length) {
+      cachedVideo = null;
+      return null;
+    }
+    const scored = all.map((v) => {
+      const r = v.getBoundingClientRect();
+      const vis = r.width > 0 && r.height > 0 ? 1 : 0;
+      const inPzp = v.closest('#live_player_layout, .pzp-pc__video, .pzp') ? 1 : 0;
+      const ready = v.readyState >= 2 ? 1 : 0;
+      const playing = !v.paused && ready ? 1 : 0;
+      const area = Math.max(0, r.width * r.height);
+      return { v, score: (inPzp * 1e10) + (vis * 1e9) + (playing * 1e8) + (ready * 1e7) + area };
+    });
+    scored.sort((a, b) => b.score - a.score);
+    cachedVideo = scored[0].v;
+    return cachedVideo;
+  };
+
+  const getMatrixForMode = (mode) => {
+    if (mode === 'left') return { ll: 0.5, rl: 0.5, lr: 0.0, rr: 0.0 };
+    if (mode === 'right') return { ll: 0.0, rl: 0.0, lr: 0.5, rr: 0.5 };
+    return { ll: 1.0, rl: 0.0, lr: 0.0, rr: 1.0 };
+  };
+
+  const ensureAudioContext = () => {
+    if (window.__chzzkAudioPanCtx && window.__chzzkAudioPanCtx.state !== 'closed') {
+      return window.__chzzkAudioPanCtx;
+    }
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (typeof AudioCtx !== 'function') {
+      lastError = 'AudioContext unavailable';
+      return null;
+    }
+    try {
+      const ctx = new AudioCtx();
+      window.__chzzkAudioPanCtx = ctx;
+      return ctx;
+    } catch (err) {
+      lastError = String(err || 'AudioContext create failed');
+      return null;
+    }
+  };
+
+  const bindResumeListeners = () => {
+    if (resumeListenersBound) return;
+    resumeListenersBound = true;
+    const tryResume = () => {
+      const ctx = window.__chzzkAudioPanCtx;
+      if (ctx && ctx.state === 'suspended') {
+        ctx.resume().then(() => applyPan()).catch(() => {});
+      }
+      if (!ctx || ctx.state === 'running') {
+        document.removeEventListener('pointerdown', tryResume, true);
+        document.removeEventListener('keydown', tryResume, true);
+        resumeListenersBound = false;
+      }
+    };
+    document.addEventListener('pointerdown', tryResume, true);
+    document.addEventListener('keydown', tryResume, true);
+  };
+
+  const setGainValue = (gainNode, val, ctx) => {
+    if (!gainNode || !gainNode.gain) return;
+    try {
+      if (ctx && typeof ctx.currentTime === 'number' && typeof gainNode.gain.setTargetAtTime === 'function') {
+        gainNode.gain.setTargetAtTime(val, ctx.currentTime, 0.012);
+        return;
+      }
+    } catch {}
+    try {
+      gainNode.gain.value = val;
+    } catch {}
+  };
+
+  const publishPanState = (v, attached, gains) => {
+    const ctx = window.__chzzkAudioPanCtx || null;
+    window.__chzzkAudioPanState = {
+      mode: targetMode,
+      attached: Boolean(attached),
+      ctxState: ctx ? String(ctx.state || '') : 'none',
+      muted: v ? Boolean(v.muted) : null,
+      volume: v ? Number((v.volume ?? 0).toFixed(3)) : null,
+      paused: v ? Boolean(v.paused) : null,
+      gains,
+      error: lastError,
+    };
+  };
+
+  const reportAudioState = (v) => {
+    if (window.__chzzkAudioPanToken !== token) return;
+    if (!v) return;
+    const silent = Boolean(v.muted || v.volume <= 0.001 || v.paused);
+    if (!silent) {
+      wasAudible = true;
+    } else if (!wasAudible && (Date.now() - startedAt) < 2500) {
+      return;
+    }
+    if (silent !== lastReportedMuted) {
+      lastReportedMuted = silent;
+      try {
+        window.chrome?.webview?.postMessage(JSON.stringify({
+          type: 'chzzk_audio_state',
+          channelId,
+          muted: silent,
+        }));
+      } catch {}
+    }
+  };
+
+  const hookVideoEvents = (v) => {
+    if (!v || !hookedVideos || hookedVideos.has(v)) return;
+    hookedVideos.add(v);
+    const onChange = () => {
+      if (window.__chzzkAudioPanToken !== token) return;
+      reportAudioState(v);
+      applyPan();
+    };
+    ['volumechange', 'play', 'pause', 'playing', 'loadeddata'].forEach((evName) => {
+      try { v.addEventListener(evName, onChange); } catch {}
+    });
+  };
+
+  const applyPan = () => {
+    if (window.__chzzkAudioPanToken !== token) return window.__chzzkAudioPanState || null;
+    const v = getActiveVideo();
+    const desiredGains = getMatrixForMode(targetMode);
+    if (!v) {
+      publishPanState(null, false, desiredGains);
+      return window.__chzzkAudioPanState;
+    }
+    hookVideoEvents(v);
+
+    let entry = nodeMap.get(v) || null;
+    if (targetMode === 'stereo' && !entry) {
+      // Never create AudioContext or attach createMediaElementSource while stereo is requested.
+      publishPanState(v, false, desiredGains);
+      return window.__chzzkAudioPanState;
+    }
+
+    const ctx = ensureAudioContext();
+    if (!ctx) {
+      publishPanState(v, Boolean(entry), desiredGains);
+      return window.__chzzkAudioPanState;
+    }
+
+    if (ctx.state !== 'running') {
+      bindResumeListeners();
+      try {
+        ctx.resume().then(() => {
+          if (window.__chzzkAudioPanToken === token) {
+            applyPan();
+          }
+        }).catch(() => {});
+      } catch {}
+      if (!entry) {
+        // Safety guard: never capture video output while AudioContext is not running.
+        publishPanState(v, false, getMatrixForMode('stereo'));
+        return window.__chzzkAudioPanState;
+      }
+    }
+
+    if (!entry && (targetMode === 'left' || targetMode === 'right')) {
+      try {
+        const src = ctx.createMediaElementSource(v);
+        const inGain = ctx.createGain();
+        inGain.channelCount = 2;
+        inGain.channelCountMode = 'explicit';
+        inGain.channelInterpretation = 'speakers';
+        const splitter = ctx.createChannelSplitter(2);
+        const gLL = ctx.createGain();
+        const gRL = ctx.createGain();
+        const gLR = ctx.createGain();
+        const gRR = ctx.createGain();
+        const merger = ctx.createChannelMerger(2);
+
+        src.connect(inGain);
+        inGain.connect(splitter);
+        splitter.connect(gLL, 0);
+        splitter.connect(gRL, 1);
+        splitter.connect(gLR, 0);
+        splitter.connect(gRR, 1);
+        gLL.connect(merger, 0, 0);
+        gRL.connect(merger, 0, 0);
+        gLR.connect(merger, 0, 1);
+        gRR.connect(merger, 0, 1);
+        merger.connect(ctx.destination);
+
+        entry = { src, inGain, splitter, gLL, gRL, gLR, gRR, merger };
+        nodeMap.set(v, entry);
+        lastError = '';
+      } catch (err) {
+        lastError = String(err || 'createMediaElementSource failed');
+        publishPanState(v, false, getMatrixForMode('stereo'));
+        return window.__chzzkAudioPanState;
+      }
+    }
+
+    if (entry) {
+      setGainValue(entry.gLL, desiredGains.ll, ctx);
+      setGainValue(entry.gRL, desiredGains.rl, ctx);
+      setGainValue(entry.gLR, desiredGains.lr, ctx);
+      setGainValue(entry.gRR, desiredGains.rr, ctx);
+      publishPanState(v, true, desiredGains);
+    } else {
+      publishPanState(v, false, desiredGains);
+    }
+    return window.__chzzkAudioPanState;
+  };
+
+  window.__chzzkSetAudioPan = (mode) => {
+    const next = normalizeMode(mode);
+    targetMode = next;
+    window.__chzzkDesiredAudioPan = next;
+    return applyPan();
+  };
+
+  checkTimer = setInterval(() => {
+    if (window.__chzzkAudioPanToken !== token) {
+      if (checkTimer) { clearInterval(checkTimer); checkTimer = null; }
+      return;
+    }
+    if (document.hidden) return;
+    const v = getActiveVideo();
+    if (!v) return;
+    hookVideoEvents(v);
+    reportAudioState(v);
+    if ((targetMode === 'left' || targetMode === 'right') && !nodeMap.get(v)) {
+      applyPan();
+    }
+  }, 1000);
+
+  const initialVideo = getActiveVideo();
+  if (initialVideo) {
+    hookVideoEvents(initialVideo);
+    reportAudioState(initialVideo);
+  }
+  applyPan();
+})();
+"""
+
+
+def _normalize_audio_pan_mode(pan_mode: Any) -> str:
+    val = str(pan_mode or "").strip().lower()
+    return val if val in ("left", "right") else "stereo"
+
+
+def build_audio_pan_js(pan_mode: str = "stereo") -> str:
+    """Build JS that installs the stereo pan controller and applies pan_mode ('stereo'|'left'|'right')."""
+    mode = _normalize_audio_pan_mode(pan_mode)
+    mode_json = json.dumps(mode)
+    return (
+        f"window.__chzzkDesiredAudioPan = {mode_json};\n"
+        f"{LIVE_AUDIO_PAN_JS}\n"
+        f"window.__chzzkSetAudioPan && window.__chzzkSetAudioPan({mode_json});"
+    )
+
+
+def compute_slot_audio_pans(
+    enabled: bool,
+    live_mode: bool,
+    slot_count: int,
+    slots: list[dict[str, Any]],
+) -> list[str]:
+    """Return ['stereo'|'left'|'right'] per slot; splits L/R only when exactly 2 active audible slots exist."""
+    pans = ["stereo"] * MAX_LIVE_SLOTS
+    if not enabled or not live_mode:
+        return pans
+    limit = min(_normalize_slot_count(slot_count), len(slots), MAX_LIVE_SLOTS)
+    active_indices = [
+        i
+        for i in range(limit)
+        if bool(slots[i].get("active")) and bool(slots[i].get("channel_id"))
+    ]
+    if len(active_indices) == 2:
+        i0, i1 = active_indices
+        if not bool(slots[i0].get("player_muted", False)) and not bool(slots[i1].get("player_muted", False)):
+            pans[i0] = "left"
+            pans[i1] = "right"
+    return pans
+
+
 def _normalize_latency_config(cfg: dict[str, Any] | None) -> dict[str, Any]:
     raw = cfg if isinstance(cfg, dict) else {}
     raw_mode = raw.get("latency_correction_mode") if "latency_correction_mode" in raw else raw.get("mode")
@@ -1683,6 +2063,8 @@ def _make_empty_slot(index: int) -> dict[str, Any]:
         "auto_setup_pending": False,
         "auto_setup_count": 0,
         "muted": True,
+        "player_muted": False,
+        "audio_pan": "stereo",
         "detected_follow": None,
         "detected_notification": None,
         "latency_stats": None,
@@ -1707,10 +2089,12 @@ class LivePaneManager:
         on_followed_list: Callable[[list[str]], Any] | None = None,
         on_latency_stats: Callable[[int, str, dict[str, Any]], Any] | None = None,
         on_slot_navigated: Callable[[int, str], Any] | None = None,
+        on_audio_pan_changed: Callable[[list[str]], Any] | None = None,
         latency_config: dict[str, Any] | None = None,
         theme: str = "dark",
         slot_count: int = 2,
         hide_chat_ranking: bool = False,
+        audio_stereo_split: bool = False,
     ) -> None:
         self._lock = threading.Lock()
         self._on_open_external_url = on_open_external_url
@@ -1718,8 +2102,11 @@ class LivePaneManager:
         self._on_followed_list = on_followed_list
         self._on_latency_stats = on_latency_stats
         self._on_slot_navigated = on_slot_navigated
+        self._on_audio_pan_changed = on_audio_pan_changed
         self._latency_config = _normalize_latency_config(latency_config)
         self._hide_chat_ranking = bool(hide_chat_ranking)
+        self._audio_stereo_split = bool(audio_stereo_split)
+        self._slot_audio_pans: list[str] = ["stereo"] * MAX_LIVE_SLOTS
         self._theme = "light" if str(theme or "").lower() == "light" else "dark"
         self._window: Any = None
         self._form_hooked = False
@@ -2233,6 +2620,8 @@ class LivePaneManager:
         slot["last_nav_url"] = ""
         slot["auto_setup_pending"] = False
         slot["muted"] = True
+        slot["player_muted"] = False
+        slot["audio_pan"] = "stereo"
         slot["detected_follow"] = None
         slot["detected_notification"] = None
         slot["latency_stats"] = None
@@ -2264,6 +2653,7 @@ class LivePaneManager:
             self._apply_layout_ui(self._window.native)
 
         self._invoke_ui(_sync_ui)
+        self._sync_audio_pan()
         return self.get_state()
 
     def set_live_mode(
@@ -2306,6 +2696,7 @@ class LivePaneManager:
             self._apply_layout_ui(form)
 
         self._invoke_ui(_sync_ui)
+        self._sync_audio_pan()
         return self.get_state()
 
     def update_layout(self, layout: dict[str, Any] | None) -> dict[str, Any]:
@@ -2365,6 +2756,7 @@ class LivePaneManager:
                 slot["pending_url"] = url
                 slot["auto_setup_pending"] = True
                 slot["muted"] = False
+                slot["player_muted"] = False
                 slot["detected_follow"] = None
                 slot["detected_notification"] = None
                 slot["latency_stats"] = None
@@ -2417,6 +2809,7 @@ class LivePaneManager:
             self._apply_layout_ui(form)
 
         self._invoke_ui(_load_ui)
+        self._sync_audio_pan()
         return {"ok": True, "slot": idx, "url": url, "state": self.get_state()}
 
     def reload_slot(self, slot_idx: int) -> dict[str, Any]:
@@ -2427,6 +2820,7 @@ class LivePaneManager:
             url = slot["url"]
             if active and url:
                 slot["auto_setup_pending"] = True
+                slot["player_muted"] = False
                 slot["latency_stats"] = None
                 slot["_last_dispatched_lat_sig"] = None
                 self._latency_dispatch_pending.pop(idx, None)
@@ -2458,6 +2852,7 @@ class LivePaneManager:
                     cw.CoreWebView2.Navigate(url)
 
         self._invoke_ui(_reload_ui)
+        self._sync_audio_pan()
         return {"ok": True, "slot": idx, "state": self.get_state()}
 
     def close_slot(self, slot_idx: int) -> dict[str, Any]:
@@ -2473,6 +2868,8 @@ class LivePaneManager:
             slot["last_nav_url"] = ""
             slot["auto_setup_pending"] = False
             slot["muted"] = True
+            slot["player_muted"] = False
+            slot["audio_pan"] = "stereo"
             slot["detected_follow"] = None
             slot["detected_notification"] = None
             slot["latency_stats"] = None
@@ -2489,6 +2886,7 @@ class LivePaneManager:
             self._apply_layout_ui(self._window.native)
 
         self._invoke_ui(_close_ui)
+        self._sync_audio_pan()
         return {"ok": True, "slot": idx, "state": self.get_state()}
 
     def inspect_slot_player(self, slot_idx: int, timeout: float = 4.0) -> dict[str, Any]:
@@ -2596,6 +2994,7 @@ class LivePaneManager:
             if channel_changed:
                 slot["channel_name"] = ""
                 slot["live_title"] = ""
+                slot["player_muted"] = False
                 slot["detected_follow"] = None
                 slot["detected_notification"] = None
                 slot["latency_stats"] = None
@@ -2605,6 +3004,9 @@ class LivePaneManager:
             hide_ranking = self._hide_chat_ranking
             nav_cb = self._on_slot_navigated if channel_changed else None
 
+        current_pans = self._sync_audio_pan()
+        current_pan = current_pans[idx] if idx < len(current_pans) else "stereo"
+
         if nav_cb is not None:
             threading.Thread(target=nav_cb, args=(idx, cid), daemon=True).start()
 
@@ -2613,6 +3015,7 @@ class LivePaneManager:
                 build_hide_chat_ranking_js(hide_ranking),
                 LIVE_FOLLOW_DETECT_JS,
                 f"window.__chzzkLatencyConfig = {latency_cfg_json};\n{LIVE_LATENCY_MONITOR_JS}",
+                build_audio_pan_js(current_pan),
                 build_auto_setup_js(2500 if is_spa else 0),
             ):
                 try:
@@ -2640,6 +3043,7 @@ class LivePaneManager:
                     slot["url"] = canonical_url
                     slot["auto_setup_pending"] = True
                     slot["muted"] = False
+                    slot["player_muted"] = False
                     slot["detected_follow"] = None
                     slot["detected_notification"] = None
                     slot["latency_stats"] = None
@@ -2658,6 +3062,7 @@ class LivePaneManager:
                         pass
                 if nav_cb is not None:
                     threading.Thread(target=nav_cb, args=(idx, cid), daemon=True).start()
+                self._sync_audio_pan()
                 return "slot"
 
         if target_uri and self._on_open_external_url is not None:
@@ -2694,6 +3099,57 @@ class LivePaneManager:
             self._invoke_ui(_apply_ranking)
         return flag
 
+    def set_audio_stereo_split(self, enabled: bool) -> dict[str, Any]:
+        """Enable or disable automatic L/R stereo separation when exactly 2 live streams play."""
+        flag = bool(enabled)
+        with self._lock:
+            self._audio_stereo_split = flag
+        self._sync_audio_pan()
+        return self.get_state()
+
+    def _sync_audio_pan(self, force_slot: int | None = None) -> list[str]:
+        to_apply: list[tuple[Any, str]] = []
+        notify_cb: Callable[[list[str]], Any] | None = None
+        with self._lock:
+            new_pans = compute_slot_audio_pans(
+                self._audio_stereo_split,
+                self._live_mode,
+                self._slot_count,
+                self._slots,
+            )
+            prev_pans = list(self._slot_audio_pans)
+            self._slot_audio_pans = list(new_pans)
+            for i, pan in enumerate(new_pans):
+                slot = self._slots[i]
+                old_pan = slot.get("audio_pan", "stereo")
+                slot["audio_pan"] = pan
+                if (
+                    (pan != old_pan or force_slot == i)
+                    and slot["active"]
+                    and slot["webview"] is not None
+                    and slot["ready"]
+                ):
+                    to_apply.append((slot["webview"], pan))
+            if new_pans != prev_pans and self._on_audio_pan_changed is not None:
+                notify_cb = self._on_audio_pan_changed
+
+        if to_apply:
+            def _apply_pan_ui() -> None:
+                for cw, pan in to_apply:
+                    try:
+                        if not getattr(cw, "IsDisposed", True) and getattr(cw, "CoreWebView2", None) is not None:
+                            js = f"window.__chzzkSetAudioPan && window.__chzzkSetAudioPan({json.dumps(pan)});"
+                            cw.CoreWebView2.ExecuteScriptAsync(js)
+                    except Exception:
+                        pass
+
+            self._invoke_ui(_apply_pan_ui)
+
+        if notify_cb is not None:
+            pans_copy = list(new_pans)
+            threading.Thread(target=notify_cb, args=(pans_copy,), daemon=True).start()
+        return list(new_pans)
+
     def navigate_slot_script(self, slot_idx: int, url: str) -> dict[str, Any]:
         """Navigate an active slot via window.location.assign to exercise real in-slot live link navigation."""
         idx = validate_slot_index(slot_idx)
@@ -2719,6 +3175,39 @@ class LivePaneManager:
 
         self._invoke_ui(_nav_ui)
         return {"ok": True, "slot": idx, "url": target}
+
+    def set_slot_video_muted_script(self, slot_idx: int, muted: bool) -> dict[str, Any]:
+        """Set HTML5 video.muted in an active slot for smoke-testing automatic L/R stereo fallback."""
+        idx = validate_slot_index(slot_idx)
+        flag = bool(muted)
+        with self._lock:
+            slot = self._slots[idx]
+            active = bool(slot["active"])
+            cw = slot["webview"]
+            ready = bool(slot["ready"])
+        if not active or cw is None or not ready:
+            return {"ok": False, "error": "활성화된 방송 창이 없습니다."}
+
+        js = (
+            "(() => {"
+            " const v = Array.from(document.querySelectorAll('video'))"
+            "   .find((el) => !el.closest('#midAdPlayerWrapper, [id*=\"AdPlayer\"]'));"
+            f" if (v) {{ v.muted = {'true' if flag else 'false'};"
+            f"   if (!{'true' if flag else 'false'} && v.volume <= 0.001) v.volume = 0.3;"
+            "   v.dispatchEvent(new Event('volumechange')); return true; }"
+            " return false;"
+            "})();"
+        )
+
+        def _mute_ui() -> None:
+            try:
+                if not getattr(cw, "IsDisposed", True) and getattr(cw, "CoreWebView2", None) is not None:
+                    cw.CoreWebView2.ExecuteScriptAsync(js)
+            except Exception:
+                pass
+
+        self._invoke_ui(_mute_ui)
+        return {"ok": True, "slot": idx, "muted": flag}
 
     def set_latency_config(self, config: dict[str, Any] | None) -> dict[str, Any]:
         """Update latency monitoring/auto-correction config and push to active WebView2 slots."""
@@ -2960,6 +3449,21 @@ class LivePaneManager:
                     should_reload = True
             if should_reload:
                 threading.Thread(target=self.reload_slot, args=(idx,), daemon=True).start()
+        elif msg_type == "chzzk_audio_state":
+            cid = str(parsed.get("channelId") or "").strip()
+            muted_val = parsed.get("muted")
+            if not cid or not isinstance(muted_val, bool):
+                return
+            changed = False
+            with self._lock:
+                slot = self._slots[idx]
+                if not slot["active"] or slot["channel_id"] != cid:
+                    return
+                if bool(slot.get("player_muted", False)) != muted_val:
+                    slot["player_muted"] = muted_val
+                    changed = True
+            if changed:
+                self._sync_audio_pan()
 
     def update_slot_metadata(
         self,
@@ -2999,6 +3503,8 @@ class LivePaneManager:
                     "autoSetupPending": s["auto_setup_pending"],
                     "autoSetupCount": s["auto_setup_count"],
                     "muted": bool(s.get("muted", True)),
+                    "playerMuted": bool(s.get("player_muted", False)),
+                    "audioPan": str(s.get("audio_pan") or "stereo"),
                     "detectedFollow": s["detected_follow"],
                     "detectedNotification": s["detected_notification"],
                     "latencyStats": s["latency_stats"],
@@ -3012,5 +3518,6 @@ class LivePaneManager:
                 "dragActive": self._drag_active,
                 "fullscreenSlot": self._fullscreen_slot,
                 "hideChatRanking": self._hide_chat_ranking,
+                "audioStereoSplit": self._audio_stereo_split,
                 "slots": slots_out,
             }
