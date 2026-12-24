@@ -65,12 +65,12 @@
       latency_correction_mode: "instant",
       latency_smooth_speed: 1.1,
       auto_latency_enabled: false,
-      auto_latency_threshold: 10,
+      latency_min_buffer_sec: 2.0,
       auto_disable_follow_notification: false,
       hide_chat_ranking: false,
       block_filter_enabled: true,
     },
-    appVersion: "v1.11",
+    appVersion: "v1.12",
     updateInfo: null,
     pollGen: 0,
     settingsSeq: 0,
@@ -2776,6 +2776,12 @@
     });
   }
 
+  function formatMinBufferSec(sec) {
+    const num = Number(sec);
+    const safe = Number.isFinite(num) ? Math.max(1.0, Math.min(4.0, Math.round(num * 2) / 2)) : 2.0;
+    return `${safe.toFixed(1)}초`;
+  }
+
   function formatLatencySpeed(speed) {
     const num = Number(speed);
     const safe = Number.isFinite(num) ? Math.max(1.05, Math.min(1.5, Math.round(num * 20) / 20)) : 1.1;
@@ -2817,10 +2823,22 @@
       latEl.classList.add("latency-danger");
     }
     const tipParts = [`지연시간: ${latSec.toFixed(1)}초`];
-    if (typeof stats.bufferSec === "number") tipParts.push(`버퍼: ${stats.bufferSec.toFixed(1)}초`);
+    if (typeof stats.bufferSec === "number") {
+      const safeSuffix =
+        typeof stats.safeBufferSec === "number" ? ` (안전 ${stats.safeBufferSec.toFixed(1)}초)` : "";
+      tipParts.push(`버퍼: ${stats.bufferSec.toFixed(1)}초${safeSuffix}`);
+    }
     if (stats.resolution) tipParts.push(`화질: ${stats.resolution}${stats.fps ? `@${stats.fps}` : ""}`);
     if (typeof stats.bitrate === "number") tipParts.push(`비트레이트: ${formatNumber(stats.bitrate)} Kbps`);
-    if (stats.catchingUp) tipParts.push(`보정 중 (${stats.playbackRate || 1}x)`);
+    if (stats.catchingUp) {
+      tipParts.push(`따라잡기 중 (${stats.playbackRate || 1}x)`);
+    } else if (stats.bufferState === "cushion" || stats.bufferState === "warmup") {
+      tipParts.push(`버퍼 안정화 중 (${stats.playbackRate || 1}x)`);
+    } else if (stats.bufferState === "cruise") {
+      tipParts.push(`미세 지연 보정 중 (${stats.playbackRate || 1}x)`);
+    } else if (stats.bufferState === "refresh") {
+      tipParts.push("버퍼 재동기화 중");
+    }
     latEl.title = tipParts.join(" · ");
   }
 
@@ -3980,9 +3998,11 @@
     state.settings.latency_smooth_speed = smoothSpeed;
     const autoLatEnabled = Boolean(state.settings.auto_latency_enabled);
     state.settings.auto_latency_enabled = autoLatEnabled;
-    const rawThresh = Number.parseInt(state.settings.auto_latency_threshold, 10);
-    const autoThresh = Number.isFinite(rawThresh) ? Math.max(5, Math.min(20, rawThresh)) : 10;
-    state.settings.auto_latency_threshold = autoThresh;
+    const rawMinBuf = Number(state.settings.latency_min_buffer_sec);
+    const minBufSec = Number.isFinite(rawMinBuf)
+      ? Math.max(1.0, Math.min(4.0, Math.round(rawMinBuf * 2) / 2))
+      : 2.0;
+    state.settings.latency_min_buffer_sec = minBufSec;
 
     document.querySelectorAll("#themeModeGroup .seg-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.value === state.settings.theme);
@@ -4007,11 +4027,10 @@
 
     const autoLatToggle = $("autoLatencyToggle");
     if (autoLatToggle) autoLatToggle.checked = autoLatEnabled;
-    $("autoLatencyThresholdRow")?.classList.toggle("hidden", !autoLatEnabled);
-    const threshInput = $("autoLatencyThresholdInput");
-    if (threshInput) threshInput.value = String(autoThresh);
-    const threshValEl = $("autoLatencyThresholdValue");
-    if (threshValEl) threshValEl.textContent = `${autoThresh}초`;
+    const minBufInput = $("latencyMinBufferInput");
+    if (minBufInput) minBufInput.value = minBufSec.toFixed(1);
+    const minBufValEl = $("latencyMinBufferValue");
+    if (minBufValEl) minBufValEl.textContent = formatMinBufferSec(minBufSec);
 
     const autoDisableNotify = Boolean(state.settings.auto_disable_follow_notification);
     state.settings.auto_disable_follow_notification = autoDisableNotify;
@@ -4046,7 +4065,7 @@
     const autoCheckCb = $("autoCheckUpdateCheckbox");
     if (autoCheckCb) autoCheckCb.checked = Boolean(state.settings.auto_check_update);
     const versionBadge = $("appVersionBadge");
-    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.11";
+    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.12";
     syncCollapsedFilterSectionsUi();
     syncLiveSlotCountUi();
   }
@@ -4055,7 +4074,7 @@
     const statusEl = $("updateCheckStatus");
     if (!statusEl || !info) return;
     statusEl.innerHTML = "";
-    const version = state.appVersion || "v1.11";
+    const version = state.appVersion || "v1.12";
     if (info.checking) {
       statusEl.textContent = `업데이트 확인 중... (현재 ${version})`;
       statusEl.classList.remove("hidden");
@@ -4088,7 +4107,7 @@
   }
 
   async function runUpdateCheck({ silent = false } = {}) {
-    const version = state.appVersion || "v1.11";
+    const version = state.appVersion || "v1.12";
     const btn = $("checkUpdateBtn");
     if (btn) btn.disabled = true;
     renderUpdateStatusEl({ checking: true });
@@ -5327,19 +5346,19 @@
         saveSettingsPatch({ live_1080p_mode: nextMode });
       });
     });
-    $("autoLatencyThresholdInput")?.addEventListener("input", (ev) => {
-      const val = Number.parseInt(ev.target.value, 10);
-      const safe = Number.isFinite(val) ? Math.max(5, Math.min(20, val)) : 10;
-      state.settings.auto_latency_threshold = safe;
-      const valEl = $("autoLatencyThresholdValue");
-      if (valEl) valEl.textContent = `${safe}초`;
+    $("latencyMinBufferInput")?.addEventListener("input", (ev) => {
+      const val = Number(ev.target.value);
+      const safe = Number.isFinite(val) ? Math.max(1.0, Math.min(4.0, Math.round(val * 2) / 2)) : 2.0;
+      state.settings.latency_min_buffer_sec = safe;
+      const valEl = $("latencyMinBufferValue");
+      if (valEl) valEl.textContent = formatMinBufferSec(safe);
     });
-    $("autoLatencyThresholdInput")?.addEventListener("change", (ev) => {
-      const val = Number.parseInt(ev.target.value, 10);
-      const safe = Number.isFinite(val) ? Math.max(5, Math.min(20, val)) : 10;
-      state.settings.auto_latency_threshold = safe;
+    $("latencyMinBufferInput")?.addEventListener("change", (ev) => {
+      const val = Number(ev.target.value);
+      const safe = Number.isFinite(val) ? Math.max(1.0, Math.min(4.0, Math.round(val * 2) / 2)) : 2.0;
+      state.settings.latency_min_buffer_sec = safe;
       syncSettingsUi();
-      saveSettingsPatch({ auto_latency_threshold: safe });
+      saveSettingsPatch({ latency_min_buffer_sec: safe });
     });
     $("autoCheckUpdateCheckbox").addEventListener("change", (ev) => {
       const checked = Boolean(ev.target.checked);
@@ -5414,7 +5433,7 @@
 
     const initial = await apiCall("get_initial_state");
     state.smokeMode = Boolean(initial.smokeMode);
-    state.appVersion = initial.appVersion || "v1.11";
+    state.appVersion = initial.appVersion || "v1.12";
     state.tagSetsMeta = initial.tagSets || {};
     state.filters = { ...state.filters, ...(initial.filters || {}) };
     state.settings = { ...state.settings, ...(initial.settings || {}) };
@@ -5959,9 +5978,9 @@
         smoothCatchupActiveOrLive = Boolean(
           smoothCatchupRes?.ok &&
           (
-            (Number(smoothPlayer?.video?.playbackRate || 1) >= 1.25 && smoothPlayer?.latency?.catchingUp === true) ||
-            (typeof latSec === "number" && latSec <= 1.35) ||
-            (typeof bufSec === "number" && bufSec <= 0.85 && (typeof latSec !== "number" || latSec < 4.5))
+            (Number(smoothPlayer?.video?.playbackRate || 1) >= 1.04 && smoothPlayer?.latency?.catchingUp === true) ||
+            (typeof latSec === "number" && latSec <= 2.2) ||
+            (typeof bufSec === "number" && bufSec <= 2.35 && (typeof latSec !== "number" || latSec < 6.0))
           )
         );
         if (smoothCatchupActiveOrLive) break;
@@ -7143,21 +7162,38 @@
     }
     const smoothSpeedUpdated = state.settings.latency_smooth_speed === 1.25 && ($("latencySmoothSpeedValue")?.textContent || "").trim() === "1.25x";
 
+    const autoLatRowEl = $("autoLatencyToggleRow");
+    const catchupMethodRowEl = $("catchupMethodRow");
+    const autoLatencyAboveCatchupMethod = Boolean(
+      autoLatRowEl &&
+      catchupMethodRowEl &&
+      autoLatRowEl.nextElementSibling === catchupMethodRowEl
+    );
+    const catchupMethodLabel = (catchupMethodRowEl?.querySelector(".setting-sub-label")?.textContent || "").trim();
+    const autoThresholdRemoved = !$("autoLatencyThresholdRow");
     const autoLatToggleEl = $("autoLatencyToggle");
-    const autoLatencyDefaultOff = Boolean(autoLatToggleEl && !autoLatToggleEl.checked && $("autoLatencyThresholdRow")?.classList.contains("hidden"));
+    const minBufRowEl = $("latencyMinBufferRow");
+    const minBufSliderEl = $("latencyMinBufferInput");
+    const autoLatencyDefaultOff = Boolean(autoLatToggleEl && !autoLatToggleEl.checked);
+    const minBufferAlwaysVisible = Boolean(minBufRowEl && !minBufRowEl.classList.contains("hidden"));
+    const minBufferDefaultText = ($("latencyMinBufferValue")?.textContent || "").trim();
+    const minBufferSliderBoundsOk = Boolean(
+      minBufSliderEl &&
+      minBufSliderEl.min === "1.0" &&
+      minBufSliderEl.max === "4.0" &&
+      minBufSliderEl.step === "0.5"
+    );
     if (autoLatToggleEl) {
       autoLatToggleEl.checked = true;
       autoLatToggleEl.dispatchEvent(new Event("change"));
     }
-    const autoThreshVisibleWhenOn = !$("autoLatencyThresholdRow")?.classList.contains("hidden");
-    const autoThreshDefaultText = ($("autoLatencyThresholdValue")?.textContent || "").trim();
-    const threshSliderEl = $("autoLatencyThresholdInput");
-    const threshSliderBoundsOk = Boolean(threshSliderEl && threshSliderEl.min === "5" && threshSliderEl.max === "20");
-    if (threshSliderEl) {
-      threshSliderEl.value = "15";
-      threshSliderEl.dispatchEvent(new Event("change"));
+    if (minBufSliderEl) {
+      minBufSliderEl.value = "3.0";
+      minBufSliderEl.dispatchEvent(new Event("change"));
     }
-    const autoThreshUpdated = state.settings.auto_latency_threshold === 15 && ($("autoLatencyThresholdValue")?.textContent || "").trim() === "15초";
+    const minBufferUpdated =
+      state.settings.latency_min_buffer_sec === 3.0 &&
+      ($("latencyMinBufferValue")?.textContent || "").trim() === "3.0초";
 
     // Toggle knob visibility check when ON (dark and light themes)
     const autoLatSliderEl = autoLatToggleEl?.nextElementSibling;
@@ -7211,9 +7247,9 @@
       autoLatToggleEl.checked = false;
       autoLatToggleEl.dispatchEvent(new Event("change"));
     }
-    if (threshSliderEl) {
-      threshSliderEl.value = "10";
-      threshSliderEl.dispatchEvent(new Event("change"));
+    if (minBufSliderEl) {
+      minBufSliderEl.value = "2.0";
+      minBufSliderEl.dispatchEvent(new Event("change"));
     }
 
     $("closeSettingsModalBtn").click();
@@ -7238,7 +7274,7 @@
       loginModalSubRemoved: !document.querySelector("#loginModal .modal-sub"),
       updateStatusHiddenBefore,
       updateStatusVisibleAfter,
-      updateStatusHasVersion: updateStatusText.includes("v1.11"),
+      updateStatusHasVersion: updateStatusText.includes("v1.12"),
       autoUpdateDefault,
       autoUpdateAfterToggle,
       linkOpenModeLabels,
@@ -7265,11 +7301,14 @@
       smoothSpeedDefaultText,
       speedSliderBoundsOk,
       smoothSpeedUpdated,
+      autoLatencyAboveCatchupMethod,
+      catchupMethodLabel,
+      autoThresholdRemoved,
       autoLatencyDefaultOff,
-      autoThreshVisibleWhenOn,
-      autoThreshDefaultText,
-      threshSliderBoundsOk,
-      autoThreshUpdated,
+      minBufferAlwaysVisible,
+      minBufferDefaultText,
+      minBufferSliderBoundsOk,
+      minBufferUpdated,
       toggleKnobVisibleDark,
       toggleKnobVisibleLight,
       followGroupAfterLatency,

@@ -970,8 +970,15 @@
 
         <div class="setting-group" id="settingsLatencyGroup">
           <div class="setting-item-title">지연 보정</div>
-          <div class="setting-sub-row">
-            <span class="setting-sub-label">보정 방법</span>
+          <div class="setting-toggle-row" id="autoLatencyToggleRow">
+            <span class="setting-toggle-label">자동 지연 보정</span>
+            <label class="toggle-switch" for="autoLatencyToggle">
+              <input type="checkbox" id="autoLatencyToggle" aria-label="자동 지연 보정" />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+          <div class="setting-sub-row" id="catchupMethodRow">
+            <span class="setting-sub-label">따라잡기 방법</span>
             <div class="segmented full-width" id="latencyCorrectionModeGroup">
               <button type="button" class="seg-btn active" data-value="instant">즉시 보정</button>
               <button type="button" class="seg-btn" data-value="smooth">부드럽게 보정</button>
@@ -997,31 +1004,24 @@
               <span>1.5x</span>
             </div>
           </div>
-          <div class="setting-toggle-row">
-            <span class="setting-toggle-label">자동 지연 보정</span>
-            <label class="toggle-switch" for="autoLatencyToggle">
-              <input type="checkbox" id="autoLatencyToggle" aria-label="자동 지연 보정" />
-              <span class="toggle-slider"></span>
-            </label>
-          </div>
-          <div id="autoLatencyThresholdRow" class="setting-slider-row hidden">
+          <div id="latencyMinBufferRow" class="setting-slider-row">
             <div class="setting-slider-head">
-              <span>자동 보정 기준</span>
-              <span id="autoLatencyThresholdValue" class="setting-slider-value">10초</span>
+              <span>최소 유지 버퍼</span>
+              <span id="latencyMinBufferValue" class="setting-slider-value">2.0초</span>
             </div>
             <input
-              id="autoLatencyThresholdInput"
+              id="latencyMinBufferInput"
               type="range"
               class="setting-range-slider"
-              min="5"
-              max="20"
-              step="1"
-              value="10"
-              aria-label="자동 지연 보정 기준 시간"
+              min="1.0"
+              max="4.0"
+              step="0.5"
+              value="2.0"
+              aria-label="최소 유지 버퍼 시간"
             />
             <div class="setting-slider-scale">
-              <span>5초</span>
-              <span>20초</span>
+              <span>1.0초</span>
+              <span>4.0초</span>
             </div>
           </div>
         </div>
@@ -1052,7 +1052,7 @@
           <div class="version-row">
             <div class="version-info">
               <span class="version-label">현재 버전</span>
-              <span id="appVersionBadge" class="version-badge">v1.11</span>
+              <span id="appVersionBadge" class="version-badge">v1.12</span>
             </div>
             <button id="checkUpdateBtn" type="button" class="btn btn-secondary btn-compact">업데이트 확인</button>
           </div>

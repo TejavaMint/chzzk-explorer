@@ -1269,7 +1269,7 @@ LIVE_LATENCY_MONITOR_JS = r"""
       mode: 'instant',
       smoothSpeed: 1.1,
       autoEnabled: false,
-      autoThreshold: 10,
+      minBufferSec: 2.0,
     };
   }
   window.__chzzkLatencyState = null;
@@ -1280,9 +1280,6 @@ LIVE_LATENCY_MONITOR_JS = r"""
   let catchingUp = false;
   let smoothStartedAt = 0;
   let smoothTargetSpeed = 1.1;
-  let smoothWasAuto = false;
-  let highConsecutive = 0;
-  let lastAutoTriggeredAt = 0;
   let reloadRequestedAt = 0;
   let localClockOffsetMs = null;
   let lastTrackedVideo = null;
@@ -1296,9 +1293,59 @@ LIVE_LATENCY_MONITOR_JS = r"""
   let clockProbeCount = 0;
   let lastClockOffsetMs = null;
   let pendingJumpSec = null;
+  let bufferBackoffSec = 0;
+  let lastActionAt = 0;
+  let lastStallAt = 0;
+  let lastBackoffAt = 0;
+  let lastStableDecayAt = Date.now();
+  let lastSoftRefreshAt = 0;
+  let warmupUntil = 0;
+  let cushionActive = false;
+  let microCruiseActive = false;
+  let excessBufConsecutive = 0;
+  let edgeStuckConsecutive = 0;
+  let lastProgTime = null;
+  let lastProgAt = Date.now();
+  let bufferState = 'normal';
   const latWindow = [];
   const seekHookedVideos = typeof WeakSet === 'function' ? new WeakSet() : null;
   const id3Decoder = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
+
+  const getBaseMinBufferSec = () => {
+    const raw = Number(window.__chzzkLatencyConfig?.minBufferSec);
+    if (!Number.isFinite(raw)) return 2.0;
+    const clamped = Math.max(1.0, Math.min(4.0, raw));
+    return Math.round(clamped * 2) / 2;
+  };
+
+  const getSafeBufferSec = () => {
+    return Math.min(4.0, Number((getBaseMinBufferSec() + bufferBackoffSec).toFixed(2)));
+  };
+
+  const setPlaybackRateSafe = (v, rate) => {
+    if (!v) return;
+    if (Math.abs((v.playbackRate || 1) - rate) > 0.005) {
+      try { v.preservesPitch = true; } catch {}
+      try { v.playbackRate = rate; } catch {}
+    }
+  };
+
+  const resetBufferControlState = () => {
+    bufferBackoffSec = 0;
+    lastActionAt = 0;
+    lastStallAt = 0;
+    lastBackoffAt = 0;
+    lastStableDecayAt = Date.now();
+    lastSoftRefreshAt = 0;
+    warmupUntil = 0;
+    cushionActive = false;
+    microCruiseActive = false;
+    excessBufConsecutive = 0;
+    edgeStuckConsecutive = 0;
+    lastProgTime = null;
+    lastProgAt = Date.now();
+    bufferState = 'normal';
+  };
 
   const resetClockLatch = () => {
     clockMode = 'compensated';
@@ -1473,14 +1520,41 @@ LIVE_LATENCY_MONITOR_JS = r"""
         v.addEventListener('seeked', () => {
           latWindow.length = 0;
           pendingJumpSec = null;
+          lastProgTime = v.currentTime;
+          lastProgAt = Date.now();
         });
       } catch {}
+      const onStallOrWait = () => {
+        if (window.__chzzkLatencyToken !== token) return;
+        const nowMs = Date.now();
+        if (v.paused || document.hidden || (nowMs - startedAt) < 6000) return;
+        lastStallAt = nowMs;
+        excessBufConsecutive = 0;
+        microCruiseActive = false;
+        if (catchingUp) {
+          stopSmooth();
+          postStats(readMetrics());
+        }
+        if (lastActionAt > 0 && (nowMs - lastActionAt) <= 10000 && (nowMs - lastBackoffAt) >= 4000) {
+          const maxBackoff = Math.max(0, 4.0 - getBaseMinBufferSec());
+          bufferBackoffSec = Math.min(maxBackoff, Number((bufferBackoffSec + 0.5).toFixed(2)));
+          lastBackoffAt = nowMs;
+        }
+        if (window.__chzzkLatencyConfig?.autoEnabled && !catchingUp) {
+          cushionActive = true;
+          bufferState = 'cushion';
+          setPlaybackRateSafe(v, 0.96);
+        }
+      };
+      try { v.addEventListener('waiting', onStallOrWait); } catch {}
+      try { v.addEventListener('stalled', onStallOrWait); } catch {}
     }
     if (v !== lastTrackedVideo) {
       lastTrackedVideo = v;
       latWindow.length = 0;
       pendingJumpSec = null;
       resetClockLatch();
+      resetBufferControlState();
     }
   };
 
@@ -1690,11 +1764,14 @@ LIVE_LATENCY_MONITOR_JS = r"""
   const postStats = (metrics) => {
     if (window.__chzzkLatencyToken !== token) return;
     const rate = metrics.v ? Number((metrics.v.playbackRate || 1).toFixed(2)) : 1;
+    const safeBuf = getSafeBufferSec();
     const payload = {
       type: 'chzzk_latency_stats',
       channelId,
       latencySec: metrics.latencySec,
       bufferSec: metrics.bufferSec,
+      safeBufferSec: safeBuf,
+      bufferState,
       source: metrics.source,
       resolution: metrics.resolution,
       fps: metrics.fps,
@@ -1704,7 +1781,7 @@ LIVE_LATENCY_MONITOR_JS = r"""
     };
     window.__chzzkLatencyState = payload;
     const roundedLat = typeof metrics.latencySec === 'number' ? metrics.latencySec.toFixed(1) : '';
-    const sig = `${roundedLat}|${metrics.source || ''}|${catchingUp ? 1 : 0}|${rate}`;
+    const sig = `${roundedLat}|${metrics.source || ''}|${catchingUp ? 1 : 0}|${rate}|${bufferState}|${safeBuf.toFixed(1)}`;
     const nowMs = Date.now();
     if (sig !== lastPostedSig || catchingUp || (nowMs - lastPostedAt) >= 10000) {
       lastPostedSig = sig;
@@ -1721,12 +1798,36 @@ LIVE_LATENCY_MONITOR_JS = r"""
       smoothTimer = null;
     }
     catchingUp = false;
+    if (bufferState === 'catchup') {
+      bufferState = 'normal';
+    }
     latWindow.length = 0;
     pendingJumpSec = null;
     const v = getActiveVideo();
-    if (v && v.playbackRate !== 1) {
+    if (v && !cushionActive && !microCruiseActive && Date.now() >= warmupUntil && v.playbackRate !== 1) {
       try { v.playbackRate = 1.0; } catch {}
     }
+  };
+
+  const trySkipBufferGap = (v) => {
+    if (!v || !v.buffered || v.buffered.length < 2) return false;
+    try {
+      const cur = v.currentTime;
+      for (let i = 0; i < v.buffered.length; i += 1) {
+        const s = v.buffered.start(i);
+        const e = v.buffered.end(i);
+        if (s > cur + 0.05 && (e - s) >= 0.25) {
+          v.currentTime = s + 0.05;
+          latWindow.length = 0;
+          pendingJumpSec = null;
+          lastProgTime = v.currentTime;
+          lastProgAt = Date.now();
+          lastActionAt = Date.now();
+          return true;
+        }
+      }
+    } catch {}
+    return false;
   };
 
   const clickChzzkLiveBtn = () => {
@@ -1744,7 +1845,23 @@ LIVE_LATENCY_MONITOR_JS = r"""
     return false;
   };
 
-  window.__chzzkTriggerLatencyCatchup = (reqMode, reqSmoothSpeed, isAuto = false) => {
+  const triggerInPlayerSoftRefresh = (v) => {
+    const clicked = clickChzzkLiveBtn();
+    const nowMs = Date.now();
+    warmupUntil = nowMs + 8000;
+    lastSoftRefreshAt = nowMs;
+    lastActionAt = nowMs;
+    cushionActive = true;
+    microCruiseActive = false;
+    excessBufConsecutive = 0;
+    bufferState = 'refresh';
+    if (v && !v.paused) {
+      setPlaybackRateSafe(v, 0.95);
+    }
+    return clicked;
+  };
+
+  window.__chzzkTriggerLatencyCatchup = (reqMode, reqSmoothSpeed) => {
     if (window.__chzzkLatencyToken !== token) return { ok: false };
     const cfg = window.__chzzkLatencyConfig || {};
     const mode = (reqMode || cfg.mode) === 'smooth' ? 'smooth' : 'instant';
@@ -1754,43 +1871,39 @@ LIVE_LATENCY_MONITOR_JS = r"""
     const v = getActiveVideo();
     if (!v) return { ok: false };
 
+    cushionActive = false;
+    microCruiseActive = false;
+    excessBufConsecutive = 0;
+    warmupUntil = 0;
+    bufferState = 'normal';
+
+    const safeBuf = getSafeBufferSec();
+
     if (mode === 'instant') {
       stopSmooth();
       let jumped = false;
       try {
         const bufEnd = v.buffered && v.buffered.length ? v.buffered.end(v.buffered.length - 1) : v.currentTime;
-        const seekEnd = v.seekable && v.seekable.length ? v.seekable.end(v.seekable.length - 1) : bufEnd;
-        const edge = Math.max(bufEnd, seekEnd);
-        if (edge - v.currentTime > 1.0) {
-          v.currentTime = Math.max(v.currentTime, edge - 0.6);
+        const curBuf = Math.max(0, bufEnd - v.currentTime);
+        if (curBuf > safeBuf + 0.5) {
+          v.currentTime = Math.max(v.currentTime, bufEnd - safeBuf);
           latWindow.length = 0;
           pendingJumpSec = null;
+          lastActionAt = Date.now();
           jumped = true;
         }
       } catch {}
-      const clickedLive = !jumped ? clickChzzkLiveBtn() : false;
-      const metricsAfter = readMetrics();
-      const bufAfter = metricsAfter.bufferSec ?? 0;
-      if (
-        !jumped &&
-        typeof metricsAfter.latencySec === 'number' &&
-        bufAfter < 1.5 &&
-        ((!clickedLive && metricsAfter.latencySec >= 10.0) || metricsAfter.latencySec >= 12.0)
-      ) {
-        const nowMs = Date.now();
-        if (nowMs - reloadRequestedAt >= 15000) {
-          reloadRequestedAt = nowMs;
-          try {
-            window.chrome?.webview?.postMessage(JSON.stringify({ type: 'chzzk_latency_reload_needed', channelId }));
-          } catch {}
+      if (!jumped) {
+        const metricsNow = readMetrics();
+        if (!trySkipBufferGap(v) && typeof metricsNow.latencySec === 'number' && metricsNow.latencySec >= 6.0) {
+          triggerInPlayerSoftRefresh(v);
         }
       }
-      if (isAuto) lastAutoTriggeredAt = Date.now();
-      postStats(metricsAfter);
-      return { ok: true, mode: 'instant' };
+      postStats(readMetrics());
+      return { ok: true, mode: 'instant', jumped, safeBufferSec: safeBuf };
     }
 
-    // Smooth catch-up via playbackRate
+    // Smooth catch-up via playbackRate with safe-buffer floor & soft landing
     stopSmooth();
     const initialMetrics = readMetrics();
     const initLat = initialMetrics.latencySec;
@@ -1799,28 +1912,36 @@ LIVE_LATENCY_MONITOR_JS = r"""
       postStats(initialMetrics);
       return { ok: false, mode: 'smooth' };
     }
+    const hardFloor = Math.max(1.0, Number((safeBuf - 0.5).toFixed(2)));
+    if (initBuf !== null && initBuf <= safeBuf + 0.15 && typeof initLat === 'number' && initLat >= 6.0) {
+      if (!trySkipBufferGap(initialMetrics.v)) {
+        triggerInPlayerSoftRefresh(initialMetrics.v);
+      }
+      postStats(readMetrics());
+      return { ok: true, mode: 'smooth', speed, softRefreshed: true, safeBufferSec: safeBuf };
+    }
     const alreadyAtEdge =
       (typeof initLat === 'number' && initLat <= 2.0) ||
-      (initBuf !== null && initBuf <= 0.85 && (initLat === null || initLat < 6.0));
+      (initBuf !== null && initBuf <= safeBuf + 0.15 && (initLat === null || initLat < 6.0)) ||
+      (initBuf !== null && initBuf <= hardFloor);
     if (alreadyAtEdge) {
       postStats(initialMetrics);
-      return { ok: true, mode: 'smooth', speed, alreadyLive: true };
+      return { ok: true, mode: 'smooth', speed, alreadyLive: true, safeBufferSec: safeBuf };
     }
 
     catchingUp = true;
+    bufferState = 'catchup';
     smoothStartedAt = Date.now();
     smoothTargetSpeed = speed;
-    smoothWasAuto = Boolean(isAuto);
-    if (isAuto) lastAutoTriggeredAt = Date.now();
+    lastActionAt = smoothStartedAt;
 
-    const startGap = Math.max(2, (typeof initLat === 'number' ? initLat : (initBuf || 5)) - 1.0);
+    const startGap = Math.max(2, (typeof initLat === 'number' ? initLat : (initBuf || 5)) - safeBuf);
     const maxDurationMs = Math.min(240000, Math.max(45000, Math.ceil((startGap / Math.max(0.05, speed - 1)) * 1800)));
     let bestLat = typeof initLat === 'number' ? initLat : null;
     let bestBuf = initBuf;
     let lastImprovedAt = smoothStartedAt;
 
-    try { initialMetrics.v.preservesPitch = true; } catch {}
-    try { initialMetrics.v.playbackRate = speed; } catch {}
+    setPlaybackRateSafe(initialMetrics.v, speed);
 
     const stepSmooth = () => {
       if (window.__chzzkLatencyToken !== token) {
@@ -1835,19 +1956,11 @@ LIVE_LATENCY_MONITOR_JS = r"""
         postStats(readMetrics());
         return;
       }
-      const liveCfg = window.__chzzkLatencyConfig || {};
-      if (smoothWasAuto && liveCfg.mode === 'instant') {
-        stopSmooth();
-        postStats(readMetrics());
-        return;
-      }
-      const rawCfgSpeed = Number(liveCfg.smoothSpeed);
-      if (smoothWasAuto && Number.isFinite(rawCfgSpeed)) {
-        smoothTargetSpeed = Math.max(1.05, Math.min(1.5, Math.round(rawCfgSpeed * 20) / 20));
-      }
       const activeSpeed = smoothTargetSpeed;
       const buf = metrics.bufferSec;
       const lat = metrics.latencySec;
+      const safeBufNow = getSafeBufferSec();
+      const hardFloorNow = Math.max(1.0, Number((safeBufNow - 0.5).toFixed(2)));
 
       if (typeof lat === 'number' && (bestLat === null || lat < bestLat - 0.12)) {
         bestLat = lat;
@@ -1858,23 +1971,29 @@ LIVE_LATENCY_MONITOR_JS = r"""
       }
 
       const caughtByLat = typeof lat === 'number' && lat <= 2.0;
-      const caughtByBuf = buf !== null && buf <= 0.85 && (lat === null || lat < 6.0);
-      const bufferTooLow = buf !== null && buf <= 0.55;
+      const caughtByBuf = buf !== null && buf <= safeBufNow;
+      const bufferTooLow = buf !== null && buf <= hardFloorNow;
       const stalledAtFloor = (nowMs - smoothStartedAt > 4000) && (nowMs - lastImprovedAt > 4500);
       if (caughtByLat || caughtByBuf || bufferTooLow || stalledAtFloor) {
         stopSmooth();
         postStats(readMetrics());
         return;
       }
-      if (Math.abs((vid.playbackRate || 1) - activeSpeed) > 0.01) {
-        try { vid.preservesPitch = true; } catch {}
-        try { vid.playbackRate = activeSpeed; } catch {}
+
+      // Soft-landing taper as buffer approaches safeBufNow
+      const excess = buf !== null ? (buf - safeBufNow) : 2.0;
+      let desiredSpeed = activeSpeed;
+      if (excess <= 0.45) {
+        desiredSpeed = Math.min(activeSpeed, 1.05);
+      } else if (excess <= 1.0) {
+        desiredSpeed = Math.min(activeSpeed, 1.1);
       }
+      setPlaybackRateSafe(vid, desiredSpeed);
     };
 
     smoothTimer = setInterval(stepSmooth, 250);
     postStats(readMetrics());
-    return { ok: true, mode: 'smooth', speed };
+    return { ok: true, mode: 'smooth', speed, safeBufferSec: safeBuf };
   };
 
   sampleTimer = setInterval(() => {
@@ -1887,32 +2006,148 @@ LIVE_LATENCY_MONITOR_JS = r"""
       return;
     }
     const metrics = readMetrics();
-    postStats(metrics);
-
+    const v = metrics.v;
+    const nowMs = Date.now();
     const cfg = window.__chzzkLatencyConfig || {};
     const autoEnabled = Boolean(cfg.autoEnabled);
-    const threshold = Math.max(5, Math.min(20, Number(cfg.autoThreshold || 10)));
-    const smoothHasBuffer = cfg.mode !== 'smooth' || metrics.bufferSec === null || metrics.bufferSec >= 1.0;
+
+    if (!autoEnabled) {
+      if (cushionActive || microCruiseActive || warmupUntil > 0 || (bufferState !== 'normal' && !catchingUp)) {
+        cushionActive = false;
+        microCruiseActive = false;
+        excessBufConsecutive = 0;
+        edgeStuckConsecutive = 0;
+        warmupUntil = 0;
+        if (!catchingUp) {
+          bufferState = 'normal';
+          if (v && Math.abs((v.playbackRate || 1) - 1.0) > 0.005) {
+            try { v.playbackRate = 1.0; } catch {}
+          }
+        }
+      }
+      postStats(metrics);
+      return;
+    }
+
+    if (!v || v.paused || catchingUp || (nowMs - startedAt) < 6000) {
+      if (!catchingUp && v) {
+        lastProgTime = v.currentTime;
+        lastProgAt = nowMs;
+      }
+      postStats(metrics);
+      return;
+    }
+
+    const curTime = Number(v.currentTime);
+    if (lastProgTime === null || Math.abs(curTime - lastProgTime) > 0.05) {
+      lastProgTime = curTime;
+      lastProgAt = nowMs;
+    }
+    const frozenMs = nowMs - lastProgAt;
+    const safeBuf = getSafeBufferSec();
+    const buf = metrics.bufferSec;
+    const lat = metrics.latencySec;
+
+    // Method C: gradual backoff decay after 2 minutes of stall-free playback
     if (
-      autoEnabled &&
-      Date.now() - startedAt >= 5000 &&
-      metrics.v &&
-      !metrics.v.paused &&
-      metrics.v.readyState >= 2 &&
-      !catchingUp &&
-      smoothHasBuffer &&
-      typeof metrics.latencySec === 'number' &&
-      metrics.latencySec >= threshold
+      bufferBackoffSec > 0 &&
+      (nowMs - lastStallAt) >= 120000 &&
+      (nowMs - lastStableDecayAt) >= 120000
     ) {
-      highConsecutive += 1;
-      const cooldownMs = cfg.mode === 'smooth' ? 5000 : 15000;
-      if (highConsecutive >= 2 && Date.now() - lastAutoTriggeredAt >= cooldownMs) {
-        highConsecutive = 0;
-        window.__chzzkTriggerLatencyCatchup(cfg.mode, cfg.smoothSpeed, true);
+      bufferBackoffSec = Math.max(0, Number((bufferBackoffSec - 0.25).toFixed(2)));
+      lastStableDecayAt = nowMs;
+    }
+
+    // Level 3: Smooth Buffer Refresh (MSE gap skip -> in-player live resync -> full reload fallback)
+    if (frozenMs >= 3500 && v.readyState >= 1) {
+      edgeStuckConsecutive = 0;
+      if (trySkipBufferGap(v)) {
+        bufferState = 'refresh';
+        postStats(readMetrics());
+        return;
+      }
+      if (frozenMs >= 4500 && (nowMs - lastSoftRefreshAt) >= 15000) {
+        triggerInPlayerSoftRefresh(v);
+        postStats(readMetrics());
+        return;
+      }
+      if (frozenMs >= 10000 && (nowMs - reloadRequestedAt) >= 45000) {
+        reloadRequestedAt = nowMs;
+        bufferState = 'refresh';
+        try {
+          window.chrome?.webview?.postMessage(JSON.stringify({ type: 'chzzk_latency_reload_needed', channelId }));
+        } catch {}
+        postStats(readMetrics());
+        return;
+      }
+    } else if (typeof lat === 'number' && lat >= 12.0 && buf !== null && buf < 1.2) {
+      edgeStuckConsecutive += 1;
+      if (edgeStuckConsecutive >= 4) {
+        if ((nowMs - lastSoftRefreshAt) >= 25000) {
+          edgeStuckConsecutive = 0;
+          triggerInPlayerSoftRefresh(v);
+          postStats(readMetrics());
+          return;
+        }
+        if (lat >= 18.0 && buf < 1.0 && (nowMs - lastSoftRefreshAt) >= 10000 && (nowMs - reloadRequestedAt) >= 45000) {
+          edgeStuckConsecutive = 0;
+          reloadRequestedAt = nowMs;
+          bufferState = 'refresh';
+          try {
+            window.chrome?.webview?.postMessage(JSON.stringify({ type: 'chzzk_latency_reload_needed', channelId }));
+          } catch {}
+          postStats(readMetrics());
+          return;
+        }
       }
     } else {
-      highConsecutive = 0;
+      edgeStuckConsecutive = 0;
     }
+
+    // Level 0: Low-buffer auto cushion (0.95x warmup / 0.96x cushion)
+    if (nowMs < warmupUntil && (buf === null || buf < safeBuf)) {
+      cushionActive = true;
+      microCruiseActive = false;
+      excessBufConsecutive = 0;
+      bufferState = 'warmup';
+      setPlaybackRateSafe(v, 0.95);
+    } else if (buf !== null && (buf < Math.max(0.8, safeBuf - 0.6) || (cushionActive && buf < safeBuf))) {
+      cushionActive = true;
+      microCruiseActive = false;
+      excessBufConsecutive = 0;
+      bufferState = 'cushion';
+      setPlaybackRateSafe(v, 0.96);
+    } else {
+      cushionActive = false;
+      if (buf !== null && buf >= safeBuf) {
+        warmupUntil = 0;
+      }
+      // Level 1: Imperceptible excess-buffer micro-cruise (1.04x)
+      if ((nowMs - lastStallAt) >= 25000 && buf !== null) {
+        if (buf > safeBuf + 1.5) {
+          excessBufConsecutive += 1;
+        } else if (!microCruiseActive || buf <= safeBuf + 0.2) {
+          excessBufConsecutive = 0;
+        }
+        if ((microCruiseActive && buf > safeBuf + 0.2) || excessBufConsecutive >= 3) {
+          microCruiseActive = true;
+          bufferState = 'cruise';
+          setPlaybackRateSafe(v, 1.04);
+        } else {
+          microCruiseActive = false;
+          excessBufConsecutive = 0;
+          bufferState = 'normal';
+          setPlaybackRateSafe(v, 1.0);
+        }
+      } else {
+        microCruiseActive = false;
+        excessBufConsecutive = 0;
+        bufferState = 'normal';
+        setPlaybackRateSafe(v, 1.0);
+      }
+    }
+
+    postStats(metrics);
   }, 1500);
 
   postStats(readMetrics());
@@ -2258,11 +2493,14 @@ def _normalize_latency_config(cfg: dict[str, Any] | None) -> dict[str, Any]:
     raw_auto = raw.get("auto_latency_enabled") if "auto_latency_enabled" in raw else raw.get("autoEnabled")
     auto_enabled = bool(raw_auto)
 
-    raw_thresh = raw.get("auto_latency_threshold") if "auto_latency_threshold" in raw else raw.get("autoThreshold")
-    thresh = 10
-    if not isinstance(raw_thresh, bool) and raw_thresh is not None:
+    raw_min_buf = raw.get("latency_min_buffer_sec") if "latency_min_buffer_sec" in raw else raw.get("minBufferSec")
+    min_buf = 2.0
+    if not isinstance(raw_min_buf, bool) and raw_min_buf is not None:
         try:
-            thresh = max(5, min(20, int(raw_thresh)))
+            mb = float(raw_min_buf)
+            if mb == mb:
+                clamped_mb = max(1.0, min(4.0, mb))
+                min_buf = round(round(clamped_mb * 2.0) / 2.0, 1)
         except (TypeError, ValueError):
             pass
 
@@ -2280,7 +2518,7 @@ def _normalize_latency_config(cfg: dict[str, Any] | None) -> dict[str, Any]:
         "mode": mode,
         "smoothSpeed": speed,
         "autoEnabled": auto_enabled,
-        "autoThreshold": thresh,
+        "minBufferSec": min_buf,
         "serverClockOffsetMs": clock_offset_ms,
     }
 
@@ -3947,9 +4185,16 @@ class LivePaneManager:
             rate_val = 1.0
             if isinstance(raw_rate, (int, float)) and not isinstance(raw_rate, bool) and raw_rate == raw_rate:
                 rate_val = max(0.25, round(float(raw_rate), 2))
+            raw_safe_buf = parsed.get("safeBufferSec")
+            safe_buf_val: float | None = None
+            if isinstance(raw_safe_buf, (int, float)) and not isinstance(raw_safe_buf, bool) and raw_safe_buf == raw_safe_buf:
+                safe_buf_val = max(0.0, round(float(raw_safe_buf), 1))
+            buf_state_val = str(parsed.get("bufferState") or "")
             stats = {
                 "latencySec": lat_val,
                 "bufferSec": buf_val,
+                "safeBufferSec": safe_buf_val,
+                "bufferState": buf_state_val,
                 "source": str(parsed.get("source") or ""),
                 "resolution": str(parsed.get("resolution") or ""),
                 "fps": str(parsed.get("fps") or ""),
@@ -3962,6 +4207,8 @@ class LivePaneManager:
                 stats["source"],
                 stats["catchingUp"],
                 stats["playbackRate"],
+                stats["bufferState"],
+                stats["safeBufferSec"],
             )
             should_dispatch = False
             with self._lock:
@@ -3987,7 +4234,7 @@ class LivePaneManager:
                 if (
                     slot["active"]
                     and slot["channel_id"] == cid
-                    and (now_ts - float(slot.get("last_latency_reload_at") or 0.0)) >= 15.0
+                    and (now_ts - float(slot.get("last_latency_reload_at") or 0.0)) >= 45.0
                 ):
                     slot["last_latency_reload_at"] = now_ts
                     should_reload = True

@@ -313,7 +313,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "latency_correction_mode": "instant",
     "latency_smooth_speed": 1.1,
     "auto_latency_enabled": False,
-    "auto_latency_threshold": 10,
+    "latency_min_buffer_sec": 2.0,
     "auto_disable_follow_notification": False,
     "hide_chat_ranking": False,
     "block_filter_enabled": True,
@@ -457,11 +457,13 @@ def _normalize_settings(raw: Any) -> dict[str, Any]:
         except (TypeError, ValueError):
             pass
     out["auto_latency_enabled"] = bool(raw.get("auto_latency_enabled", False))
-    raw_thresh = raw.get("auto_latency_threshold")
-    if not isinstance(raw_thresh, bool) and raw_thresh is not None:
+    raw_min_buf = raw.get("latency_min_buffer_sec")
+    if not isinstance(raw_min_buf, bool) and raw_min_buf is not None:
         try:
-            th = int(raw_thresh)
-            out["auto_latency_threshold"] = max(5, min(20, th))
+            mb = float(raw_min_buf)
+            if mb == mb:
+                clamped_mb = max(1.0, min(4.0, mb))
+                out["latency_min_buffer_sec"] = round(round(clamped_mb * 2.0) / 2.0, 1)
         except (TypeError, ValueError):
             pass
     out["auto_disable_follow_notification"] = bool(raw.get("auto_disable_follow_notification", False))

@@ -41,7 +41,7 @@ from app.storage import (
 )
 
 
-APP_VERSION = "v1.11"
+APP_VERSION = "v1.12"
 GITHUB_REPO = "TejavaMint/chzzk-explorer"
 GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -2353,7 +2353,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("blueAccentApplied") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("themeRestoredDark") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("accentRestoredGreen") is True
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.11"
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.12"
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("loginModalSubRemoved") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusHiddenBefore") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusVisibleAfter") is True
@@ -2386,11 +2386,14 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("smoothSpeedDefaultText") == "1.1x"
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("speedSliderBoundsOk") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("smoothSpeedUpdated") is True
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("autoLatencyAboveCatchupMethod") is True
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("catchupMethodLabel") == "따라잡기 방법"
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("autoThresholdRemoved") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("autoLatencyDefaultOff") is True
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("autoThreshVisibleWhenOn") is True
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("autoThreshDefaultText") == "10초"
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("threshSliderBoundsOk") is True
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("autoThreshUpdated") is True
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("minBufferAlwaysVisible") is True
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("minBufferDefaultText") == "2.0초"
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("minBufferSliderBoundsOk") is True
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("minBufferUpdated") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("toggleKnobVisibleDark") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("toggleKnobVisibleLight") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("followGroupAfterLatency") is True

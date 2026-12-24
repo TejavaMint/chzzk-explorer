@@ -666,7 +666,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
             self.assertEqual([x["liveId"] for x in fetched], [1, 2, 3, 4])
 
     def test_settings_persistence_and_browser_launch_helpers(self) -> None:
-        self.assertEqual(APP_VERSION, "v1.11")
+        self.assertEqual(APP_VERSION, "v1.12")
         free_port = _find_free_local_port()
         self.assertTrue(1 <= free_port <= 65535)
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -688,7 +688,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "latency_correction_mode": "instant",
                     "latency_smooth_speed": 1.1,
                     "auto_latency_enabled": False,
-                    "auto_latency_threshold": 10,
+                    "latency_min_buffer_sec": 2.0,
                     "auto_disable_follow_notification": False,
                     "hide_chat_ranking": False,
                     "block_filter_enabled": True,
@@ -710,7 +710,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "latency_correction_mode": "smooth",
                     "latency_smooth_speed": 1.35,
                     "auto_latency_enabled": True,
-                    "auto_latency_threshold": 15,
+                    "latency_min_buffer_sec": 3.0,
                     "auto_disable_follow_notification": True,
                     "hide_chat_ranking": True,
                     "block_filter_enabled": False,
@@ -732,7 +732,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "latency_correction_mode": "smooth",
                     "latency_smooth_speed": 1.35,
                     "auto_latency_enabled": True,
-                    "auto_latency_threshold": 15,
+                    "latency_min_buffer_sec": 3.0,
                     "auto_disable_follow_notification": True,
                     "hide_chat_ranking": True,
                     "block_filter_enabled": False,
@@ -748,7 +748,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "live_1080p_mode": "invalid_mode",
                     "latency_correction_mode": "turbo",
                     "latency_smooth_speed": 3.0,
-                    "auto_latency_threshold": 2,
+                    "latency_min_buffer_sec": 0.2,
                 }
             )
             self.assertEqual(
@@ -767,7 +767,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "latency_correction_mode": "instant",
                     "latency_smooth_speed": 1.5,
                     "auto_latency_enabled": True,
-                    "auto_latency_threshold": 5,
+                    "latency_min_buffer_sec": 1.0,
                     "auto_disable_follow_notification": True,
                     "hide_chat_ranking": True,
                     "block_filter_enabled": False,
@@ -794,7 +794,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "latency_correction_mode": "instant",
                     "latency_smooth_speed": 1.5,
                     "auto_latency_enabled": True,
-                    "auto_latency_threshold": 5,
+                    "latency_min_buffer_sec": 1.0,
                     "auto_disable_follow_notification": True,
                     "hide_chat_ranking": True,
                     "block_filter_enabled": False,
@@ -1732,7 +1732,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 "latency_correction_mode": "smooth",
                 "latency_smooth_speed": 1.32,
                 "auto_latency_enabled": True,
-                "auto_latency_threshold": 14,
+                "latency_min_buffer_sec": 2.5,
             },
         )
         cfg3 = mgr3.set_latency_config(
@@ -1740,7 +1740,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 "latency_correction_mode": "smooth",
                 "latency_smooth_speed": 2.0,
                 "auto_latency_enabled": True,
-                "auto_latency_threshold": 25,
+                "latency_min_buffer_sec": 6.0,
             }
         )
         self.assertEqual(
@@ -1749,7 +1749,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 "mode": "smooth",
                 "smoothSpeed": 1.5,
                 "autoEnabled": True,
-                "autoThreshold": 20,
+                "minBufferSec": 4.0,
                 "serverClockOffsetMs": None,
             },
         )
@@ -2097,6 +2097,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
         self.assertTrue(is_newer_version("v1.10", "v1.09"))
         self.assertTrue(is_newer_version("v1.11", "v1.10"))
         self.assertTrue(is_newer_version("v1.12", "v1.11"))
+        self.assertTrue(is_newer_version("v1.13", "v1.12"))
         self.assertTrue(is_newer_version("v1.0.1", "v1.00"))
         self.assertFalse(is_newer_version("v1.00", "v1.00"))
         self.assertFalse(is_newer_version("v1.0", "v1.00"))
@@ -2119,13 +2120,13 @@ class NormalizeAndStorageTests(unittest.TestCase):
             api = Api(storage=storage, smoke_mode=False)
 
             newer_payload = {
-                "tag_name": "v1.12",
-                "name": "CHZZK Explorer v1.12",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.12",
+                "tag_name": "v1.13",
+                "name": "CHZZK Explorer v1.13",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.13",
                 "assets": [
                     {
                         "name": "ChzzkExplorer.exe",
-                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.12/ChzzkExplorer.exe",
+                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.13/ChzzkExplorer.exe",
                     }
                 ],
             }
@@ -2133,12 +2134,12 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 upd = api.check_for_updates()
             self.assertTrue(upd["ok"])
             self.assertTrue(upd["hasUpdate"])
-            self.assertEqual(upd["latestVersion"], "v1.12")
+            self.assertEqual(upd["latestVersion"], "v1.13")
             self.assertTrue(upd["downloadUrl"].endswith("/ChzzkExplorer.exe"))
 
             same_payload = {
-                "tag_name": "v1.11",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.11",
+                "tag_name": "v1.12",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.12",
                 "assets": [],
             }
             with patch("app.main.requests.get", return_value=_MockResp(200, same_payload)):
@@ -3089,6 +3090,111 @@ console.log('NODE_LATCH_OK');
 
         self.assertEqual(mgr.set_live_1080p_mode("off"), "off")
         self.assertFalse(mgr._handle_navigation_starting(core, 0, "naverliveconnector://start"))
+
+    def test_v112_safe_buffer_catchup_and_smooth_auto_refresh(self) -> None:
+        # 1. Storage defaults, 0.5-step clamping, and upgrade ignoring legacy auto_latency_threshold
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = Path(tmpdir) / "config.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "settings": {
+                            "auto_latency_enabled": True,
+                            "auto_latency_threshold": 15,
+                            "latency_min_buffer_sec": 2.74,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            s = AppStorage(config_path=cfg)
+            st = s.get_settings()
+            self.assertIs(st["auto_latency_enabled"], True)
+            self.assertNotIn("auto_latency_threshold", st)
+            self.assertEqual(st["latency_min_buffer_sec"], 2.5)
+            self.assertEqual(s.set_settings({"latency_min_buffer_sec": 0.1})["latency_min_buffer_sec"], 1.0)
+            self.assertEqual(s.set_settings({"latency_min_buffer_sec": 9.9})["latency_min_buffer_sec"], 4.0)
+            self.assertEqual(s.set_settings({"latency_min_buffer_sec": 3.26})["latency_min_buffer_sec"], 3.5)
+
+        # 2. LivePaneManager preserves bufferState/safeBufferSec and enforces 45s reload cooldown
+        mgr = LivePaneManager()
+        with mgr._lock:
+            mgr._slots[0]["active"] = True
+            mgr._slots[0]["channel_id"] = "ch_buf_1"
+        mgr._handle_slot_web_message(
+            0,
+            json.dumps(
+                {
+                    "type": "chzzk_latency_stats",
+                    "channelId": "ch_buf_1",
+                    "latencySec": 4.2,
+                    "bufferSec": 1.3,
+                    "safeBufferSec": 2.5,
+                    "bufferState": "cushion",
+                    "source": "liveInfo",
+                    "playbackRate": 0.96,
+                    "catchingUp": False,
+                }
+            ),
+        )
+        lat_st = mgr.get_state()["slots"][0]["latencyStats"]
+        self.assertEqual(lat_st["bufferState"], "cushion")
+        self.assertEqual(lat_st["safeBufferSec"], 2.5)
+
+        # 3. Structural checks for A+B+C + smooth buffer refresh (no seekable jump, no old threshold trigger)
+        self.assertNotIn("v.seekable", LIVE_LATENCY_MONITOR_JS)
+        self.assertNotIn("autoThreshold", LIVE_LATENCY_MONITOR_JS)
+        self.assertNotIn("metrics.latencySec >= threshold", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("bufEnd - safeBuf", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("trySkipBufferGap", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("triggerInPlayerSoftRefresh", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("bufferBackoffSec", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("setPlaybackRateSafe(v, 0.96)", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("setPlaybackRateSafe(v, 0.95)", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("setPlaybackRateSafe(v, 1.04)", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("addEventListener('waiting'", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("addEventListener('stalled'", LIVE_LATENCY_MONITOR_JS)
+        self.assertIn("reloadRequestedAt) >= 45000", LIVE_LATENCY_MONITOR_JS)
+
+        # 4. Optional Node runtime check for safe-buffer seek, gap skip, and stall backoff math
+        import shutil
+        import subprocess
+        if shutil.which("node"):
+            js_probe = r"""
+const assert = (cond, msg) => { if (!cond) { console.error('FAIL:', msg); process.exit(1); } };
+// Safe instant jump uses bufEnd only (never seekEnd > bufEnd)
+const safeBuf = 2.0;
+const cur = 10.0, bufEnd = 15.0;
+const curBuf = Math.max(0, bufEnd - cur);
+assert(curBuf > safeBuf + 0.5, 'should jump');
+const target = Math.max(cur, bufEnd - safeBuf);
+assert(target === 13.0, 'expected 13.0, got ' + target);
+assert(bufEnd - target === safeBuf, 'must keep safeBuf remaining');
+
+// Stall backoff +0.5s capped at 4.0s
+const baseMin = 2.0;
+let backoff = 0;
+for (let i = 0; i < 6; i++) {
+  const maxBackoff = Math.max(0, 4.0 - baseMin);
+  backoff = Math.min(maxBackoff, Number((backoff + 0.5).toFixed(2)));
+}
+assert(baseMin + backoff === 4.0, 'expected cap 4.0');
+
+// Soft-landing speed taper
+const taper = (buf, sb, active) => {
+  const excess = buf - sb;
+  if (excess <= 0.45) return Math.min(active, 1.05);
+  if (excess <= 1.0) return Math.min(active, 1.1);
+  return active;
+};
+assert(taper(4.0, 2.0, 1.4) === 1.4, 'full speed far from floor');
+assert(taper(2.8, 2.0, 1.4) === 1.1, 'taper to 1.1 near floor');
+assert(taper(2.3, 2.0, 1.4) === 1.05, 'taper to 1.05 right above floor');
+console.log('NODE_V112_OK');
+"""
+            res = subprocess.run(["node", "-e", js_probe], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, f"node failed: {res.stderr}")
+            self.assertIn("NODE_V112_OK", res.stdout)
 
 
 class LiveApiSmokeTests(unittest.TestCase):
