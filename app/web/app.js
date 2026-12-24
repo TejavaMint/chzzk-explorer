@@ -61,6 +61,7 @@
       live_layout_mode: "auto",
       live_slot_count: 2,
       live_audio_stereo_split: false,
+      live_1080p_mode: "auto",
       latency_correction_mode: "instant",
       latency_smooth_speed: 1.1,
       auto_latency_enabled: false,
@@ -69,7 +70,7 @@
       hide_chat_ranking: false,
       block_filter_enabled: true,
     },
-    appVersion: "v1.10",
+    appVersion: "v1.11",
     updateInfo: null,
     pollGen: 0,
     settingsSeq: 0,
@@ -4027,6 +4028,15 @@
     const hideChatRankingToggle = $("hideChatRankingToggle");
     if (hideChatRankingToggle) hideChatRankingToggle.checked = hideChatRanking;
 
+    const valid1080pModes = ["auto", "ua_spoof", "m3u8_rewrite", "off"];
+    const live1080pMode = valid1080pModes.includes(state.settings.live_1080p_mode)
+      ? state.settings.live_1080p_mode
+      : "auto";
+    state.settings.live_1080p_mode = live1080pMode;
+    document.querySelectorAll("#live1080pModeGroup .seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.value === live1080pMode);
+    });
+
     const blockFilterEnabled = state.settings.block_filter_enabled !== false;
     state.settings.block_filter_enabled = blockFilterEnabled;
     const blockFilterToggle = $("blockFilterToggle");
@@ -4036,7 +4046,7 @@
     const autoCheckCb = $("autoCheckUpdateCheckbox");
     if (autoCheckCb) autoCheckCb.checked = Boolean(state.settings.auto_check_update);
     const versionBadge = $("appVersionBadge");
-    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.10";
+    if (versionBadge) versionBadge.textContent = state.appVersion || "v1.11";
     syncCollapsedFilterSectionsUi();
     syncLiveSlotCountUi();
   }
@@ -4045,7 +4055,7 @@
     const statusEl = $("updateCheckStatus");
     if (!statusEl || !info) return;
     statusEl.innerHTML = "";
-    const version = state.appVersion || "v1.10";
+    const version = state.appVersion || "v1.11";
     if (info.checking) {
       statusEl.textContent = `업데이트 확인 중... (현재 ${version})`;
       statusEl.classList.remove("hidden");
@@ -4078,7 +4088,7 @@
   }
 
   async function runUpdateCheck({ silent = false } = {}) {
-    const version = state.appVersion || "v1.10";
+    const version = state.appVersion || "v1.11";
     const btn = $("checkUpdateBtn");
     if (btn) btn.disabled = true;
     renderUpdateStatusEl({ checking: true });
@@ -5308,6 +5318,15 @@
       syncSettingsUi();
       saveSettingsPatch({ hide_chat_ranking: checked });
     });
+    document.querySelectorAll("#live1080pModeGroup .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const val = btn.dataset.value;
+        const nextMode = ["auto", "ua_spoof", "m3u8_rewrite", "off"].includes(val) ? val : "auto";
+        state.settings.live_1080p_mode = nextMode;
+        syncSettingsUi();
+        saveSettingsPatch({ live_1080p_mode: nextMode });
+      });
+    });
     $("autoLatencyThresholdInput")?.addEventListener("input", (ev) => {
       const val = Number.parseInt(ev.target.value, 10);
       const safe = Number.isFinite(val) ? Math.max(5, Math.min(20, val)) : 10;
@@ -5395,7 +5414,7 @@
 
     const initial = await apiCall("get_initial_state");
     state.smokeMode = Boolean(initial.smokeMode);
-    state.appVersion = initial.appVersion || "v1.10";
+    state.appVersion = initial.appVersion || "v1.11";
     state.tagSetsMeta = initial.tagSets || {};
     state.filters = { ...state.filters, ...(initial.filters || {}) };
     state.settings = { ...state.settings, ...(initial.settings || {}) };
@@ -7219,7 +7238,7 @@
       loginModalSubRemoved: !document.querySelector("#loginModal .modal-sub"),
       updateStatusHiddenBefore,
       updateStatusVisibleAfter,
-      updateStatusHasVersion: updateStatusText.includes("v1.10"),
+      updateStatusHasVersion: updateStatusText.includes("v1.11"),
       autoUpdateDefault,
       autoUpdateAfterToggle,
       linkOpenModeLabels,

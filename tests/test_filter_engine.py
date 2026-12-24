@@ -40,9 +40,11 @@ from app.live_pane_manager import (
     LIVE_INIT_DOCUMENT_JS,
     LIVE_LATENCY_MONITOR_JS,
     LivePaneManager,
+    build_1080p_config_js,
     build_audio_pan_js,
     build_auto_setup_js,
     build_hide_chat_ranking_js,
+    build_macos_ua_override_params,
     compute_physical_bounds,
     compute_slot_audio_pans,
     extract_live_channel_id,
@@ -664,7 +666,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
             self.assertEqual([x["liveId"] for x in fetched], [1, 2, 3, 4])
 
     def test_settings_persistence_and_browser_launch_helpers(self) -> None:
-        self.assertEqual(APP_VERSION, "v1.10")
+        self.assertEqual(APP_VERSION, "v1.11")
         free_port = _find_free_local_port()
         self.assertTrue(1 <= free_port <= 65535)
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -682,6 +684,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "live_layout_mode": "auto",
                     "live_slot_count": 2,
                     "live_audio_stereo_split": False,
+                    "live_1080p_mode": "auto",
                     "latency_correction_mode": "instant",
                     "latency_smooth_speed": 1.1,
                     "auto_latency_enabled": False,
@@ -703,6 +706,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "live_layout_mode": "vertical",
                     "live_slot_count": 3,
                     "live_audio_stereo_split": True,
+                    "live_1080p_mode": "m3u8_rewrite",
                     "latency_correction_mode": "smooth",
                     "latency_smooth_speed": 1.35,
                     "auto_latency_enabled": True,
@@ -724,6 +728,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "live_layout_mode": "vertical",
                     "live_slot_count": 3,
                     "live_audio_stereo_split": True,
+                    "live_1080p_mode": "m3u8_rewrite",
                     "latency_correction_mode": "smooth",
                     "latency_smooth_speed": 1.35,
                     "auto_latency_enabled": True,
@@ -740,6 +745,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "link_open_mode": "invalid_value",
                     "theme": "sepia",
                     "accent_color": "neon",
+                    "live_1080p_mode": "invalid_mode",
                     "latency_correction_mode": "turbo",
                     "latency_smooth_speed": 3.0,
                     "auto_latency_threshold": 2,
@@ -757,6 +763,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "live_layout_mode": "vertical",
                     "live_slot_count": 3,
                     "live_audio_stereo_split": True,
+                    "live_1080p_mode": "auto",
                     "latency_correction_mode": "instant",
                     "latency_smooth_speed": 1.5,
                     "auto_latency_enabled": True,
@@ -783,6 +790,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
                     "live_layout_mode": "vertical",
                     "live_slot_count": 3,
                     "live_audio_stereo_split": True,
+                    "live_1080p_mode": "auto",
                     "latency_correction_mode": "instant",
                     "latency_smooth_speed": 1.5,
                     "auto_latency_enabled": True,
@@ -2088,6 +2096,7 @@ class NormalizeAndStorageTests(unittest.TestCase):
         self.assertTrue(is_newer_version("v1.01", "v1.00"))
         self.assertTrue(is_newer_version("v1.10", "v1.09"))
         self.assertTrue(is_newer_version("v1.11", "v1.10"))
+        self.assertTrue(is_newer_version("v1.12", "v1.11"))
         self.assertTrue(is_newer_version("v1.0.1", "v1.00"))
         self.assertFalse(is_newer_version("v1.00", "v1.00"))
         self.assertFalse(is_newer_version("v1.0", "v1.00"))
@@ -2110,13 +2119,13 @@ class NormalizeAndStorageTests(unittest.TestCase):
             api = Api(storage=storage, smoke_mode=False)
 
             newer_payload = {
-                "tag_name": "v1.11",
-                "name": "CHZZK Explorer v1.11",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.11",
+                "tag_name": "v1.12",
+                "name": "CHZZK Explorer v1.12",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.12",
                 "assets": [
                     {
                         "name": "ChzzkExplorer.exe",
-                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.11/ChzzkExplorer.exe",
+                        "browser_download_url": f"{GITHUB_RELEASES_PAGE_URL}/download/v1.12/ChzzkExplorer.exe",
                     }
                 ],
             }
@@ -2124,12 +2133,12 @@ class NormalizeAndStorageTests(unittest.TestCase):
                 upd = api.check_for_updates()
             self.assertTrue(upd["ok"])
             self.assertTrue(upd["hasUpdate"])
-            self.assertEqual(upd["latestVersion"], "v1.11")
+            self.assertEqual(upd["latestVersion"], "v1.12")
             self.assertTrue(upd["downloadUrl"].endswith("/ChzzkExplorer.exe"))
 
             same_payload = {
-                "tag_name": "v1.10",
-                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.10",
+                "tag_name": "v1.11",
+                "html_url": f"{GITHUB_RELEASES_PAGE_URL}/tag/v1.11",
                 "assets": [],
             }
             with patch("app.main.requests.get", return_value=_MockResp(200, same_payload)):
@@ -3027,6 +3036,59 @@ console.log('NODE_LATCH_OK');
             res = subprocess.run(["node", "-e", js_probe], capture_output=True, text=True, timeout=10)
             self.assertEqual(res.returncode, 0, f"node failed: {res.stderr}")
             self.assertIn("NODE_LATCH_OK", res.stdout)
+
+    def test_v111_live_1080p_modes_cdp_and_m3u8_rewrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg = Path(tmpdir) / "config.json"
+            s1 = AppStorage(config_path=cfg)
+            self.assertEqual(s1.get_settings()["live_1080p_mode"], "auto")
+            for mode in ("auto", "ua_spoof", "m3u8_rewrite", "off"):
+                self.assertEqual(s1.set_settings({"live_1080p_mode": mode})["live_1080p_mode"], mode)
+            self.assertEqual(s1.set_settings({"live_1080p_mode": "bogus"})["live_1080p_mode"], "auto")
+
+        cdp = build_macos_ua_override_params("134.0.3124.93")
+        self.assertIn("Macintosh; Intel Mac OS X 10_15_7", cdp["userAgent"])
+        self.assertIn("Chrome/134.0.0.0", cdp["userAgent"])
+        self.assertEqual(cdp["platform"], "MacIntel")
+        self.assertEqual(cdp["userAgentMetadata"]["platform"], "macOS")
+        self.assertEqual(cdp["userAgentMetadata"]["mobile"], False)
+        self.assertEqual(cdp["userAgentMetadata"]["fullVersionList"][0]["version"], "134.0.3124.93")
+
+        self.assertIn('"rewriteActive": false', build_1080p_config_js("auto", False))
+        self.assertIn('"rewriteActive": true', build_1080p_config_js("auto", True))
+        self.assertIn('"rewriteActive": true', build_1080p_config_js("m3u8_rewrite", False))
+        self.assertIn('"rewriteActive": false', build_1080p_config_js("ua_spoof", True))
+        self.assertIn('"rewriteActive": false', build_1080p_config_js("off", True))
+        self.assertIn("__chzzkActivate1080pFallback", LIVE_INIT_DOCUMENT_JS)
+        self.assertIn("__chzzkActivate1080pFallback", LIVE_AUTO_SETUP_JS)
+        self.assertIn("#EXT-X-STREAM-INF", LIVE_INIT_DOCUMENT_JS)
+
+        class _DummyCore:
+            def __init__(self) -> None:
+                self.scripts: list[str] = []
+
+            def ExecuteScriptAsync(self, script: str) -> None:
+                self.scripts.append(script)
+
+        mgr = LivePaneManager(live_1080p_mode="auto")
+        mgr.set_live_mode(True)
+        mgr.load_slot(0, "ch_1080_a", "스트리머", "제목")
+        core = _DummyCore()
+        self.assertTrue(mgr._handle_navigation_starting(core, 0, "naverliveconnector://start?token=abc"))
+        self.assertTrue(mgr.get_state()["slots"][0]["fallback1080pActive"])
+        self.assertEqual(mgr._handle_new_window_request(core, 0, "naverliveconnector://start"), "ignored")
+
+        mgr.reload_slot(0)
+        self.assertFalse(mgr.get_state()["slots"][0]["fallback1080pActive"])
+
+        mgr._handle_slot_web_message(
+            0,
+            json.dumps({"type": "chzzk_1080p_fallback", "channelId": "ch_1080_a", "reason": "normal_quality_prompt"}),
+        )
+        self.assertTrue(mgr.get_state()["slots"][0]["fallback1080pActive"])
+
+        self.assertEqual(mgr.set_live_1080p_mode("off"), "off")
+        self.assertFalse(mgr._handle_navigation_starting(core, 0, "naverliveconnector://start"))
 
 
 class LiveApiSmokeTests(unittest.TestCase):

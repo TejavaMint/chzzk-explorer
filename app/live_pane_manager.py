@@ -13,6 +13,58 @@ CHANNEL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 LIVE_URL_RE = re.compile(r"^https?://chzzk\.naver\.com/live/([A-Za-z0-9_-]{4,64})(?:[/?#].*)?$", re.IGNORECASE)
 LIVE_CHAT_POPOUT_RE = re.compile(r"^https?://chzzk\.naver\.com/live/[A-Za-z0-9_-]{4,64}/chat(?:[/?#].*)?$", re.IGNORECASE)
 MAX_LIVE_SLOTS = 3
+LIVE_1080P_MODES = ("auto", "ua_spoof", "m3u8_rewrite", "off")
+
+
+def _normalize_live_1080p_mode(mode: Any) -> str:
+    val = str(mode or "").strip().lower()
+    return val if val in LIVE_1080P_MODES else "auto"
+
+
+def build_macos_ua_override_params(browser_version: str = "") -> dict[str, Any]:
+    """Build synchronized macOS Chrome User-Agent & Client Hints CDP override params."""
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)\.(\d+)", str(browser_version or ""))
+    full_ver = m.group(0) if m else "131.0.0.0"
+    major = m.group(1) if m else "131"
+    ua = (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        f"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+    )
+    return {
+        "userAgent": ua,
+        "acceptLanguage": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+        "platform": "MacIntel",
+        "userAgentMetadata": {
+            "brands": [
+                {"brand": "Chromium", "version": major},
+                {"brand": "Google Chrome", "version": major},
+                {"brand": "Not_A Brand", "version": "24"},
+            ],
+            "fullVersionList": [
+                {"brand": "Chromium", "version": full_ver},
+                {"brand": "Google Chrome", "version": full_ver},
+                {"brand": "Not_A Brand", "version": "24.0.0.0"},
+            ],
+            "platform": "macOS",
+            "platformVersion": "14.6.1",
+            "architecture": "arm",
+            "model": "",
+            "mobile": False,
+            "bitness": "64",
+            "wow64": False,
+        },
+    }
+
+
+def build_1080p_config_js(mode: str = "auto", fallback_active: bool = False) -> str:
+    """Build JS snippet syncing the live-slot 1080p playback mode into the page."""
+    norm = _normalize_live_1080p_mode(mode)
+    rewrite_active = norm == "m3u8_rewrite" or (norm == "auto" and bool(fallback_active))
+    payload = json.dumps({"mode": norm, "rewriteActive": rewrite_active})
+    return (
+        f"window.__chzzk1080pBoot = {payload};"
+        f"if (typeof window.__chzzkSet1080pConfig === 'function') window.__chzzkSet1080pConfig({payload});"
+    )
 
 
 def extract_live_channel_id(url: str) -> str | None:
@@ -56,7 +108,7 @@ aside#aside-chatting [role="dialog"] > [role="alertdialog"] {
 _POPUP_CSS_JSON = json.dumps(LIVE_CHAT_POPUP_CSS)
 
 LIVE_INIT_DOCUMENT_JS = (
-    """
+    r"""
 (() => {
   const rankCss = __RANK_CSS__;
   const popupCss = __POPUP_CSS__;
@@ -109,6 +161,240 @@ LIVE_INIT_DOCUMENT_JS = (
 
   if (isChzzk) {
     window.__chzzkEnsureChatPopupStyle();
+
+    // --- 1080p playback config & safe master-aware 480p->1080p .m3u8 rewrite (Option 2-B / Auto Fallback) ---
+    const validModes = { auto: 1, ua_spoof: 1, m3u8_rewrite: 1, off: 1 };
+    const bootCfg = (window.__chzzk1080pBoot && typeof window.__chzzk1080pBoot === 'object')
+      ? window.__chzzk1080pBoot
+      : null;
+    let storedMode = 'auto';
+    try {
+      const saved = localStorage.getItem('__chzzk_explorer_1080p_mode');
+      if (saved && validModes[saved]) storedMode = saved;
+    } catch {}
+    const initMode = (bootCfg && validModes[bootCfg.mode]) ? bootCfg.mode : storedMode;
+    const initRewrite = initMode === 'm3u8_rewrite' || (initMode === 'auto' && Boolean(bootCfg?.rewriteActive));
+
+    const st1080 = {
+      mode: initMode,
+      rewriteActive: initRewrite,
+      fallbackTriggered: initMode === 'auto' && initRewrite,
+      lastChannelPath: String(location.pathname || ''),
+      masterSaw1080p: null,
+      master1080pUrl: '',
+      rewriteDisabledForStream: false,
+      rewriteCount: 0,
+    };
+    window.__chzzk1080pState = st1080;
+
+    const resetStreamCacheIfChannelChanged = () => {
+      const curPath = String(location.pathname || '');
+      if (curPath !== st1080.lastChannelPath) {
+        st1080.lastChannelPath = curPath;
+        st1080.masterSaw1080p = null;
+        st1080.master1080pUrl = '';
+        st1080.rewriteDisabledForStream = false;
+        if (st1080.mode === 'auto') {
+          st1080.rewriteActive = false;
+          st1080.fallbackTriggered = false;
+        }
+      }
+    };
+
+    window.__chzzkSet1080pConfig = (cfg) => {
+      if (!cfg || typeof cfg !== 'object') return;
+      const nextMode = validModes[cfg.mode] ? cfg.mode : st1080.mode;
+      st1080.mode = nextMode;
+      st1080.rewriteActive = nextMode === 'm3u8_rewrite' || (nextMode === 'auto' && Boolean(cfg.rewriteActive));
+      if (nextMode !== 'auto') {
+        st1080.fallbackTriggered = false;
+      } else if (cfg.rewriteActive) {
+        st1080.fallbackTriggered = true;
+      }
+      st1080.rewriteDisabledForStream = false;
+      try {
+        localStorage.setItem('__chzzk_explorer_1080p_mode', nextMode);
+      } catch {}
+    };
+
+    window.__chzzkActivate1080pFallback = (reason = '') => {
+      if (st1080.mode !== 'auto' || st1080.fallbackTriggered) return false;
+      st1080.fallbackTriggered = true;
+      st1080.rewriteActive = true;
+      st1080.rewriteDisabledForStream = false;
+      const m = String(location.pathname || '').match(/^\/live\/([A-Za-z0-9_-]{4,64})/);
+      try {
+        window.chrome?.webview?.postMessage(JSON.stringify({
+          type: 'chzzk_1080p_fallback',
+          channelId: m ? m[1] : '',
+          reason: String(reason || ''),
+        }));
+      } catch {}
+      return true;
+    };
+
+    const isChzzkStreamUrl = (rawUrl) => {
+      if (typeof rawUrl !== 'string' || !rawUrl) return false;
+      try {
+        const u = new URL(rawUrl, location.href);
+        const host = (u.hostname || '').toLowerCase();
+        const cdnHost =
+          host.endsWith('.pstatic.net') ||
+          host.endsWith('.akamaized.net') ||
+          host.endsWith('.gscdn.net') ||
+          host.endsWith('.navercdn.com') ||
+          host.endsWith('.naver.com');
+        return cdnHost && /\.m3u8$/i.test(u.pathname);
+      } catch {
+        return false;
+      }
+    };
+
+    const rewrite480pM3u8Url = (rawUrl) => {
+      if (!isChzzkStreamUrl(rawUrl)) return null;
+      try {
+        const u = new URL(rawUrl, location.href);
+        const segs = u.pathname.split('/');
+        let changed = false;
+        const nextSegs = segs.map((seg) => {
+          if (seg.includes('=')) return seg;
+          const replaced = seg.replace(/(^|[_-])480p(?=[_.-]|$)/gi, '$11080p');
+          if (replaced !== seg) changed = true;
+          return replaced;
+        });
+        if (!changed) return null;
+        u.pathname = nextSegs.join('/');
+        return u.toString();
+      } catch {
+        return null;
+      }
+    };
+
+    const inspectMasterPlaylist = (baseUrl, text) => {
+      if (typeof text !== 'string' || !text.includes('#EXT-X-STREAM-INF')) return;
+      resetStreamCacheIfChannelChanged();
+      const lines = text.split(/\r?\n/);
+      let found1080 = false;
+      let resolved1080 = '';
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i].trim();
+        if (!line.startsWith('#EXT-X-STREAM-INF:')) continue;
+        let uriLine = '';
+        for (let j = i + 1; j < lines.length; j += 1) {
+          const cand = lines[j].trim();
+          if (cand && !cand.startsWith('#')) {
+            uriLine = cand;
+            break;
+          }
+        }
+        const is1080 = /RESOLUTION=\d+x1080\b/i.test(line) || /(^|[\/_-])1080p(?=[\/_.-]|$)/i.test(uriLine);
+        if (is1080) {
+          found1080 = true;
+          if (uriLine && !resolved1080) {
+            try {
+              resolved1080 = new URL(uriLine, baseUrl).toString();
+            } catch {}
+          }
+          break;
+        }
+      }
+      st1080.masterSaw1080p = found1080;
+      st1080.master1080pUrl = resolved1080;
+    };
+
+    const resolve1080pTarget = (rawUrl) => {
+      resetStreamCacheIfChannelChanged();
+      if (!st1080.rewriteActive || st1080.rewriteDisabledForStream) return null;
+      if (st1080.masterSaw1080p === false) return null;
+      const rewritten = rewrite480pM3u8Url(rawUrl);
+      if (!rewritten) return null;
+      return st1080.master1080pUrl || rewritten;
+    };
+
+    if (!window.__chzzk1080pHookInstalled) {
+      window.__chzzk1080pHookInstalled = true;
+
+      if (typeof window.fetch === 'function') {
+        const origFetch = window.fetch.bind(window);
+        window.fetch = function(input, init) {
+          const isReq = typeof Request === 'function' && input instanceof Request;
+          const rawUrl = typeof input === 'string'
+            ? input
+            : (input instanceof URL ? input.toString() : (isReq ? input.url : ''));
+          const method = String((init && init.method) || (isReq && input.method) || 'GET').toUpperCase();
+          if (method === 'GET' && isChzzkStreamUrl(rawUrl)) {
+            const targetUrl = resolve1080pTarget(rawUrl);
+            if (targetUrl) {
+              const targetInput = isReq ? new Request(targetUrl, input) : targetUrl;
+              return origFetch(targetInput, init).then((resp) => {
+                if (resp && (resp.status === 403 || resp.status === 404)) {
+                  st1080.rewriteDisabledForStream = true;
+                  return origFetch(input, init);
+                }
+                st1080.rewriteCount += 1;
+                return resp;
+              }).catch(() => {
+                st1080.rewriteDisabledForStream = true;
+                return origFetch(input, init);
+              });
+            }
+            if (st1080.mode !== 'off') {
+              return origFetch(input, init).then((resp) => {
+                try {
+                  if (resp && resp.ok) {
+                    resp.clone().text().then((txt) => inspectMasterPlaylist(resp.url || rawUrl, txt)).catch(() => {});
+                  }
+                } catch {}
+                return resp;
+              });
+            }
+          }
+          return origFetch(input, init);
+        };
+      }
+
+      if (typeof XMLHttpRequest === 'function' && XMLHttpRequest.prototype) {
+        const origOpen = XMLHttpRequest.prototype.open;
+        const origSend = XMLHttpRequest.prototype.send;
+        XMLHttpRequest.prototype.open = function(method, url, ...rest) {
+          this.__chzzkMethod = String(method || 'GET').toUpperCase();
+          this.__chzzkUrl = typeof url === 'string' ? url : (url ? String(url) : '');
+          this.__chzzkRewritten = false;
+          let finalUrl = url;
+          if (this.__chzzkMethod === 'GET' && isChzzkStreamUrl(this.__chzzkUrl)) {
+            const targetUrl = resolve1080pTarget(this.__chzzkUrl);
+            if (targetUrl) {
+              finalUrl = targetUrl;
+              this.__chzzkRewritten = true;
+              st1080.rewriteCount += 1;
+            }
+          }
+          return origOpen.call(this, method, finalUrl, ...rest);
+        };
+        XMLHttpRequest.prototype.send = function(...args) {
+          if (this.__chzzkMethod === 'GET' && isChzzkStreamUrl(this.__chzzkUrl)) {
+            this.addEventListener('loadend', () => {
+              try {
+                if (this.__chzzkRewritten && (this.status === 403 || this.status === 404)) {
+                  st1080.rewriteDisabledForStream = true;
+                  return;
+                }
+                if (
+                  !this.__chzzkRewritten &&
+                  this.status >= 200 &&
+                  this.status < 300 &&
+                  (this.responseType === '' || this.responseType === 'text') &&
+                  typeof this.responseText === 'string'
+                ) {
+                  inspectMasterPlaylist(this.responseURL || this.__chzzkUrl, this.responseText);
+                }
+              } catch {}
+            }, { once: true });
+          }
+          return origSend.apply(this, args);
+        };
+      }
+    }
   }
 
   if (document.readyState === 'loading') {
@@ -193,10 +479,17 @@ def build_hide_chat_ranking_js(enabled: bool) -> str:
     )
 
 
-def build_auto_setup_js(min_run_ms: int = 0) -> str:
-    """Build LIVE_AUTO_SETUP_JS configured with an optional minimum run delay for SPA transitions."""
+def build_auto_setup_js(
+    min_run_ms: int = 0,
+    live_1080p_mode: str | None = None,
+    fallback_active: bool = False,
+) -> str:
+    """Build LIVE_AUTO_SETUP_JS configured with optional SPA delay and 1080p mode sync."""
     ms = max(0, int(min_run_ms))
-    return f"window.__chzzkAutoLiveMinRunMs = {ms};\n{LIVE_AUTO_SETUP_JS}"
+    prefix = f"window.__chzzkAutoLiveMinRunMs = {ms};\n"
+    if live_1080p_mode is not None:
+        prefix += f"{build_1080p_config_js(live_1080p_mode, fallback_active)}\n"
+    return f"{prefix}{LIVE_AUTO_SETUP_JS}"
 
 LIVE_AUTO_SETUP_JS = r"""
 (() => {
@@ -321,6 +614,9 @@ LIVE_AUTO_SETUP_JS = r"""
       const normalBtn = findNormalQualityBtn();
       const normalPromptVisible = Boolean(normalBtn);
       if (normalBtn && (window.__chzzkAutoLiveState.normalClicks || 0) < 4 && now - lastNormalTs >= 1000) {
+        if (typeof window.__chzzkActivate1080pFallback === 'function') {
+          window.__chzzkActivate1080pFallback('normal_quality_prompt');
+        }
         normalBtn.click();
         window.__chzzkAutoLiveState.normalClicked = true;
         window.__chzzkAutoLiveState.normalClicks = (window.__chzzkAutoLiveState.normalClicks || 0) + 1;
@@ -578,6 +874,7 @@ _INSPECT_PLAYER_JS = r"""
     follow: window.__chzzkDetectedFollow || null,
     latency: window.__chzzkLatencyState || null,
     audioPan: window.__chzzkAudioPanState || null,
+    playback1080p: window.__chzzk1080pState || null,
     cleanbot: (() => { try { return localStorage.getItem('cleanbot'); } catch { return null; } })(),
     hideChatRankingAttr: String(document.documentElement?.dataset?.chzzkHideChatRanking || ''),
     hideChatRankingStylePresent: Boolean(document.getElementById('chzzk-explorer-chat-ranking-style')),
@@ -2070,6 +2367,10 @@ def _make_empty_slot(index: int) -> dict[str, Any]:
         "latency_stats": None,
         "_last_dispatched_lat_sig": None,
         "last_latency_reload_at": 0.0,
+        "default_user_agent": "",
+        "browser_version": "",
+        "init_1080p_script_id": "",
+        "fallback_1080p_active": False,
     }
 
 
@@ -2095,6 +2396,7 @@ class LivePaneManager:
         slot_count: int = 2,
         hide_chat_ranking: bool = False,
         audio_stereo_split: bool = False,
+        live_1080p_mode: str = "auto",
     ) -> None:
         self._lock = threading.Lock()
         self._on_open_external_url = on_open_external_url
@@ -2106,6 +2408,7 @@ class LivePaneManager:
         self._latency_config = _normalize_latency_config(latency_config)
         self._hide_chat_ranking = bool(hide_chat_ranking)
         self._audio_stereo_split = bool(audio_stereo_split)
+        self._live_1080p_mode = _normalize_live_1080p_mode(live_1080p_mode)
         self._slot_audio_pans: list[str] = ["stereo"] * MAX_LIVE_SLOTS
         self._theme = "light" if str(theme or "").lower() == "light" else "dark"
         self._window: Any = None
@@ -2350,12 +2653,207 @@ class LivePaneManager:
             and slot_idx < self._slot_count
         )
 
+    def _register_1080p_init_script_ui(
+        self,
+        core_obj: Any,
+        slot_idx: int,
+        mode: str,
+        fallback_active: bool = False,
+    ) -> None:
+        if core_obj is None:
+            return
+        with self._lock:
+            old_id = str(self._slots[slot_idx].get("init_1080p_script_id") or "")
+            self._slots[slot_idx]["init_1080p_script_id"] = ""
+        if old_id:
+            try:
+                core_obj.RemoveScriptToExecuteOnDocumentCreated(old_id)
+            except Exception:
+                pass
+        try:
+            from System import Action, String
+            from System.Threading.Tasks import Task
+
+            task = core_obj.AddScriptToExecuteOnDocumentCreatedAsync(
+                build_1080p_config_js(mode, fallback_active)
+            )
+
+            def _on_added(t: Any) -> None:
+                try:
+                    sid = str(t.Result or "")
+                    if sid:
+                        with self._lock:
+                            self._slots[slot_idx]["init_1080p_script_id"] = sid
+                except Exception:
+                    pass
+
+            cb = Action[Task[String]](_on_added)
+            self._event_refs.append(cb)
+            task.ContinueWith(cb)
+        except Exception:
+            try:
+                core_obj.AddScriptToExecuteOnDocumentCreatedAsync(
+                    build_1080p_config_js(mode, fallback_active)
+                )
+            except Exception:
+                pass
+
+    def _apply_slot_1080p_cdp_ui(
+        self,
+        form: Any,
+        core_obj: Any,
+        slot_idx: int,
+        on_done: Callable[[], None] | None = None,
+    ) -> None:
+        """Apply or clear macOS UA + Client Hints CDP override on a live slot CoreWebView2."""
+        if core_obj is None:
+            if on_done is not None:
+                on_done()
+            return
+
+        with self._lock:
+            mode = self._live_1080p_mode
+            default_ua = str(self._slots[slot_idx].get("default_user_agent") or "")
+            browser_ver = str(self._slots[slot_idx].get("browser_version") or "")
+
+        use_ua_spoof = mode in ("auto", "ua_spoof")
+        if use_ua_spoof:
+            params = build_macos_ua_override_params(browser_ver)
+            target_ua = params["userAgent"]
+            cdp_payload = json.dumps(params)
+        else:
+            target_ua = default_ua
+            cdp_payload = json.dumps({"userAgent": ""})
+
+        try:
+            if target_ua:
+                core_obj.Settings.UserAgent = target_ua
+        except Exception:
+            pass
+
+        def _finish_on_ui() -> None:
+            if on_done is None:
+                return
+            try:
+                if form is not None and not getattr(form, "IsDisposed", True):
+                    if getattr(form, "InvokeRequired", False):
+                        from System import Action
+
+                        act = Action(on_done)
+                        self._event_refs.append(act)
+                        form.BeginInvoke(act)
+                    else:
+                        on_done()
+            except Exception:
+                pass
+
+        try:
+            task = core_obj.CallDevToolsProtocolMethodAsync("Emulation.setUserAgentOverride", cdp_payload)
+            if on_done is not None:
+                from System import Action, String
+                from System.Threading.Tasks import Task
+
+                def _on_cdp_done(_t: Any) -> None:
+                    _finish_on_ui()
+
+                cb = Action[Task[String]](_on_cdp_done)
+                self._event_refs.append(cb)
+                task.ContinueWith(cb)
+        except Exception:
+            _finish_on_ui()
+
+    def set_live_1080p_mode(self, mode: str) -> str:
+        """Update live-slot 1080p playback mode ('auto'|'ua_spoof'|'m3u8_rewrite'|'off')."""
+        norm = _normalize_live_1080p_mode(mode)
+        targets: list[tuple[int, Any, bool, str]] = []
+        with self._lock:
+            if norm == self._live_1080p_mode:
+                return norm
+            self._live_1080p_mode = norm
+            for idx, slot in enumerate(self._slots):
+                slot["fallback_1080p_active"] = False
+                if slot["webview"] is not None and slot["ready"]:
+                    is_active = self._is_slot_active_locked(idx) and bool(slot["url"])
+                    if is_active:
+                        slot["auto_setup_pending"] = True
+                        slot["latency_stats"] = None
+                        slot["_last_dispatched_lat_sig"] = None
+                        self._latency_dispatch_pending.pop(idx, None)
+                    targets.append((idx, slot["webview"], is_active, str(slot["url"] or "")))
+
+        if targets:
+            cfg_js = build_1080p_config_js(norm, False)
+
+            def _apply_ui() -> None:
+                form = self._window.native if self._window is not None else None
+                for idx, cw, is_active, target_url in targets:
+                    try:
+                        if getattr(cw, "IsDisposed", True):
+                            continue
+                        core_obj = getattr(cw, "CoreWebView2", None)
+                        if core_obj is None:
+                            continue
+                        self._register_1080p_init_script_ui(core_obj, idx, norm, False)
+                        try:
+                            core_obj.ExecuteScriptAsync(cfg_js)
+                        except Exception:
+                            pass
+
+                        def _after_cdp(
+                            _cw: Any = cw,
+                            _idx: int = idx,
+                            _was_active: bool = is_active,
+                            _url: str = target_url,
+                        ) -> None:
+                            if not _was_active or getattr(_cw, "IsDisposed", True):
+                                return
+                            core_now = getattr(_cw, "CoreWebView2", None)
+                            if core_now is None:
+                                return
+                            with self._lock:
+                                still_active = (
+                                    self._is_slot_active_locked(_idx)
+                                    and self._slots[_idx]["url"] == _url
+                                )
+                            if still_active:
+                                try:
+                                    core_now.Reload()
+                                except Exception:
+                                    pass
+
+                        self._apply_slot_1080p_cdp_ui(form, core_obj, idx, on_done=_after_cdp)
+                    except Exception:
+                        pass
+
+            self._invoke_ui(_apply_ui)
+        return norm
+
     def _handle_navigation_starting(self, core_obj: Any, slot_idx: int, uri: str) -> bool:
-        """Cancel any stale or stray non-blank navigation when the slot is inactive."""
+        """Cancel naverliveconnector external protocol prompts (when 1080p bypass is on) and stale inactive navigations."""
         idx = validate_slot_index(slot_idx)
         target = str(uri or "").strip().lower()
         with self._lock:
             is_active = self._is_slot_active_locked(idx)
+            mode = self._live_1080p_mode
+            trigger_fallback = False
+            if target.startswith("naverliveconnector:") and mode != "off":
+                if mode == "auto" and is_active and not self._slots[idx].get("fallback_1080p_active"):
+                    self._slots[idx]["fallback_1080p_active"] = True
+                    trigger_fallback = True
+                block_connector = True
+            else:
+                block_connector = False
+
+        if block_connector:
+            if trigger_fallback and core_obj is not None:
+                try:
+                    core_obj.ExecuteScriptAsync(
+                        "window.__chzzkActivate1080pFallback && window.__chzzkActivate1080pFallback('connector_scheme');"
+                    )
+                except Exception:
+                    pass
+            return True
+
         if not is_active and target != "about:blank":
             if core_obj is not None:
                 try:
@@ -2465,6 +2963,22 @@ class LivePaneManager:
                 settings.IsZoomControlEnabled = True
                 settings.IsScriptEnabled = True
                 settings.IsWebMessageEnabled = True
+                default_ua = ""
+                try:
+                    default_ua = str(getattr(settings, "UserAgent", "") or "")
+                except Exception:
+                    default_ua = ""
+                browser_ver = ""
+                try:
+                    browser_ver = str(getattr(env, "BrowserVersionString", "") or "")
+                except Exception:
+                    browser_ver = ""
+                with self._lock:
+                    self._slots[slot_idx]["default_user_agent"] = default_ua
+                    self._slots[slot_idx]["browser_version"] = browser_ver
+                    init_1080p_mode = self._live_1080p_mode
+                    init_1080p_fb = bool(self._slots[slot_idx].get("fallback_1080p_active", False))
+                self._register_1080p_init_script_ui(core_obj, slot_idx, init_1080p_mode, init_1080p_fb)
                 try:
                     core_obj.AddScriptToExecuteOnDocumentCreatedAsync(LIVE_INIT_DOCUMENT_JS)
                 except Exception:
@@ -2579,19 +3093,37 @@ class LivePaneManager:
                 drag_active = self._drag_active
 
             if is_active and pending:
-                try:
-                    sender.CoreWebView2.Resume()
-                except Exception:
-                    pass
-                try:
-                    sender.CoreWebView2.IsMuted = False
-                except Exception:
-                    pass
-                sender.CoreWebView2.Navigate(pending)
-                self._apply_layout_ui(form)
-                if drag_active:
-                    sender.SendToBack()
+                def _start_initial_nav() -> None:
+                    if getattr(sender, "IsDisposed", True):
+                        return
+                    core_now = getattr(sender, "CoreWebView2", None)
+                    if core_now is None:
+                        return
+                    with self._lock:
+                        still_ok = (
+                            self._is_slot_active_locked(slot_idx)
+                            and self._slots[slot_idx]["url"] == pending
+                        )
+                        cur_drag = self._drag_active
+                    if not still_ok:
+                        self._silence_webview_ui(sender, force_blank=True)
+                        return
+                    try:
+                        core_now.Resume()
+                    except Exception:
+                        pass
+                    try:
+                        core_now.IsMuted = False
+                    except Exception:
+                        pass
+                    core_now.Navigate(pending)
+                    self._apply_layout_ui(form)
+                    if cur_drag:
+                        sender.SendToBack()
+
+                self._apply_slot_1080p_cdp_ui(form, sender.CoreWebView2, slot_idx, on_done=_start_initial_nav)
             else:
+                self._apply_slot_1080p_cdp_ui(form, sender.CoreWebView2, slot_idx)
                 self._silence_webview_ui(sender, force_blank=True)
 
         cw.CoreWebView2InitializationCompleted += _on_init
@@ -2627,6 +3159,7 @@ class LivePaneManager:
         slot["latency_stats"] = None
         slot["_last_dispatched_lat_sig"] = None
         slot["last_latency_reload_at"] = 0.0
+        slot["fallback_1080p_active"] = False
 
     def set_slot_count(
         self,
@@ -2761,6 +3294,7 @@ class LivePaneManager:
                 slot["detected_notification"] = None
                 slot["latency_stats"] = None
                 slot["_last_dispatched_lat_sig"] = None
+                slot["fallback_1080p_active"] = False
                 self._latency_dispatch_pending.pop(idx, None)
                 slot["load_count"] += 1
         if out_of_range:
@@ -2821,6 +3355,7 @@ class LivePaneManager:
             if active and url:
                 slot["auto_setup_pending"] = True
                 slot["player_muted"] = False
+                slot["fallback_1080p_active"] = False
                 slot["latency_stats"] = None
                 slot["_last_dispatched_lat_sig"] = None
                 self._latency_dispatch_pending.pop(idx, None)
@@ -2875,6 +3410,7 @@ class LivePaneManager:
             slot["latency_stats"] = None
             slot["_last_dispatched_lat_sig"] = None
             slot["last_latency_reload_at"] = 0.0
+            slot["fallback_1080p_active"] = False
             self._latency_dispatch_pending.pop(idx, None)
             if self._fullscreen_slot == idx:
                 self._fullscreen_slot = None
@@ -2999,9 +3535,12 @@ class LivePaneManager:
                 slot["detected_notification"] = None
                 slot["latency_stats"] = None
                 slot["_last_dispatched_lat_sig"] = None
+                slot["fallback_1080p_active"] = False
                 self._latency_dispatch_pending.pop(idx, None)
             latency_cfg_json = json.dumps(self._latency_config)
             hide_ranking = self._hide_chat_ranking
+            mode_1080p = self._live_1080p_mode
+            fb_1080p = bool(slot.get("fallback_1080p_active", False))
             nav_cb = self._on_slot_navigated if channel_changed else None
 
         current_pans = self._sync_audio_pan()
@@ -3016,7 +3555,7 @@ class LivePaneManager:
                 LIVE_FOLLOW_DETECT_JS,
                 f"window.__chzzkLatencyConfig = {latency_cfg_json};\n{LIVE_LATENCY_MONITOR_JS}",
                 build_audio_pan_js(current_pan),
-                build_auto_setup_js(2500 if is_spa else 0),
+                build_auto_setup_js(2500 if is_spa else 0, mode_1080p, fb_1080p),
             ):
                 try:
                     core_obj.ExecuteScriptAsync(script)
@@ -3028,6 +3567,10 @@ class LivePaneManager:
         """Keep CHZZK live links inside the live slot so settings still apply; route other URLs externally."""
         idx = validate_slot_index(slot_idx)
         target_uri = str(uri or "").strip()
+        if target_uri.lower().startswith("naverliveconnector:"):
+            with self._lock:
+                if self._live_1080p_mode != "off":
+                    return "ignored"
         cid = extract_live_channel_id(target_uri)
         if cid:
             nav_cb: Callable[[int, str], Any] | None = None
@@ -3048,6 +3591,7 @@ class LivePaneManager:
                     slot["detected_notification"] = None
                     slot["latency_stats"] = None
                     slot["_last_dispatched_lat_sig"] = None
+                    slot["fallback_1080p_active"] = False
                     self._latency_dispatch_pending.pop(idx, None)
                     nav_cb = self._on_slot_navigated
             if in_slot:
@@ -3464,6 +4008,14 @@ class LivePaneManager:
                     changed = True
             if changed:
                 self._sync_audio_pan()
+        elif msg_type == "chzzk_1080p_fallback":
+            cid = str(parsed.get("channelId") or "").strip()
+            with self._lock:
+                slot = self._slots[idx]
+                if not slot["active"] or (cid and slot["channel_id"] != cid):
+                    return
+                if self._live_1080p_mode == "auto":
+                    slot["fallback_1080p_active"] = True
 
     def update_slot_metadata(
         self,
@@ -3508,6 +4060,7 @@ class LivePaneManager:
                     "detectedFollow": s["detected_follow"],
                     "detectedNotification": s["detected_notification"],
                     "latencyStats": s["latency_stats"],
+                    "fallback1080pActive": bool(s.get("fallback_1080p_active", False)),
                 }
                 for s in self._slots
             ]
@@ -3519,5 +4072,6 @@ class LivePaneManager:
                 "fullscreenSlot": self._fullscreen_slot,
                 "hideChatRanking": self._hide_chat_ranking,
                 "audioStereoSplit": self._audio_stereo_split,
+                "live1080pMode": self._live_1080p_mode,
                 "slots": slots_out,
             }

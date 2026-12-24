@@ -1037,12 +1037,22 @@
           </div>
         </div>
 
+        <div class="setting-group" id="settingsLive1080pGroup">
+          <div class="setting-item-title">내부 라이브 1080p 재생</div>
+          <div class="segmented full-width" id="live1080pModeGroup">
+            <button type="button" class="seg-btn active" data-value="auto" title="OS 위장 우선 적용, 그리드 요구 감지 시 자동 스트림 치환">자동 (권장)</button>
+            <button type="button" class="seg-btn" data-value="ua_spoof" title="라이브 창만 macOS 환경으로 위장 (화질 자유 선택)">OS 위장</button>
+            <button type="button" class="seg-btn" data-value="m3u8_rewrite" title="480p 요청을 1080p 스트림으로 안전 치환">스트림 치환</button>
+            <button type="button" class="seg-btn" data-value="off" title="1080p 우회 미사용">끄기</button>
+          </div>
+        </div>
+
         <div class="setting-group">
           <div class="setting-item-title">버전 및 업데이트</div>
           <div class="version-row">
             <div class="version-info">
               <span class="version-label">현재 버전</span>
-              <span id="appVersionBadge" class="version-badge">v1.10</span>
+              <span id="appVersionBadge" class="version-badge">v1.11</span>
             </div>
             <button id="checkUpdateBtn" type="button" class="btn btn-secondary btn-compact">업데이트 확인</button>
           </div>

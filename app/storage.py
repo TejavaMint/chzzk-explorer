@@ -60,6 +60,7 @@ _VALID_ACCENT_COLORS = ("green", "blue", "violet", "amber", "rose")
 _VALID_LIVE_LAYOUT_MODES = ("auto", "horizontal", "vertical")
 _VALID_LIVE_SLOT_COUNTS = (1, 2, 3)
 _VALID_LATENCY_MODES = ("instant", "smooth")
+_VALID_LIVE_1080P_MODES = ("auto", "ua_spoof", "m3u8_rewrite", "off")
 _VALID_COLLAPSED_SECTIONS = (
     "category",
     "viewers",
@@ -308,6 +309,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "live_layout_mode": "auto",
     "live_slot_count": 2,
     "live_audio_stereo_split": False,
+    "live_1080p_mode": "auto",
     "latency_correction_mode": "instant",
     "latency_smooth_speed": 1.1,
     "auto_latency_enabled": False,
@@ -465,6 +467,8 @@ def _normalize_settings(raw: Any) -> dict[str, Any]:
     out["auto_disable_follow_notification"] = bool(raw.get("auto_disable_follow_notification", False))
     out["hide_chat_ranking"] = bool(raw.get("hide_chat_ranking", False))
     out["live_audio_stereo_split"] = bool(raw.get("live_audio_stereo_split", False))
+    if raw.get("live_1080p_mode") in _VALID_LIVE_1080P_MODES:
+        out["live_1080p_mode"] = raw["live_1080p_mode"]
     out["block_filter_enabled"] = bool(raw.get("block_filter_enabled", True))
     raw_collapsed = raw.get("collapsed_filter_sections")
     if isinstance(raw_collapsed, list):

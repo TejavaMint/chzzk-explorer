@@ -41,7 +41,7 @@ from app.storage import (
 )
 
 
-APP_VERSION = "v1.10"
+APP_VERSION = "v1.11"
 GITHUB_REPO = "TejavaMint/chzzk-explorer"
 GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
@@ -364,6 +364,7 @@ class Api:
             slot_count=int(self._storage.get_settings().get("live_slot_count") or 2),
             hide_chat_ranking=bool(self._storage.get_settings().get("hide_chat_ranking", False)),
             audio_stereo_split=bool(self._storage.get_settings().get("live_audio_stereo_split", False)),
+            live_1080p_mode=str(self._storage.get_settings().get("live_1080p_mode") or "auto"),
         )
 
         self._cache_lock = threading.Lock()
@@ -1368,6 +1369,7 @@ class Api:
         self._live_panes.set_latency_config(lat_cfg)
         self._live_panes.set_hide_chat_ranking(bool(saved.get("hide_chat_ranking", False)))
         self._live_panes.set_audio_stereo_split(bool(saved.get("live_audio_stereo_split", False)))
+        self._live_panes.set_live_1080p_mode(str(saved.get("live_1080p_mode") or "auto"))
         return {"settings": saved}
 
     def _persist_live_session(self, *, preserve_saved_slots: bool = False) -> None:
@@ -2351,7 +2353,7 @@ def _run_smoke_test(window: webview.Window, api: Api, out_path: Path) -> None:
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("blueAccentApplied") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("themeRestoredDark") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("accentRestoredGreen") is True
-            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.10"
+            and (date_ui.get("sidebarAndSettingsChecks") or {}).get("versionText") == "v1.11"
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("loginModalSubRemoved") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusHiddenBefore") is True
             and (date_ui.get("sidebarAndSettingsChecks") or {}).get("updateStatusVisibleAfter") is True
